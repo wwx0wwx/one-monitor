@@ -3,23 +3,31 @@ import { Activity, ArrowDown, ArrowDownUp, ArrowUp, Clock, Coins, Gauge, Server 
 
 import { deployed } from "@/components/NodeCard"
 import { Card } from "@/components/ui/card"
-import { speedHistory, type Node } from "@/lib/api"
-import { bytes, CYCLE_DAYS, daysUntil, percent, rate } from "@/lib/format"
-import { cnyPer, useCnyTable } from "@/lib/fx"
+import { speedSeriesFor, type Node } from "@/lib/api"
+import { bytes, percent, rate } from "@/lib/format"
+import { summarizeCost, useCnyTable } from "@/lib/fx"
 import { cn } from "@/lib/utils"
 
-function Tile({ icon: Icon, label, className, children }: {
-  icon: typeof Server; label: string; className?: string; children: React.ReactNode
+function Tile({ icon: Icon, label, title, className, children }: {
+  icon: typeof Server; label: string; title?: string; className?: string; children: React.ReactNode
 }) {
   return (
-    <Card className={cn("gap-0 p-3", className)}>
+    <Card className={cn("gap-0 p-3", className)} title={title}>
       <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-        <Icon className="size-3.5" />
-        {label}
+        <Icon className="size-3.5 shrink-0" />
+        <span className="truncate">{label}</span>
       </div>
       {children}
     </Card>
   )
+}
+
+function localTimezone(): string {
+  const mins = -new Date().getTimezoneOffset()
+  const sign = mins >= 0 ? "+" : "-"
+  const h = Math.floor(Math.abs(mins) / 60)
+  const m = Math.abs(mins) % 60
+  return `UTC${sign}${h}${m ? `:${String(m).padStart(2, "0")}` : ""}`
 }
 
 /** The clock komari's summary opens with, ticking once a second. */
@@ -40,11 +48,11 @@ function ClockFace() {
 function Flow({ down, up, className }: { down: string; up: string; className?: string }) {
   return (
     <div className={cn("tnum grid grid-cols-1 gap-x-2 sm:grid-cols-2", className)}>
-      <span className="inline-flex items-center gap-1">
+      <span className="inline-flex items-center gap-1" title="下行 / 入站">
         <ArrowDown className="size-3 shrink-0 text-muted-foreground" />
         {down}
       </span>
-      <span className="inline-flex items-center gap-1">
+      <span className="inline-flex items-center gap-1" title="上行 / 出站">
         <ArrowUp className="size-3 shrink-0 text-muted-foreground" />
         {up}
       </span>
@@ -90,32 +98,12 @@ export function Summary({ nodes, showCost, showBusiest = true }: {
   const never = nodes.length - online.length - offline
   const sum = (pick: (n: Node) => number) => nodes.reduce((total, n) => total + pick(n), 0)
 
-  // The fleet's running bill, for the operator's eyes only: each priced cycle
-  // spread over its own days and converted at the day's table, plus what the
-  // machines still hold -- price times the days left on it, the detail page's
-  // 剩余价值 summed. A machine with no expiry holds an unbounded amount, which
-  // cannot join a sum and is left out of it. A currency the table does not
-  // list is skipped rather than guessed at; ≈ marks a total that crossed a
-  // rate to get here.
+  // The fleet's running bill, for the operator's eyes only: active recurring
+  // cycles spread over their own days and converted at the day's table, plus
+  // remaining value. Already-expired and one-time servers contribute zero daily
+  // cost so the two numbers stay consistent.
   const table = useCnyTable()
-  const bill = nodes.filter((n) => n.price > 0 && CYCLE_DAYS[n.billing_cycle])
-  const cost = (() => {
-    if (!table) return table === undefined ? undefined : null
-    let daily = 0
-    let value = 0
-    let approx = false
-    let known = 0
-    for (const n of bill) {
-      const fx = cnyPer(n.currency, table)
-      if (fx === null) continue
-      if (n.currency !== "CNY") approx = true
-      daily += (n.price * fx) / CYCLE_DAYS[n.billing_cycle]
-      const days = daysUntil(n.expires_at)
-      if (days !== null) value += (n.price * fx * Math.max(0, days)) / CYCLE_DAYS[n.billing_cycle]
-      known++
-    }
-    return { daily, value, approx, known }
-  })()
+  const cost = !table ? (table === undefined ? undefined : null) : summarizeCost(nodes, table)
 
   // The busiest node rather than the average: one machine at 95% is what matters,
   // and a fleet of idle ones would average it away.
@@ -124,9 +112,10 @@ export function Summary({ nodes, showCost, showBusiest = true }: {
     null,
   )
   const cpu = busiest?.metrics?.cpu ?? 0
-  // The same push produced `nodes` and this sample, so the figure above the line
-  // is that line's last point.
-  const now = speedHistory.at(-1) ?? { rx: 0, tx: 0 }
+  // Computed for the currently visible `nodes` slice so group/region filters
+  // reflect only the filtered servers' throughput and sparkline.
+  const speedSeries = speedSeriesFor(nodes)
+  const now = speedSeries.at(-1) ?? { rx: 0, tx: 0 }
 
   return (
     // One desktop column per tile still on the page, so a fleet whose operator
@@ -139,7 +128,7 @@ export function Summary({ nodes, showCost, showBusiest = true }: {
     >
       {/* Full width on a phone: the row it opens would otherwise pair a clock
           with half a grid and leave the last tile alone below. */}
-      <Tile icon={Clock} label="当前时间" className="col-span-2 lg:col-span-1">
+      <Tile icon={Clock} label={`当前时间 · ${localTimezone()}`} title="浏览器本地时间" className="col-span-2 lg:col-span-1">
         <ClockFace />
       </Tile>
       <Tile icon={Server} label="服务器">
@@ -152,7 +141,7 @@ export function Summary({ nodes, showCost, showBusiest = true }: {
       </Tile>
 
       {showBusiest && (
-        <Tile icon={Activity} label="最忙服务器">
+        <Tile icon={Activity} label="最忙服务器 · 按 CPU" title="按当前 CPU 占用最高的在线服务器选出">
           {/* What "busiest" meant, spread two to a row like the traffic tile --
               the two boards, then the disk and the wire (down and up summed) --
               then who it was. */}
@@ -161,7 +150,7 @@ export function Summary({ nodes, showCost, showBusiest = true }: {
               <span>CPU {busiest.metrics.cpu.toFixed(0)}%</span>
               <span>内存 {percent(busiest.metrics.mem_used, busiest.mem_total).toFixed(0)}%</span>
               <span>磁盘 {percent(busiest.metrics.disk_used, busiest.disk_total).toFixed(0)}%</span>
-              <span className="inline-flex items-center gap-0.5">
+              <span className="inline-flex items-center gap-0.5" title="上下行总网速">
                   <ArrowUp className="size-3 shrink-0 text-muted-foreground" />
                   <ArrowDown className="size-3 shrink-0 text-muted-foreground" />
                   {rate(busiest.metrics.net_rx + busiest.metrics.net_tx).replace(" ", "")}
@@ -191,10 +180,20 @@ export function Summary({ nodes, showCost, showBusiest = true }: {
         <div className="mt-auto pt-1">
           <Spark
             series={[
-              { values: speedHistory.map((s) => s.rx), className: "text-foreground" },
-              { values: speedHistory.map((s) => s.tx), className: "text-muted-foreground" },
+              { values: speedSeries.map((s) => s.rx), className: "text-foreground" },
+              { values: speedSeries.map((s) => s.tx), className: "text-muted-foreground" },
             ]}
           />
+          <div className="mt-0.5 flex items-center gap-3 text-[10px] text-muted-foreground">
+            <span className="inline-flex items-center gap-1">
+              <span className="inline-block h-0.5 w-2.5 bg-foreground" aria-hidden />
+              下行
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="inline-block h-0.5 w-2.5 bg-muted-foreground" aria-hidden />
+              上行
+            </span>
+          </div>
         </div>
       </Tile>
 

@@ -26,7 +26,8 @@ export const Flag = memo(function Flag({ country, className }: { country: string
   // The operator can keep the page from asking a CDN for these: off, the
   // system emoji is the flag, and no request leaves the visitor's browser.
   const { flags } = useContext(DisplayContext)
-  const [broken, setBroken] = useState(false)
+  const [brokenCountry, setBrokenCountry] = useState<string | null>(null)
+  const broken = brokenCountry === country
   const emoji = emojiFor(country)
   if (!flags) {
     return (
@@ -40,7 +41,7 @@ export const Flag = memo(function Flag({ country, className }: { country: string
       {broken ? (
         <span className="text-sm leading-none" aria-hidden>{emoji}</span>
       ) : (
-        <img src={twemojiUrl(emoji)} alt={country || "未知"} className="size-[18px] object-contain" onError={() => setBroken(true)} />
+        <img src={twemojiUrl(emoji)} alt={country || "未知"} className="size-[18px] object-contain" onError={() => setBrokenCountry(country)} />
       )}
     </span>
   )

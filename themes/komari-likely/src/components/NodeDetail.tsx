@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { ArrowLeft } from "lucide-react"
 import {
   Area, AreaChart, Brush, CartesianGrid, ComposedChart, Line, LineChart, ResponsiveContainer,
@@ -8,7 +8,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import { Status, Tags, Uptime } from "@/components/NodeCard"
+import { deployed, Status, Tags, Uptime } from "@/components/NodeCard"
 import { Flag } from "@/components/Flag"
 import { api, type Node } from "@/lib/api"
 import { useCnyRate } from "@/lib/fx"
@@ -54,16 +54,11 @@ const RANGES = [
   { hours: 168, label: "7 天" },
 ]
 
-// Latency keeps its own ladder: a week is the widest window the hub answers
-// anonymously, and its retention holds exactly that by default.
+// Both tabs share the same range ladder and labels so switching between
+// resources and latency never surprises the reader with mismatched steps.
 const RANGES_FOR = {
   resources: RANGES,
-  latency: [
-    { hours: 1, label: "1 小时" },
-    { hours: 4, label: "4 小时" },
-    { hours: 24, label: "1 天" },
-    { hours: 168, label: "7 天" },
-  ],
+  latency: RANGES,
 }
 
 const AXIS = { stroke: "currentColor", fontSize: 11, tickLine: false, axisLine: false }
@@ -92,10 +87,13 @@ const TABS = [
 ] as const
 
 /** One chart as a card, the shape every panel on this page takes. */
-function Panel({ title, children }: { title: string; children: React.ReactNode }) {
+function Panel({ title, legend, children }: { title: string; legend?: React.ReactNode; children: React.ReactNode }) {
   return (
     <Card className="gap-0 p-4">
-      <h4 className="mb-2 text-xs font-medium text-muted-foreground">{title}</h4>
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <h4 className="text-xs font-medium text-muted-foreground">{title}</h4>
+        {legend}
+      </div>
       <div className="h-48 w-full text-muted-foreground">{children}</div>
     </Card>
   )
@@ -104,14 +102,15 @@ function Panel({ title, children }: { title: string; children: React.ReactNode }
 // `tab` marks the two view tabs (资源 / 网络延迟) rather than the range and
 // toggle chips that borrow the same look: only they are tabs of a tablist, so
 // only they take the tab role and its selected state.
-function Tab({ active, onClick, children, tab }: {
-  active: boolean; onClick: () => void; children: string; tab?: boolean
+function Tab({ active, onClick, children, tab, title }: {
+  active: boolean; onClick: () => void; children: string; tab?: boolean; title?: string
 }) {
   return (
     <button
       onClick={onClick}
       role={tab ? "tab" : undefined}
       aria-selected={tab ? active : undefined}
+      title={title}
       className={`frost-chip rounded-md px-2.5 py-1 text-xs transition-colors ${
         active ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted"
       }`}
@@ -156,17 +155,17 @@ function Fact({ label, value, title }: { label: string; value?: string | number 
  *  to be today's. */
 function remainingValue(node: Node, fx: number | null | undefined): string {
   if (node.price <= 0) return "免费"
+  if (node.billing_cycle === "once") return "一次性"
   const days = daysUntil(node.expires_at)
   if (days === null) return FOREVER
-  // A one-off payment buys no span to decay over, and an unknown cycle names
-  // none; neither has a daily rate to multiply.
+  // An unknown cycle names no span to decay over.
   const span = CYCLE_DAYS[node.billing_cycle]
   if (!span) return "—"
   const native = Math.max(0, node.price * (days / span))
   if (node.currency === "CNY") return `¥${native.toFixed(2)}`
   if (fx === undefined) return "…"
   if (fx === null) return money(native, node.currency)
-  return `¥${(native * fx).toFixed(2)}`
+  return `≈ ¥${(native * fx).toFixed(2)}`
 }
 
 export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void }) {
@@ -174,7 +173,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
   const [tab, setTab] = useState<(typeof TABS)[number]["key"]>("resources")
   // Each tab keeps its own range: a 7-day trend and a 1-hour trace answer
   // different questions.
-  const [ranges, setRanges] = useState({ resources: 6, latency: 4 })
+  const [ranges, setRanges] = useState({ resources: 6, latency: 6 })
   const hours = ranges[tab]
   const [smooth, setSmooth] = useState(false)
   // Probes switched off. Hiding a slow one is what makes the fast ones readable,
@@ -193,77 +192,63 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
   // Where the brush has been dragged, so the axis reticks for the visible span
   // rather than retaining the whole window's ticks.
   const [zoom, setZoom] = useState<[number, number] | null>(null)
-  // Where the chart begins on screen, so its height can occupy the remainder.
+  // Where the latency chart card begins on screen, measured via layout effect
+  // rather than an inline ref callback so 2s live updates never force reflow.
+  const chartCardRef = useRef<HTMLDivElement>(null)
   const [chartTop, setChartTop] = useState(0)
 
+  // Single coordinated effect owns both the initial load and the 10-second
+  // background refresh, sharing `inFlight` so visibility changes cannot trigger
+  // duplicate concurrent fetches for the same window.
   useEffect(() => {
     let active = true
-    // The charts must not continue drawing the old range while the new one is in
-    // flight.
+    let inFlight = false
+    let wait = CHART_REFRESH_MS
+    let timer: ReturnType<typeof setTimeout> | undefined
     // oxlint-disable-next-line react/set-state-in-effect
     setData(null)
     // oxlint-disable-next-line react/set-state-in-effect
     setZoom(null)
     // oxlint-disable-next-line react/set-state-in-effect
     setFailed("")
-    // What this screen can resolve, in device pixels, which is the unit the line
-    // is drawn in: a 1280-wide retina panel has 2560 of them for a day of minutes.
-    // Read here rather than from a ref, since the hub only thins further, an
-    // approximate figure suffices, and the viewport is known before layout. A
-    // rotation keeps whatever it fetched with.
-    //
-    // The tab determines which half is requested; the other accounted for a third
-    // to two thirds of every response and was never drawn.
-    const points = Math.round(globalThis.innerWidth * (globalThis.devicePixelRatio || 1))
-    const series = tab === "latency" ? "ping" : "metrics"
-    api<{ metrics: Point[]; ping: PingPoint[]; probes: Probes; loss?: Loss }>(
-      `/nodes/${node.id}/metrics?hours=${hours}&points=${points}&series=${series}`,
-    )
-      .then((next) => { if (active) setData(next) })
-      .catch((e: Error) => {
-        // `|| "..."` as in App.tsx: HTTP/2 dropped statusText, so a bodiless
-        // failure from a proxy arrives as the empty string and renders as no
-        // error.
-        if (active) { setFailed(e.message || "网络错误"); setData({ metrics: [], ping: [], probes: {} }) }
-      })
-    return () => { active = false }
-  }, [node.id, hours, tab])
 
-  // How often the window is fetched again while this screen is open, and what
-  // a refresh that does not get through does to that: see lib/refresh.
-  useEffect(() => {
     const points = Math.round(globalThis.innerWidth * (globalThis.devicePixelRatio || 1))
     const series = tab === "latency" ? "ping" : "metrics"
-    let active = true
-    let inFlight = false
-    let wait = CHART_REFRESH_MS
-    let timer: ReturnType<typeof setTimeout> | undefined
-    // A refresh keeps what is drawn -- the brush included -- and says nothing
-    // when it cannot get through: a chart already on screen is no place for an
-    // error line, and the next one is ten seconds away. What it does take away
-    // is the line the first read left when it failed: the figures have arrived,
-    // and there is nothing left to report. Nor does it run in a background tab,
-    // where nobody is watching and the request would only add to the hub's
-    // load.
-    const refresh = () => {
+    const path = `/nodes/${node.id}/metrics?hours=${hours}&points=${points}&series=${series}`
+
+    const fetchWindow = (initial: boolean) => {
       clearTimeout(timer)
-      // One already in flight asks for this screen, and books the next.
-      if (!active || inFlight || document.visibilityState === "hidden") return
+      if (!active || inFlight || (!initial && document.visibilityState === "hidden")) return
       inFlight = true
-      api<{ metrics: Point[]; ping: PingPoint[]; probes: Probes; loss?: Loss }>(
-        `/nodes/${node.id}/metrics?hours=${hours}&points=${points}&series=${series}`,
-      )
+      api<{ metrics: Point[]; ping: PingPoint[]; probes: Probes; loss?: Loss }>(path)
         .then((next) => {
-          if (active) { setData(next); setFailed("") }
+          if (!active) return
+          setData(next)
+          setFailed("")
           wait = nextRefreshWait(wait, true)
         })
-        .catch(() => { wait = nextRefreshWait(wait, false) })
-        .finally(() => { inFlight = false; if (active) timer = setTimeout(refresh, wait) })
+        .catch((e: Error) => {
+          if (!active) return
+          if (initial) {
+            setFailed(e.message || "网络错误")
+            setData({ metrics: [], ping: [], probes: {} })
+          }
+          wait = nextRefreshWait(wait, false)
+        })
+        .finally(() => {
+          inFlight = false
+          if (active) timer = setTimeout(() => fetchWindow(false), wait)
+        })
     }
-    timer = setTimeout(refresh, CHART_REFRESH_MS)
-    // Back in the foreground, at once: the tab was not refreshing while hidden.
-    document.addEventListener("visibilitychange", refresh)
-    return () => { active = false; clearTimeout(timer); document.removeEventListener("visibilitychange", refresh) }
+
+    fetchWindow(true)
+    const onVisible = () => { if (document.visibilityState === "visible") fetchWindow(false) }
+    document.addEventListener("visibilitychange", onVisible)
+    return () => {
+      active = false
+      clearTimeout(timer)
+      document.removeEventListener("visibilitychange", onVisible)
+    }
   }, [node.id, hours, tab])
 
   const m = node.metrics
@@ -383,21 +368,34 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
     ...AXIS,
   })
 
+  const showLatencyChart = Boolean(data && !failed && tab === "latency" && pingSeries.length > 0 && answeredPings >= 2)
+  useLayoutEffect(() => {
+    if (!showLatencyChart) return
+    const measure = () => {
+      const el = chartCardRef.current
+      if (!el) return
+      const next = Math.round(el.getBoundingClientRect().top + scrollY)
+      setChartTop((prev) => (prev === next ? prev : next))
+    }
+    measure()
+    addEventListener("resize", measure)
+    return () => removeEventListener("resize", measure)
+  }, [showLatencyChart, node.id])
+
   // What the CNY figure stands on, for the hover: the day the table was
   // published and the rate it quoted.
   const fxNote = node.currency !== "CNY" && typeof fx.rate === "number"
-    ? `汇率 ${fx.date || "最近"} · 1 ${node.currency} = ${fx.rate.toFixed(4)} CNY`
+    ? `按汇率自动折算为人民币（${fx.date || "最近"} · 1 ${node.currency} = ${fx.rate.toFixed(4)} CNY）`
     : undefined
+  const attached = deployed(node)
+  const brushFrom = zoom ? Math.min(zoom[0], Math.max(0, pingRows.length - 1)) : 0
+  const brushTo = zoom ? Math.min(zoom[1], Math.max(0, pingRows.length - 1)) : Math.max(0, pingRows.length - 1)
 
   return (
     <div className="space-y-4">
-      {/* The machine's whole spec sheet in one card. It started flat, which a
-          bare page carries fine -- but a background picture put these thirteen
-          facts straight onto the image, and a surface is the only honest fix.
-          It also reads the machine at a glance: who it is, what it runs, what
-          it costs, before the charts below say how it is doing. */}
+      {/* The machine's whole spec sheet in one card. */}
       <Card className="gap-4 p-4">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
           {/* The way back for a touch screen and a mouse alike: Esc already
               leaves, but nothing on the page says so. The site name in the
               header returns too, for readers who look there first. */}
@@ -405,9 +403,11 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
             <ArrowLeft />
           </Button>
           <Flag country={node.country} />
-          <h2 className="truncate text-lg font-medium">{node.name}</h2>
-          <Status node={node} />
-          <Uptime node={node} />
+          <h2 className="min-w-0 text-lg font-medium break-words">{node.name}</h2>
+          <div className="flex shrink-0 items-center gap-2">
+            <Status node={node} />
+            <Uptime node={node} />
+          </div>
         </div>
 
         {/* The operator's semicolon badges, one row under the name -- the same
@@ -415,38 +415,43 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
             which only a signed-in panel ever receives. */}
         <Tags node={node} className="" />
 
-        {/* One flat row of facts: what is left after the traffic figures moved
-            out is one machine's spec sheet. Three across at lg, two at md, one
-            on a phone -- a kernel version or a CPU model needs about 270px to
-            stay whole. */}
+        {!attached && (
+          <p className="text-sm text-muted-foreground">
+            该节点尚未接入，等待 Agent 首次上报硬件规格与监控数据。
+          </p>
+        )}
+
+        {/* One flat row of facts: hardware specs appear only once the agent has
+            reported at least once, avoiding bogus 0 核 / 0 B entries. */}
         <dl className="grid gap-x-6 gap-y-3 md:grid-cols-2 lg:grid-cols-3">
-          <Fact label="系统" value={[osName(node.os), node.kernel].filter(Boolean).join(" · ")} />
-          <Fact
-            label="架构"
-            value={[node.arch, node.virt !== "none" ? node.virt : "", m ? `${m.procs} 进程` : ""]
-              .filter(Boolean)
-              .join(" · ")}
-          />
-          <Fact
-            label="CPU"
-            value={node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}` : `${node.cpu_cores} 核`}
-          />
-          {/* The agent reports nothing here yet; the slot stays so every
-              machine's sheet reads the same, ready for the day it does. */}
-          <Fact label="GPU" value="未上报" />
-          <Fact label="RAM" value={bytes(node.mem_total)} />
-          {/* A machine without swap is stating a fact about itself, worth the row. */}
-          <Fact
-            label="SWAP"
-            value={node.swap_total > 0
-              ? m
-                ? pair(m.swap_used, node.swap_total)
-                : bytes(node.swap_total)
-              : "未启用"}
-          />
-          <Fact label="硬盘" value={bytes(node.disk_total)} />
-          <Fact label="今日流量" value={`↓ ${bytes(node.day_rx)} · ↑ ${bytes(node.day_tx)}`} />
-          <Fact label="总流量" value={`↓ ${bytes(node.total_rx)} · ↑ ${bytes(node.total_tx)}`} />
+          {attached && (
+            <>
+              <Fact label="系统" value={[osName(node.os), node.kernel].filter(Boolean).join(" · ")} />
+              <Fact
+                label="架构"
+                value={[node.arch, node.virt !== "none" ? node.virt : "", m ? `${m.procs} 进程` : ""]
+                  .filter(Boolean)
+                  .join(" · ")}
+              />
+              <Fact
+                label="CPU"
+                value={node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}` : `${node.cpu_cores} 核`}
+              />
+              <Fact label="RAM" value={bytes(node.mem_total)} />
+              {/* A machine without swap is stating a fact about itself, worth the row. */}
+              <Fact
+                label="SWAP"
+                value={node.swap_total > 0
+                  ? m
+                    ? pair(m.swap_used, node.swap_total)
+                    : bytes(node.swap_total)
+                  : "未启用"}
+              />
+              <Fact label="硬盘" value={bytes(node.disk_total)} />
+              <Fact label="今日流量" value={`↓ ${bytes(node.day_rx)} · ↑ ${bytes(node.day_tx)}`} />
+              <Fact label="总流量" value={`↓ ${bytes(node.total_rx)} · ↑ ${bytes(node.total_tx)}`} />
+            </>
+          )}
           <Fact
             label="价格"
             value={node.price > 0
@@ -454,7 +459,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
               : "免费"}
           />
           <Fact label="剩余价值" value={remainingValue(node, fx.rate)} title={fxNote} />
-          <Fact label="到期时间" value={node.expires_at ?? FOREVER} />
+          <Fact label="到期时间" value={node.billing_cycle === "once" ? "一次性（无到期日）" : (node.expires_at ?? FOREVER)} />
         </dl>
 
         {node.remark && (
@@ -487,10 +492,10 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
           </div>
           {tab === "latency" && (
             <>
-              <Tab active={smooth} onClick={() => setSmooth((s) => !s)}>
+              <Tab active={smooth} onClick={() => setSmooth((s) => !s)} title="对延迟曲线做 5 点移动平均，过滤瞬时抖动">
                 平滑
               </Tab>
-              <Tab active={connect} onClick={() => setConnect((c) => !c)}>
+              <Tab active={connect} onClick={() => setConnect((c) => !c)} title="开启时跨过丢包/超时空缺连线；关闭后在超时位置留出断口">
                 连接断点
               </Tab>
             </>
@@ -525,16 +530,10 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
           // background picture too; the extra rem over the old bare column
           // pays for the card's own bottom padding.
           <Card
-            // `+ scrollY`, because getBoundingClientRect is measured from the
-            // viewport and this callback runs on every render; a live node
-            // re-renders every two seconds, so a scrolled page would re-derive the
-            // height from a top that has moved.
-            ref={(el) => {
-              if (el) setChartTop(el.getBoundingClientRect().top + scrollY)
-            }}
+            ref={chartCardRef}
             style={
               chartTop
-                ? { height: `calc(100svh - ${Math.round(chartTop)}px - 2rem)` }
+                ? { height: `calc(100svh - ${chartTop}px - 2rem)` }
                 : undefined
             }
             className="min-h-72 gap-3 p-4">
@@ -550,13 +549,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                 <ResponsiveContainer>
                   <ComposedChart data={pingRows}>
                     <CartesianGrid strokeDasharray="3 3" className="stroke-border" vertical={false} />
-                    <XAxis
-                      {...timeAxis(
-                        pingRows,
-                        Math.min(zoom?.[0] ?? 0, pingRows.length - 1),
-                        Math.min(zoom?.[1] ?? pingRows.length - 1, pingRows.length - 1),
-                      )}
-                    />
+                    <XAxis {...timeAxis(pingRows, brushFrom, brushTo)} />
                     {/* Not anchored at zero: these lines live in a narrow band
                         far from it, and zero flattens every wobble. */}
                     <YAxis unit="ms" width={52} domain={["auto", "auto"]} {...AXIS} />
@@ -567,7 +560,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                       // `dataKey` is `t7`/`s7`; the loss sits at `l7`.
                       formatter={(v, name, item) => {
                         const loss = Number(item?.payload?.[`l${String(item.dataKey).slice(1)}`] ?? 0)
-                        return [`${Number(v)} ms${loss > 0 ? ` · 丢 ${loss}%` : ""}`, name]
+                        return [`${Number(v).toFixed(1)} ms${loss > 0 ? ` · 丢 ${loss}%` : ""}`, name]
                       }}
                       contentStyle={{ fontSize: 12 }}
                     />
@@ -609,6 +602,8 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                       dataKey="ts"
                       height={22}
                       travellerWidth={8}
+                      startIndex={brushFrom}
+                      endIndex={brushTo}
                       tickFormatter={clockFor(hours)}
                       className="fill-muted"
                       stroke="var(--color-muted-foreground)"
@@ -710,7 +705,21 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
 
           {/* A rate has no total to be a fraction of, so this one climbs the
               ladder like CPU rather than pinning to a capacity. */}
-          <Panel title="网络速率">
+          <Panel
+            title="网络速率"
+            legend={(
+              <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
+                <span className="inline-flex items-center gap-1">
+                  <span className="inline-block h-0.5 w-3 bg-[var(--color-ok)]" aria-hidden />
+                  下行
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="inline-block h-0.5 w-3 bg-[var(--color-chart-1)]" aria-hidden />
+                  上行
+                </span>
+              </div>
+            )}
+          >
             <ResponsiveContainer>
               <LineChart data={metricRows}>
                 <CartesianGrid strokeDasharray="3 3" className="stroke-border" vertical={false} />

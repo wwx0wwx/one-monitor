@@ -3,7 +3,7 @@ import { Moon, Sun, Wrench } from "lucide-react"
 
 import { NodeCard } from "@/components/NodeCard"
 import { Summary } from "@/components/Summary"
-import { RegionPicker } from "@/components/RegionPicker"
+import { RegionPicker, UNKNOWN_REGION } from "@/components/RegionPicker"
 import { IpCapsule } from "@/components/IpCapsule"
 import { BackgroundLayer, ThemeSettingsButton } from "@/components/ThemeSettings"
 import { Button } from "@/components/ui/button"
@@ -223,21 +223,33 @@ export default function App() {
   const groups = [...new Set(sorted.map((n) => n.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"))
   // A group nobody files by hand: whatever expires within the week belongs to
   // it, and leaves again on its own the day it stops being this week's problem.
-  // Already-expired stays in -- un-renewed is the extreme case of expiring.
+  // One-time purchases never expire and are excluded.
   const EXPIRING = "即将到期"
   const expiring = sorted.filter((n) => {
+    if (n.billing_cycle === "once") return false
     const days = daysUntil(n.expires_at)
     return days !== null && days <= 7
   })
   // Red once any machine has slipped past: the worse fact wins the colour.
   const expired = expiring.some((n) => (daysUntil(n.expires_at) ?? 0) < 0)
   // Regions file themselves: every country code on the page becomes a filter of
-  // its own, deduped against the operator's own groups so a name means one
-  // thing however it arrived.
-  const regions = [...new Set(sorted.map((n) => n.country).filter(Boolean))]
+  // its own, deduped against the operator's own groups; unlocated nodes get an
+  // explicit 「未定位」 entry so region counts always sum to the fleet total.
+  const knownRegions = [...new Set(sorted.map((n) => n.country).filter(Boolean))]
     .filter((r) => !groups.includes(r))
     .sort()
-  const count = (name: string) => sorted.filter((n) => (name === EXPIRING ? expiring.some((e) => e.id === n.id) : groups.includes(name) ? n.group === name : n.country === name)).length
+  const hasUnknownRegion = sorted.some((n) => !n.country)
+  const regions = hasUnknownRegion ? [...knownRegions, UNKNOWN_REGION] : knownRegions
+  const matchesRegion = (n: Node, region: string) =>
+    region === UNKNOWN_REGION ? !n.country : n.country === region
+  const count = (name: string) =>
+    sorted.filter((n) =>
+      name === EXPIRING
+        ? expiring.some((e) => e.id === n.id)
+        : groups.includes(name)
+          ? n.group === name
+          : matchesRegion(n, name),
+    ).length
   // The pills stay thumb-sized on a phone (44px is the smallest a finger hits
   // without missing) and drop back to their compact height from sm up, so the
   // desktop row looks exactly as it did. The RegionPicker trigger wears the
@@ -310,7 +322,7 @@ export default function App() {
       ? expiring.some((e) => e.id === n.id)
       : groups.includes(group)
         ? n.group === group
-        : n.country === group
+        : matchesRegion(n, group)
   const shown = group ? sorted.filter(inGroup) : sorted
 
   return (
@@ -321,29 +333,25 @@ export default function App() {
         <div className="mx-auto max-w-[var(--content-w,1400px)] px-4 py-3 sm:px-6">
           {/* One way back to the list among the detail page's own; an
               operator's logo sits beside the site name. */}
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 sm:gap-3">
             {ts.layout.logo && (
               // max-w-32: an over-wide logo is clamped, or it pushes the site
               // name and the header's buttons off the right edge of a phone.
               <img src={ts.layout.logo} alt="" className="h-6 max-w-32 w-auto shrink-0 rounded-sm" loading="lazy" />
             )}
-            <button className="font-semibold transition-opacity hover:opacity-70" onClick={() => go(null)}>
+            <button className="shrink-0 whitespace-nowrap font-semibold transition-opacity hover:opacity-70" onClick={() => go(null)}>
               {me.site_name || "Monitor"}
             </button>
             {me.site_description?.trim() && (
               <span className="min-w-0 truncate text-xs text-muted-foreground">{me.site_description.trim()}</span>
             )}
             <div className="flex-1" />
-            {/* The panel is a separate app built into the hub, not part of this
-                theme, so this is a navigation rather than a route. The wording
-                lives in the hover text alone, the shape of an icon reading the
-                same signed in or out. */}
-            {/* max-sm:size-11 -- the header icons stay thumb-sized (44px) on a
-                phone and revert to 36px from sm up, keeping the desktop bar as
-                compact as it always was. */}
-            <Button variant="ghost" size="icon" asChild className="max-sm:size-11">
+            {/* Desktop displays explicit text so first-time visitors can find
+                sign-in/admin without hovering; mobile stays compact at 44px. */}
+            <Button variant="ghost" size="sm" asChild className="shrink-0 gap-1.5 max-sm:size-11 max-sm:px-0">
               <a href="/admin/" title={me.authed ? "进入后台" : "登录"} aria-label={me.authed ? "进入后台" : "登录"}>
-                <Wrench />
+                <Wrench className="size-4" />
+                <span className="hidden sm:inline">{me.authed ? "后台" : "登录"}</span>
               </a>
             </Button>
             {me.authed && <ThemeSettingsButton settings={ts} raw={me.theme} onSave={saveSettings} />}
@@ -353,7 +361,7 @@ export default function App() {
               onClick={toggleTheme}
               title="切换主题"
               aria-label="切换深浅色"
-              className="max-sm:size-11"
+              className="shrink-0 max-sm:size-11"
             >
               {dark ? <Sun /> : <Moon />}
             </Button>
@@ -396,7 +404,7 @@ export default function App() {
                 </button>
                 {ts.display.expiring && expiring.length > 0 && (
                   <button onClick={() => pick(group === EXPIRING ? "" : EXPIRING)} className={pill(group === EXPIRING)}>
-                    {EXPIRING} <span className={expired ? "text-red-700" : "text-orange-700"}>{expiring.length}</span>
+                    {EXPIRING} <span className={expired ? "text-red-700 dark:text-red-400" : "text-orange-700 dark:text-orange-400"}>{expiring.length}</span>
                   </button>
                 )}
                 {groups.map((g) => (
@@ -423,9 +431,9 @@ export default function App() {
               <p className="mt-1 text-xs">（站点管理员可从右上角「登录」进入后台，添加第一台服务器）</p>
             </div>
             ) : (
-              <div className="grid items-start gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                 {shown.map((n: Node) => (
-                  <NodeCard key={n.id} node={n} onOpen={() => go(n.id)} show={ts.display} />
+                  <NodeCard key={n.id} node={n} onOpen={() => go(n.id)} show={ts.display} authed={me.authed} />
                 ))}
               </div>
             )}

@@ -119,21 +119,49 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 /**
- * Fleet throughput, one sample per push. Held beside the stream that feeds it
- * rather than in the tile that draws it: the summary unmounts while a node page is
- * open, so a buffer held there would restart empty on every return. Two minutes at
- * the hub's push interval.
+ * Per-node throughput history, one snapshot per push. Held beside the stream
+ * that feeds it rather than in the summary tile so navigating to a node page
+ * and back keeps the sparkline warm, and filtering by group/region sums only
+ * the visible subset rather than the entire fleet.
  */
 const KEEP = 60
-export const speedHistory: { rx: number; tx: number }[] = []
+const speedSamples: Map<number, { rx: number; tx: number }>[] = []
 
-function sample(nodes: Node[]) {
-  const live = nodes.filter((n) => n.online && n.metrics)
-  speedHistory.push({
-    rx: live.reduce((s, n) => s + n.metrics!.net_rx, 0),
-    tx: live.reduce((s, n) => s + n.metrics!.net_tx, 0),
+export function recordSpeedSample(nodes: Pick<Node, "id" | "online" | "metrics">[]) {
+  const frame = new Map<number, { rx: number; tx: number }>()
+  for (const n of nodes) {
+    if (n.online && n.metrics) frame.set(n.id, { rx: n.metrics.net_rx, tx: n.metrics.net_tx })
+  }
+  speedSamples.push(frame)
+  if (speedSamples.length > KEEP) speedSamples.shift()
+}
+
+export function clearSpeedSamples() {
+  speedSamples.length = 0
+}
+
+/** Aggregated throughput series for a (possibly filtered) node slice. */
+export function speedSeriesFor(nodes: Pick<Node, "id" | "online" | "metrics">[]): { rx: number; tx: number }[] {
+  const ids = new Set(nodes.map((n) => n.id))
+  if (speedSamples.length === 0) {
+    const live = nodes.filter((n) => n.online && n.metrics)
+    return [{
+      rx: live.reduce((s, n) => s + n.metrics!.net_rx, 0),
+      tx: live.reduce((s, n) => s + n.metrics!.net_tx, 0),
+    }]
+  }
+  return speedSamples.map((frame) => {
+    let rx = 0
+    let tx = 0
+    for (const id of ids) {
+      const point = frame.get(id)
+      if (point) {
+        rx += point.rx
+        tx += point.tx
+      }
+    }
+    return { rx, tx }
   })
-  if (speedHistory.length > KEEP) speedHistory.shift()
 }
 
 /** A malformed report must not remove every other node from the page. */
@@ -165,11 +193,24 @@ export function useNodes() {
     let socket: WebSocket | null = null
     let poll: ReturnType<typeof setInterval> | null = null
     let retry: ReturnType<typeof setTimeout> | null = null
-    let closed = false
+    let stopped = false
+
+    const stop = () => {
+      stopped = true
+      socket?.close()
+      if (poll) {
+        clearInterval(poll)
+        poll = null
+      }
+      if (retry) {
+        clearTimeout(retry)
+        retry = null
+      }
+    }
 
     const receive = (list: Node[]) => {
       const safe = safeNodes(list)
-      sample(safe)
+      recordSpeedSample(safe)
       setNodes(safe)
       setError(null)
       setClosed(false)
@@ -180,7 +221,10 @@ export function useNodes() {
         .then((d) => receive(d.nodes))
         .catch((e: Error) => {
           setError(e.message)
-          if (e instanceof ApiError && e.status === 401) setClosed(true)
+          if (e instanceof ApiError && e.status === 401) {
+            stop()
+            setClosed(true)
+          }
         })
 
     fetchOnce()
@@ -190,6 +234,7 @@ export function useNodes() {
     // outlives a deploy would remain on the fallback poll for the rest of its
     // life, refreshing at a fifth of the live rate with no indication.
     const connect = () => {
+      if (stopped) return
       try {
         socket = new WebSocket(url)
       } catch {
@@ -206,19 +251,14 @@ export function useNodes() {
       }
       socket.onerror = () => socket?.close()
       socket.onclose = () => {
-        if (closed) return
+        if (stopped) return
         poll ??= setInterval(fetchOnce, 5000)
         retry = setTimeout(connect, 5000)
       }
     }
     connect()
 
-    return () => {
-      closed = true
-      socket?.close()
-      if (poll) clearInterval(poll)
-      if (retry) clearTimeout(retry)
-    }
+    return stop
   }, [])
 
   return { nodes, error, closed }

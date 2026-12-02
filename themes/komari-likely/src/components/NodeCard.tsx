@@ -54,6 +54,9 @@ export function Status({ node }: { node: Node }) {
  * `emph` is the card's corner: the whole phrase on one line, larger and bold,
  * against the renewal column opposite. */
 export function Uptime({ node, emph }: { node: Node; emph?: boolean }) {
+  // Never-connected nodes carry no uptime or outage duration; Status already
+  // labels them 「未接入」, so rendering 「离线」 beside it contradicts itself.
+  if (!node.online && !deployed(node)) return null
   const down = node.last_seen ? Date.now() / 1000 - node.last_seen : 0
   const text = node.online
     ? node.metrics
@@ -104,14 +107,19 @@ function trafficFoot(node: Node) {
     : `${bytes(monthUsage(node))} / ${FOREVER}`
 }
 
-// No date means nothing expires: a permanent host, or one with no renewal set. A
-// blank corner asserts neither.
+// No date or a one-time purchase means nothing expires. A blank corner asserts neither.
 function Expiry({ node }: { node: Node }) {
+  if (node.billing_cycle === "once") {
+    return <span className="tnum text-xs text-muted-foreground" title="一次性付费，无到期日">一次性</span>
+  }
   const days = daysUntil(node.expires_at)
   if (days === null) return <span className="tnum text-xs text-muted-foreground" title="永不到期">{FOREVER}</span>
-  // 12px small text needs >= 4.5:1: the -500/-600 oranges and reds fall short
-  // of it on both the light card and the dark one; -700 does not.
-  const tone = days < 0 ? "text-red-700" : days <= 7 ? "text-orange-700" : "text-muted-foreground"
+  // 12px small text needs >= 4.5:1 on both light and dark surfaces: -700 on light, -400 on dark.
+  const tone = days < 0
+    ? "text-red-700 dark:text-red-400"
+    : days <= 7
+      ? "text-orange-700 dark:text-orange-400"
+      : "text-muted-foreground"
   return (
     <span className={cn("tnum text-xs", tone)}>
       {days < 0 ? `已过期 ${-days} 天` : `${days} 天后到期`}
@@ -135,10 +143,11 @@ export type CardShow = { swap: boolean; speed: boolean; billing: boolean }
 
 const SHOW_ALL: CardShow = { swap: true, speed: true, billing: true }
 
-export function NodeCard({ node, onOpen, show = SHOW_ALL }: {
+export function NodeCard({ node, onOpen, show = SHOW_ALL, authed = false }: {
   node: Node
   onOpen: () => void
   show?: CardShow
+  authed?: boolean
 }) {
   const m = node.metrics
 
@@ -149,7 +158,7 @@ export function NodeCard({ node, onOpen, show = SHOW_ALL }: {
       // name and badges inside do not wrap, so on a phone the card would grow
       // past its column and scroll the page sideways. The truncate inside only
       // takes effect once the card is allowed to be narrower.
-      className="min-w-0 cursor-pointer gap-0 p-4 transition-all duration-200 hover:scale-[1.02] hover:shadow-lg"
+      className="h-full min-w-0 cursor-pointer gap-0 p-4 transition-all duration-200 hover:scale-[1.02] hover:shadow-lg"
       role="button"
       tabIndex={0}
       onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen())}
@@ -177,13 +186,13 @@ export function NodeCard({ node, onOpen, show = SHOW_ALL }: {
           the live figures blank beats a stretched card with one line in it. */}
       {deployed(node) ? (
         <>
-          <div className="mt-4 grid grid-cols-2 gap-x-4 gap-y-4">
+          <div className="my-4 grid grid-cols-2 gap-x-4 gap-y-4">
             {/* The core count belongs beside the word CPU: it is what the
                 percentage and the load averages are both measured against. */}
             <Meter
               label={`CPU ${node.cpu_cores} 核`}
               pct={m ? m.cpu : null}
-              foot={m ? m.load.map((n) => n.toFixed(2)).join(" ") : "—"}
+              foot={m ? `负载 ${m.load.map((n) => n.toFixed(2)).join(" ")}` : "—"}
             />
             <Meter
               label="内存"
@@ -216,11 +225,11 @@ export function NodeCard({ node, onOpen, show = SHOW_ALL }: {
             {show.speed && (
               <div className="grid min-w-0 grid-cols-[auto_1fr] items-baseline gap-x-2 gap-y-0.5 text-xs">
                 <span className="text-muted-foreground">网速</span>
-                <span className="tnum truncate font-medium">{m ? `↓ ${rate(m.net_rx)}` : "—"}</span>
+                <span className="tnum truncate font-medium" title="下行 / 入站">{m ? `↓ ${rate(m.net_rx)}` : "—"}</span>
                 {m && (
                   <>
                     <span aria-hidden />
-                    <span className="tnum truncate text-muted-foreground">↑ {rate(m.net_tx)}</span>
+                    <span className="tnum truncate text-muted-foreground" title="上行 / 出站">↑ {rate(m.net_tx)}</span>
                   </>
                 )}
               </div>
@@ -229,7 +238,7 @@ export function NodeCard({ node, onOpen, show = SHOW_ALL }: {
 
           {/* How long it has run lower left, what it costs and when lower
               right. */}
-          <div className="mt-4 flex items-end justify-between gap-3 border-t pt-3">
+          <div className="mt-auto flex items-end justify-between gap-3 border-t pt-3">
             <Uptime node={node} emph />
             {show.billing && (
               <div className="flex shrink-0 flex-col items-end gap-0.5">
@@ -240,17 +249,15 @@ export function NodeCard({ node, onOpen, show = SHOW_ALL }: {
           </div>
         </>
       ) : (
-        /* Never connected: nothing to plot, so the card stays short rather than
-           padding out to match its neighbours. */
-        <div className="mt-3">
+        <div className="mt-3 flex flex-1 flex-col">
           <p className="text-sm leading-relaxed text-muted-foreground">
-            还没有接入。在后台生成安装命令并执行一次。
+            {authed ? "还没有接入。在后台生成安装命令并执行一次。" : "等待节点上线"}
           </p>
           {/* What it costs and when it falls due are the operator's entries,
               known before the machine ever reports -- and the reason such a
               server can already sit in 即将到期. */}
           {show.billing && (
-            <div className="mt-3 flex justify-end border-t pt-3">
+            <div className="mt-auto flex justify-end border-t pt-3">
               <div className="flex flex-col items-end gap-0.5">
                 <Expiry node={node} />
                 <Price node={node} />

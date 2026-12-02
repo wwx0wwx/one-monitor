@@ -1,6 +1,7 @@
 import { useContext, useEffect, useState } from "react"
 
 import { DisplayContext } from "@/lib/display"
+import { CYCLE_DAYS, daysUntil } from "@/lib/format"
 
 /**
  * The day's published USD table -- never a hand-written approximation. Two
@@ -44,11 +45,15 @@ function readCache(): Table | undefined {
 // One load per tab however many detail pages open onto it.
 let inflight: Promise<Table | null> | null = null
 
+const FX_TIMEOUT_MS = 10_000
+
 async function load(): Promise<Table | null> {
   const ask = inflight ??= (async () => {
     for (const url of SOURCES) {
+      const control = new AbortController()
+      const timer = setTimeout(() => control.abort(), FX_TIMEOUT_MS)
       try {
-        const res = await fetch(url)
+        const res = await fetch(url, { signal: control.signal })
         if (!res.ok) continue
         const json = await res.json()
         // The two sources name their table's day differently; both are the day
@@ -69,7 +74,9 @@ async function load(): Promise<Table | null> {
           return fresh
         }
       } catch {
-        // This source is unreachable; the next one gets to answer.
+        // This source is unreachable or timed out; the next one gets to answer.
+      } finally {
+        clearTimeout(timer)
       }
     }
     return null
@@ -107,11 +114,13 @@ export function useCnyTable(): Table | null | undefined {
  *  not list the currency. */
 export function cnyPer(code: string, table: NonNullable<Table>): number | null {
   if (code === "CNY") return 1
-  // Optional chaining: the row may be absent -- a caller-built table, or a
-  // cache written by something else entirely -- and "not listed" is the
-  // honest answer for that, not a crash.
-  const perUsd = table.usd?.[code.toLowerCase()]
-  return perUsd && table.usd.cny ? table.usd.cny / perUsd : null
+  const key = code.toLowerCase()
+  // Own-property check guards against prototype keys like "constructor" or "toString".
+  if (!table.usd || !Object.hasOwn(table.usd, key)) return null
+  const perUsd = table.usd[key]
+  return typeof perUsd === "number" && Number.isFinite(perUsd) && perUsd > 0 && table.usd.cny > 0
+    ? table.usd.cny / perUsd
+    : null
 }
 
 /**
@@ -125,4 +134,34 @@ export function useCnyRate(code: string): { rate: number | null | undefined; dat
   if (code === "CNY") return { rate: 1 }
   if (!table) return { rate: table === undefined ? undefined : null }
   return { rate: cnyPer(code, table), date: table.date }
+}
+
+/**
+ * Summarises the daily burn and remaining value (in CNY) for a set of priced
+ * servers. One-time purchases have no recurring cycle; already-expired servers
+ * contribute neither daily burn nor remaining value so the two figures never
+ * contradict each other.
+ */
+export function summarizeCost(
+  nodes: { price: number; currency: string; billing_cycle: string; expires_at: string | null }[],
+  table: NonNullable<Table>,
+): { daily: number; value: number; approx: boolean; known: number } {
+  let daily = 0
+  let value = 0
+  let foreignUsed = false
+  let known = 0
+  for (const n of nodes) {
+    const span = CYCLE_DAYS[n.billing_cycle]
+    if (n.price <= 0 || !span) continue
+    const fx = cnyPer(n.currency, table)
+    if (fx === null) continue
+    known++
+    const days = daysUntil(n.expires_at)
+    // Already-expired servers are no longer actively incurring recurring cost.
+    if (days !== null && days < 0) continue
+    if (n.currency !== "CNY") foreignUsed = true
+    daily += (n.price * fx) / span
+    if (days !== null) value += (n.price * fx * Math.max(0, days)) / span
+  }
+  return { daily, value, approx: foreignUsed && (daily > 0 || value > 0), known }
 }
