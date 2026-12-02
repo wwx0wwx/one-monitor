@@ -36,15 +36,14 @@ jobs:
           INPUT_SHORT: ${{ inputs.short }}
         run: |
           short="${GITHUB_REF_NAME#theme-}"
-          # A short may itself contain hyphens (komari-likely), so only the
-          # trailing -v<version> segment is the tag's suffix: strip from the
-          # last hyphen, not the first.
-          short="${short%-*}"
+          # A short may itself contain hyphens (komari-likely), and a tag may
+          # carry a prerelease suffix (-v1.3.0-rc1), so strip from `-v<digit>`.
+          short="$(printf '%s' "$short" | sed 's/-v[0-9].*$//')"
           if [ "$GITHUB_REF_TYPE" != "tag" ]; then
             short="$INPUT_SHORT"
           fi
           case "$short" in
-            "" | *[!A-Za-z0-9-]*) echo "tag 里读不出主题的 short：$GITHUB_REF_NAME" >&2; exit 1 ;;
+            "" | *[!A-Za-z0-9_-]*) echo "tag 里读不出主题的 short：$GITHUB_REF_NAME" >&2; exit 1 ;;
           esac
           echo "short=$short" >> "$GITHUB_OUTPUT"
 
@@ -76,7 +75,11 @@ jobs:
           # third-party theme. preview.png is the panel's thumbnail, packaged
           # beside theme.json rather than inside dist/ because it is metadata
           # rather than content the theme serves.
-          tar czf theme.tar.gz dist theme.json preview.png
+          set -- dist theme.json
+          if [ -f preview.png ]; then
+            set -- "$@" preview.png
+          fi
+          tar czf theme.tar.gz "$@"
           sha256sum theme.tar.gz | cut -d' ' -f1 | tee theme.tar.gz.sha256
 
       # A manual dispatch builds and packages without publishing, so the path

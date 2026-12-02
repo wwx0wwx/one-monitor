@@ -147,10 +147,15 @@ jobs:
           merge-multiple: true
       - run: |
           set -eu
+          current="$(sed -n 's/^VERSION="\([^"]*\)"/\1/p' hub/install-hub.sh)"
+          if [ "$current" != "$GITHUB_REF_NAME" ]; then
+            echo "skipping pin: install-hub.sh targets ${current:-<unknown>}, not $GITHUB_REF_NAME"
+            exit 0
+          fi
           amd64="$(sha256sum bin/monitor-hub-x86_64-unknown-linux-musl | cut -d' ' -f1)"
           arm64="$(sha256sum bin/monitor-hub-aarch64-unknown-linux-musl | cut -d' ' -f1)"
-          sed -i "s|^PIN_amd64=.*|PIN_amd64="$amd64"|" hub/install-hub.sh
-          sed -i "s|^PIN_arm64=.*|PIN_arm64="$arm64"|" hub/install-hub.sh
+          sed -i "s|^PIN_amd64=.*|PIN_amd64=\"$amd64\"|" hub/install-hub.sh
+          sed -i "s|^PIN_arm64=.*|PIN_arm64=\"$arm64\"|" hub/install-hub.sh
           git config user.name "release-bot"
           git config user.email "noreply@github.com"
           git add hub/install-hub.sh
