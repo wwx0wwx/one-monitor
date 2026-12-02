@@ -206,9 +206,14 @@ fn manifest(root: &Path, short: &str) -> Option<Theme> {
     if data.len() > 64 * 1024 {
         return None;
     }
-    let theme: Theme = serde_json::from_slice(&data)
+    let mut theme: Theme = serde_json::from_slice(&data)
         .inspect_err(|e| tracing::warn!("{short}/theme.json 不是有效的 manifest，主题不会出现在列表里：{e}"))
         .ok()?;
+    if !theme.url.is_empty()
+        && !reqwest::Url::parse(&theme.url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+    {
+        theme.url.clear();
+    }
     (theme.short == short).then_some(theme)
 }
 

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -56,7 +56,10 @@ const LOCKOUT: Duration = Duration::from_secs(900);
 /// Refused rather than queued: a queue admits the same flood, merely later. The
 /// cost is that two simultaneous sign-ins require one to retry.
 const PASSWORD_CHECKS: usize = 1;
-static PASSWORD_GATE: Semaphore = Semaphore::const_new(PASSWORD_CHECKS);
+
+pub fn password_gate() -> Semaphore {
+    Semaphore::new(PASSWORD_CHECKS)
+}
 
 pub fn sha256(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
@@ -83,8 +86,59 @@ pub(crate) fn verify_password(password: &str, stored: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Runs Argon2 password hashing off the Tokio worker threads.
+pub async fn hash_password_async(password: String) -> Result<String> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| anyhow::anyhow!("hash task: {e}"))?
+}
+
+/// Runs Argon2 password verification off the Tokio worker threads.
+pub(crate) async fn verify_password_async(password: String, stored: String) -> bool {
+    tokio::task::spawn_blocking(move || verify_password(&password, &stored)).await.unwrap_or(false)
+}
+
+/// Re-authenticates a sensitive panel operation with the operator's current
+/// password (from JSON `current_password` or header `X-Current-Password`).
+/// Accepts either the main password or the recovery password so an operator
+/// who signed in via recovery can still disable TOTP or rotate credentials.
+pub async fn confirm_password(
+    app: &App,
+    headers: &HeaderMap,
+    body_password: Option<&str>,
+) -> Option<Response> {
+    let provided = body_password
+        .or_else(|| headers.get("x-current-password").and_then(|v| v.to_str().ok()))
+        .unwrap_or("");
+    if provided.is_empty() {
+        return Some((StatusCode::FORBIDDEN, "请输入当前密码以确认此敏感操作").into_response());
+    }
+    let main_hash = app.db.get("admin_password_hash");
+    let recovery_hash = app.db.get("emergency_password_hash").filter(|v| !v.is_empty());
+    let candidate = provided.to_owned();
+    let ok = {
+        let Ok(_permit) = app.password_gate.try_acquire() else {
+            return Some((StatusCode::TOO_MANY_REQUESTS, "验证繁忙，请稍后再试").into_response());
+        };
+        if let Some(stored) = main_hash {
+            if verify_password_async(candidate.clone(), stored).await {
+                true
+            } else if let Some(rec) = recovery_hash {
+                verify_password_async(candidate, rec).await
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if !ok {
+        return Some((StatusCode::FORBIDDEN, "当前密码不正确").into_response());
+    }
+    None
+}
+
 /// The throttle key for an address: the address itself, except that IPv6
-/// counts by its /64. One subscriber holds a /64, so the addresses in it are
 /// one party as often as they are many -- and a caller who owns the prefix can
 /// mint a fresh address per attempt, which by exact address would give every
 /// attempt its own empty counter. Counted by prefix, those attempts pool into
@@ -113,36 +167,29 @@ pub(crate) fn throttle_key(ip: IpAddr) -> IpAddr {
 ///
 /// In memory, like `Throttle`: the alternative is a table row, and a row a
 /// restart forgets costs nothing while the code is only six digits long.
+#[derive(Default)]
 pub struct TotpFailures {
-    seen: Mutex<(u32, Instant)>,
-}
-
-impl Default for TotpFailures {
-    fn default() -> Self {
-        // A window that has already elapsed rather than one starting at the
-        // process's birth: the first failure of the process begins a new one.
-        Self { seen: Mutex::new((0, Instant::now() - LOCKOUT)) }
-    }
+    seen: Mutex<(u32, Option<Instant>)>,
 }
 
 impl TotpFailures {
     pub(crate) fn locked(&self) -> bool {
         let (count, since) = *self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        count >= MAX_ATTEMPTS && since.elapsed() < LOCKOUT
+        count >= MAX_ATTEMPTS && since.is_some_and(|t| t.elapsed() < LOCKOUT)
     }
 
     pub(crate) fn record_failure(&self) {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.1.elapsed() >= LOCKOUT {
+        if seen.1.is_none_or(|t| t.elapsed() >= LOCKOUT) {
             // A new window starts at this failure rather than carrying the
             // previous window's count, which would lock out on the first try.
-            *seen = (0, Instant::now());
+            *seen = (0, Some(Instant::now()));
         }
         seen.0 += 1;
     }
 
     pub(crate) fn clear(&self) {
-        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = (0, Instant::now());
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = (0, None);
     }
 }
 
@@ -190,11 +237,12 @@ impl Throttle {
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    // HTTP/2 (RFC 9113 §8.2.3) permits proxies to forward split Cookie headers.
     headers
-        .get(header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
         .filter_map(|part| part.trim().split_once('='))
         .find(|(k, _)| *k == name)
         .map(|(_, v)| v.to_owned())
@@ -322,37 +370,40 @@ pub async fn login(
     if app.throttle.locked(ip) {
         return (StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试").into_response();
     }
-    // Held across the check below, which is its purpose.
-    let Ok(_permit) = PASSWORD_GATE.try_acquire() else {
-        return (StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试").into_response();
-    };
-    let mut credential = Credential::Password;
-    let verified = match app.db.get("admin_password_hash") {
-        Some(stored) if verify_password(&body.password, &stored) => true,
-        // The recovery password is the fallback path around the second factor;
-        // it is checked only when the main one did not match, so it cannot be
-        // discovered by trying the main one against it.
-        _ => {
-            let recovery = app.db.get("emergency_password_hash");
-            let hit = recovery.as_deref().is_some_and(|stored| verify_password(&body.password, stored));
-            if hit {
-                credential = Credential::Recovery;
+    let main_hash = app.db.get("admin_password_hash");
+    let recovery_hash = app.db.get("emergency_password_hash").filter(|v| !v.is_empty());
+    let has_totp = totp_bound(&app);
+    // Hold PASSWORD_GATE only across the CPU-bound Argon2 verification, not
+    // across subsequent DB or notification I/O.
+    let (verified, credential) = {
+        let Ok(_permit) = app.password_gate.try_acquire() else {
+            return (StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试").into_response();
+        };
+        let pw = body.password.clone();
+        if let Some(stored) = main_hash {
+            if verify_password_async(pw.clone(), stored).await {
+                (true, Credential::Password)
+            } else if let Some(rec) = recovery_hash {
+                let hit = verify_password_async(pw, rec).await;
+                (hit, if hit { Credential::Recovery } else { Credential::Password })
+            } else {
+                (false, Credential::Password)
             }
-            hit
+        } else {
+            (false, Credential::Password)
         }
     };
     if !verified {
         app.throttle.record_failure(ip);
-        return (StatusCode::UNAUTHORIZED, "密码不正确").into_response();
+        let msg = if has_totp { "密码或验证码不正确" } else { "密码不正确" };
+        return (StatusCode::UNAUTHORIZED, msg).into_response();
     }
     let via = match credential {
         Credential::Password => {
-            if totp_bound(&app) {
+            if has_totp {
                 // Counted globally as well as per address: see `TotpFailures`.
-                // Checked before the code is read, so a flood of wrong codes
-                // cannot keep spending argon2 on the password in front of them.
                 if app.totp.locked() {
-                    return (StatusCode::TOO_MANY_REQUESTS, "两步验证尝试过多，请稍后再试").into_response();
+                    return (StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试").into_response();
                 }
                 let code = body.code.as_deref().unwrap_or_default().trim().to_owned();
                 let Some(secret) = app.db.get("totp_secret").filter(|s| !s.is_empty()) else {
@@ -360,14 +411,9 @@ pub async fn login(
                         .into_response();
                 };
                 if !totp_fresh(&app, &secret, &code) {
-                    // Counted like a wrong password: the code is the other half
-                    // of the credential, and an unlimited guessing room against
-                    // six digits would spend them all. A code already accepted
-                    // lands here too, whatever half of the credential it
-                    // completed.
                     app.throttle.record_failure(ip);
                     app.totp.record_failure();
-                    return (StatusCode::UNAUTHORIZED, "验证码不正确，请确认时间同步后重试").into_response();
+                    return (StatusCode::UNAUTHORIZED, "密码或验证码不正确").into_response();
                 }
                 app.totp.clear();
             }
@@ -405,8 +451,32 @@ pub async fn logout(State(app): State<crate::Shared>, headers: HeaderMap) -> Res
 /// secret only, so there is no issuer or label to get wrong. Nothing is stored
 /// yet -- the binding completes only once a code derived from this secret is
 /// confirmed, so an abandoned dialog leaves the sign-in path exactly as it was.
+/// Server-issued TOTP secrets awaiting confirmation (10-minute TTL, bounded).
+/// Prevents a caller from binding an empty or attacker-chosen secret directly.
+const PENDING_TOTP_TTL: Duration = Duration::from_secs(600);
+const MAX_PENDING_TOTP: usize = 32;
+static PENDING_TOTP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn remember_pending_totp(secret: &str) {
+    let mut map = PENDING_TOTP.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, issued| issued.elapsed() < PENDING_TOTP_TTL);
+    if map.len() >= MAX_PENDING_TOTP {
+        if let Some(oldest) = map.iter().min_by_key(|(_, t)| *t).map(|(k, _)| k.clone()) {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(secret.to_owned(), Instant::now());
+}
+
+fn take_pending_totp(secret: &str) -> bool {
+    let mut map = PENDING_TOTP.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, issued| issued.elapsed() < PENDING_TOTP_TTL);
+    map.remove(secret).is_some()
+}
+
 pub async fn totp_begin(_: crate::api::Admin, State(_): State<crate::Shared>) -> Response {
     let secret = BASE32_NOPAD.encode(&rand::random::<[u8; 20]>());
+    remember_pending_totp(&secret);
     Json(serde_json::json!({"secret": secret})).into_response()
 }
 
@@ -414,32 +484,49 @@ pub async fn totp_begin(_: crate::api::Admin, State(_): State<crate::Shared>) ->
 pub struct TotpConfirm {
     secret: String,
     code: String,
+    #[serde(default)]
+    current_password: Option<String>,
 }
 
-/// Completes the binding by proving the authenticator and the hub hold the
-/// same secret: the code must be one this secret produces right now.
+/// Completes the binding by proving the operator's current password, a
+/// hub-issued secret (at least 160 bits), and a live code from that secret.
 pub async fn totp_confirm(
     _: crate::api::Admin,
     State(app): State<crate::Shared>,
+    headers: HeaderMap,
     Json(body): Json<TotpConfirm>,
 ) -> Response {
-    if !totp_fresh(&app, &body.secret, body.code.trim()) {
+    if let Some(resp) = confirm_password(&app, &headers, body.current_password.as_deref()).await {
+        return resp;
+    }
+    let secret = body.secret.trim().to_ascii_uppercase();
+    let decoded_ok = BASE32_NOPAD.decode(secret.as_bytes()).is_ok_and(|raw| raw.len() >= 20);
+    if !decoded_ok || !take_pending_totp(&secret) {
+        return (StatusCode::BAD_REQUEST, "密钥无效或已过期，请重新点击「启用两步验证」生成").into_response();
+    }
+    if !totp_fresh(&app, &secret, body.code.trim()) {
+        // Put the pending secret back so the user can retry a mistyped code
+        // without rescanning the QR code.
+        remember_pending_totp(&secret);
         return (StatusCode::BAD_REQUEST, "验证码不正确，请确认时间同步后重试").into_response();
     }
     // `totp_fresh` has spent the confirming code: it must not open the sign-in
     // page as well, inside the same window, through the secret it just bound.
-    match app.db.set("totp_secret", body.secret.trim()) {
+    match app.db.set("totp_secret", &secret) {
         Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
-/// Removes the second factor. An authenticated session stands behind this, as
-/// behind every panel write. The secret goes first and the replay mark second:
-/// between a failed second write the old secret would still be bound, and a
-/// zeroed mark would reopen the window for codes it had already spent. Left
-/// un-zeroed the stale mark can only refuse codes -- nothing is bound to it.
-pub async fn totp_disable(_: crate::api::Admin, State(app): State<crate::Shared>) -> Response {
+/// Removes the second factor after verifying the current password.
+pub async fn totp_disable(
+    _: crate::api::Admin,
+    State(app): State<crate::Shared>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = confirm_password(&app, &headers, None).await {
+        return resp;
+    }
     match app.db.set("totp_secret", "") {
         Ok(()) => {
             let _ = app.db.set("totp_last_step", "0");
@@ -519,11 +606,15 @@ pub fn client_ip(
             return ip.to_canonical();
         }
     }
+    // Read the rightmost address across all X-Forwarded-For headers (proxies may
+    // append a second header rather than folding onto the first).
     headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit(',').next())
-        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .rev()
+        .find_map(|part| part.trim().parse::<IpAddr>().ok())
         .map_or(peer, |ip| ip.to_canonical())
 }
 
@@ -712,25 +803,12 @@ mod tests {
     /// arena for the life of the process.
     #[test]
     fn the_password_gate_refuses_a_flood_rather_than_queueing_it() {
-        // The gate is one global permit, and any login-route test running in
-        // parallel holds it across its argon2 for a moment. Waiting here is
-        // not the behaviour under test -- the refusal past the limit, below,
-        // is -- so the first grab retries while that neighbour finishes, and
-        // the assert only fires if it never comes back at all.
-        let held: Vec<_> = (0..PASSWORD_CHECKS)
-            .map(|_| {
-                for _ in 0..200 {
-                    if let Ok(permit) = PASSWORD_GATE.try_acquire() {
-                        return permit;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                panic!("a login-route test never released the gate")
-            })
-            .collect();
-        assert!(PASSWORD_GATE.try_acquire().is_err(), "the attempt past the limit must be refused");
+        let gate = password_gate();
+        let held: Vec<_> =
+            (0..PASSWORD_CHECKS).map(|_| gate.try_acquire().expect("permit within limit")).collect();
+        assert!(gate.try_acquire().is_err(), "the attempt past the limit must be refused");
         drop(held);
-        assert!(PASSWORD_GATE.try_acquire().is_ok(), "permits come back when the checks finish");
+        assert!(gate.try_acquire().is_ok(), "permits come back when the checks finish");
     }
 
     /// RFC 6238 against published vectors: a known key and step must produce
@@ -1024,5 +1102,50 @@ mod tests {
         // few times is not remembered for it.
         t.clear();
         assert!(!t.locked());
+    }
+
+    #[test]
+    fn split_cookie_and_xff_headers_are_both_read() {
+        let mut h = HeaderMap::new();
+        h.append(header::COOKIE, "other=1".parse().unwrap());
+        h.append(header::COOKIE, "monitor_session=abc123".parse().unwrap());
+        assert_eq!(cookie_value(&h, COOKIE).as_deref(), Some("abc123"));
+
+        let mut xff = HeaderMap::new();
+        xff.append("x-forwarded-for", "1.2.3.4".parse().unwrap());
+        xff.append("x-forwarded-for", "198.51.100.7".parse().unwrap());
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(client_ip(false, false, "", &xff, peer).to_string(), "198.51.100.7");
+    }
+
+    #[tokio::test]
+    async fn totp_confirm_rejects_empty_or_unissued_secret_and_requires_password() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let app = std::sync::Arc::new(crate::App::for_test(db));
+        let pw = "operator-secret-pw";
+        app.db.set("admin_password_hash", &hash_password(pw).unwrap()).unwrap();
+        let empty_code = totp_at(&[], Utc::now().timestamp() / 30);
+
+        let res = totp_confirm(
+            crate::api::Admin,
+            State(app.clone()),
+            HeaderMap::new(),
+            Json(TotpConfirm { secret: String::new(), code: empty_code, current_password: Some(pw.into()) }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(!totp_bound(&app));
+
+        // Even a 20-byte random secret that was not issued by totp_begin is refused.
+        let forged = BASE32_NOPAD.encode(&[7u8; 20]);
+        let forged_code = totp_at(&[7u8; 20], Utc::now().timestamp() / 30);
+        let res = totp_confirm(
+            crate::api::Admin,
+            State(app.clone()),
+            HeaderMap::new(),
+            Json(TotpConfirm { secret: forged, code: forged_code, current_password: Some(pw.into()) }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 }

@@ -15,7 +15,7 @@ use tracing::debug;
 
 use crate::agent_ws::Agent;
 use crate::auth::{
-    authed, client_ip, current_session, hash_password, issue_session, issued_at, random_token, trust_cf_ip,
+    authed, client_ip, current_session, issue_session, issued_at, random_token, trust_cf_ip,
     trust_private_xff, trusted_proxies, with_cookies,
 };
 use crate::db::{ChecksumMismatch, Node, NodePatch, PingTask, Traffic, TrafficPatch};
@@ -435,13 +435,8 @@ pub async fn live_ws(State(app): State<Shared>, headers: HeaderMap, upgrade: Web
     // courtesy this hub should not be the last line of. An Origin naming
     // another host is refused here, exactly as a cross-site write is below;
     // requests without one (curl, the agent installer) pass untouched.
-    if let (Some(origin), Some(host)) = (
-        headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()),
-        headers.get(header::HOST).and_then(|v| v.to_str().ok()),
-    ) {
-        if !crate::origin_names_host(origin, host) {
-            return (StatusCode::FORBIDDEN, "cross-origin WebSocket refused").into_response();
-        }
+    if !crate::origin_matches_request(&app, &headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin WebSocket refused").into_response();
     }
     // The digest rather than the result: signing out must reach a stream already
     // running, and only the row it names can report whether it has.
@@ -1340,7 +1335,10 @@ pub async fn db_stats(_: Admin, State(app): State<Shared>) -> Response {
 /// response streams. A client that disconnects partway -- while the copy is
 /// being made as much as during the download -- leaves nothing behind, and
 /// nothing on disk outlives the request.
-pub async fn db_backup(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn db_backup(_: Admin, State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if let Some(resp) = crate::auth::confirm_password(&app, &headers, None).await {
+        return resp;
+    }
     let path = scratch_path(&app, "backup");
     // Off the runtime: this reads the entire database while holding the
     // connection the agents write through.
@@ -1558,9 +1556,18 @@ pub async fn db_vacuum(_: Admin, State(app): State<Shared>) -> Response {
 pub async fn upload_theme(
     _: Admin,
     State(app): State<Shared>,
+    headers: HeaderMap,
     Query(chunk): Query<Chunk>,
     body: axum::body::Body,
 ) -> Response {
+    // Re-authenticate at the start of an upload (fail fast) and on the final
+    // piece (unless it was already checked as a single-chunk upload at offset 0).
+    let checked_start = chunk.offset == 0;
+    if checked_start {
+        if let Some(resp) = crate::auth::confirm_password(&app, &headers, None).await {
+            return resp;
+        }
+    }
     // As in `db_restore`: one theme upload at a time, for the same reason.
     let _upload = THEME_UPLOAD.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
     let path = app.themes.join(".upload.tar.gz");
@@ -1571,6 +1578,11 @@ pub async fn upload_theme(
     };
     if received < chunk.total {
         return Json(json!({"received": received})).into_response();
+    }
+    if !checked_start {
+        if let Some(resp) = crate::auth::confirm_password(&app, &headers, None).await {
+            return resp;
+        }
     }
 
     // Moved off the shared upload name for the same reason as the restore path: a
@@ -1959,6 +1971,43 @@ pub async fn settings(_: Admin, State(app): State<Shared>) -> Json<Value> {
 /// afterwards -- on a later key, in whatever order the map iterates -- carries no
 /// Set-Cookie, signing the admin out of every device through a password change
 /// the UI reported as rejected.
+/// Validates a single HTTPS URL without control characters or whitespace.
+fn valid_https_url(value: &str) -> bool {
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    reqwest::Url::parse(value).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some())
+}
+
+/// Validates a `light|dark` background image setting: empty, or 1-2 segments
+/// separated by `|`, where each non-empty segment is a valid `https://` URL.
+fn valid_bg_urls(value: &str) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    if value.chars().count() > 500 {
+        return false;
+    }
+    let parts: Vec<&str> = value.split('|').collect();
+    if parts.len() > 2 || parts.iter().all(|p| p.is_empty()) {
+        return false;
+    }
+    parts.iter().all(|p| p.is_empty() || valid_https_url(p))
+}
+
+fn valid_github_proxy(value: &str) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    let Ok(url) = reqwest::Url::parse(value) else { return false };
+    if url.scheme() != "https" || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(host) = url.host_str() else { return false };
+    let bare = host.trim_matches(|c| c == '[' || c == ']');
+    !bare.parse::<std::net::IpAddr>().is_ok_and(crate::notify::forbidden_ip)
+}
+
 fn setting_error(app: &App, key: &str, value: &Value) -> Option<String> {
     // Settings are stored as text. A caller sending the natural JSON type --
     // `{"public_page": false}`, `{"retention_days": 7}` -- was formerly skipped by
@@ -1977,21 +2026,18 @@ fn setting_error(app: &App, key: &str, value: &Value) -> Option<String> {
         // Read as on unless it is exactly "off", so a value that is neither
         // would be stored, read back as a setting that was made, and leave the
         // status page public for whoever meant to close it.
-        "public_page" if !matches!(value, "on" | "off") => {
-            Some("public_page must be on or off".into())
-        }
-        "auto_join_ping" if !matches!(value, "on" | "off") => {
-            Some("auto join must be on or off".into())
-        }
+        "public_page" if !matches!(value, "on" | "off") => Some("public_page must be on or off".into()),
+        "auto_join_ping" if !matches!(value, "on" | "off") => Some("auto join must be on or off".into()),
         "cf_connecting_ip" if !matches!(value, "on" | "off") => {
             Some("cf_connecting_ip must be on or off".into())
         }
         // Addresses and networks whose X-Forwarded-For the hub reads, checked
         // entry by entry: each one grants a slice of the trust the per-address
         // lockout stands on, so a half-parsed entry must not stand at all.
-        "trusted_proxies" if !crate::auth::trusted_proxies_valid(value) => {
-            Some("trusted proxies must be addresses or networks, like 172.18.0.4 or 10.0.0.0/24, comma-separated".into())
-        }
+        "trusted_proxies" if !crate::auth::trusted_proxies_valid(value) => Some(
+            "trusted proxies must be addresses or networks, like 172.18.0.4 or 10.0.0.0/24, comma-separated"
+                .into(),
+        ),
         "geoip_provider" if !matches!(value, "ipinfo" | "maxmind" | "dbip") => {
             Some("geoip provider must be ipinfo, maxmind or dbip".into())
         }
@@ -2010,31 +2056,31 @@ fn setting_error(app: &App, key: &str, value: &Value) -> Option<String> {
         // here; over http:// anyone on the path between the hub and the mirror
         // chooses that binary, while the node still sees a valid TLS connection to
         // the hub.
-        "github_proxy" if !(value.is_empty() || value.starts_with("https://")) => {
-            Some("GitHub proxy must start with https://: the agent binary is fetched through it and installed on every node".into())
+        "github_proxy" if !valid_github_proxy(value) => Some(
+            "GitHub proxy must be a valid https:// URL and cannot target cloud metadata addresses".into(),
+        ),
+        "current_password" => None,
+        "admin_password" if value.chars().count() < 12 => {
+            Some("password must be at least 12 characters".into())
         }
-        "admin_password" if value.len() < 12 => Some("password must be at least 12 characters".into()),
         "admin_password" => None,
         // The recovery credential gets the same floor: it bypasses the second
         // factor, so a weak one would spend that strength twice over.
-        "emergency_password" if !value.is_empty() && value.len() < 12 => {
+        "emergency_password" if !value.is_empty() && value.chars().count() < 12 => {
             Some("emergency password must be at least 12 characters, or empty to clear".into())
         }
         "emergency_password" => None,
         // ---- what the status page shows: the theme's display settings ----
         "bg_enabled" | "cost_public" | "show_busiest" | "show_swap" | "show_speed" | "show_billing"
-        | "ip_capsule" | "expiring_group" | "region_group" | "trust_private_xff"
-        | "flags_cdn" | "fx_api"
+        | "ip_capsule" | "expiring_group" | "region_group" | "trust_private_xff" | "flags_cdn" | "fx_api"
             if !matches!(value, "on" | "off") =>
         {
             Some(format!("{key} must be on or off"))
         }
         // The visitor's browser fetches the picture, not the hub, so on an
-        // https page the link must itself be https or nothing renders at all.
-        "bg_desktop" | "bg_mobile"
-            if !(value.is_empty() || (value.starts_with("https://") && value.chars().count() <= 500)) =>
-        {
-            Some("背景图链接必须以 https:// 开头且不超过 500 字符".into())
+        // https page both light and dark links (if `light|dark`) must be https.
+        "bg_desktop" | "bg_mobile" if !valid_bg_urls(value) => {
+            Some("背景图链接必须以 https:// 开头（支持 亮色|暗色）且不超过 500 字符".into())
         }
         "bg_opacity" if !value.parse::<u8>().is_ok_and(|v| v <= 100) => {
             Some("bg_opacity must be a number from 0 to 100".into())
@@ -2042,9 +2088,7 @@ fn setting_error(app: &App, key: &str, value: &Value) -> Option<String> {
         "bg_blur" if !value.parse::<u8>().is_ok_and(|v| v <= 20) => {
             Some("bg_blur must be a number from 0 to 20".into())
         }
-        "bg_fit" if !matches!(value, "cover" | "contain") => {
-            Some("bg_fit must be cover or contain".into())
-        }
+        "bg_fit" if !matches!(value, "cover" | "contain") => Some("bg_fit must be cover or contain".into()),
         // The object-position the picture is fitted from: `cover,top` keeps the
         // top of a portrait the crop would otherwise take from the middle.
         "bg_position" if !matches!(value, "center" | "top" | "bottom" | "left" | "right") => {
@@ -2056,9 +2100,7 @@ fn setting_error(app: &App, key: &str, value: &Value) -> Option<String> {
             Some("content_width must be a number from 1000 to 2560".into())
         }
         // Fetched by the visitor's browser like the background pictures.
-        "logo_url"
-            if !(value.is_empty() || (value.starts_with("https://") && value.chars().count() <= 500)) =>
-        {
+        "logo_url" if !(value.is_empty() || (valid_https_url(value) && value.chars().count() <= 500)) => {
             Some("Logo 链接必须以 https:// 开头且不超过 500 字符".into())
         }
         // The frost sliders' whole span is the operator's call: taken together
@@ -2091,49 +2133,68 @@ pub async fn save_settings(
             return bad(&message);
         }
     }
-    // Set when the password changed, so the caller receives a fresh session rather
-    // than being logged out by their own change.
-    let mut reissued = String::new();
-    // The replacement session records where it was issued, like every other.
-    let ip =
-        client_ip(trust_cf_ip(&app), trust_private_xff(&app), &trusted_proxies(&app), &headers, peer.ip());
+    let changing_main = map.contains_key("admin_password");
+    let changing_recovery = map.contains_key("emergency_password");
+    if changing_main || changing_recovery {
+        let current = map.get("current_password").and_then(Value::as_str);
+        if let Some(resp) = crate::auth::confirm_password(&app, &headers, current).await {
+            return resp;
+        }
+    }
+
+    // Prepare every derived value (including off-thread Argon2 hashes) before
+    // writing a single row, and drop sessions only after all settings succeed
+    // so a failing write can never sign out the caller without issuing a cookie.
+    let mut writes: Vec<(String, String)> = Vec::with_capacity(map.len() + 1);
     for (key, value) in map {
+        if key == "current_password" {
+            continue;
+        }
         let value = value.as_str().unwrap_or_default();
-        // Changing the password logs out every existing session; the caller
-        // receives a replacement.
         if key == "admin_password" {
-            match hash_password(value).and_then(|h| {
-                app.db.set("admin_password_hash", &h)?;
-                app.db.drop_all_sessions()?;
-                issue_session(&app, &headers, ip)
-            }) {
-                Ok(cookie) => reissued = cookie,
+            let hashed = match crate::auth::hash_password_async(value.to_owned()).await {
+                Ok(h) => h,
                 Err(e) => return fail(e),
+            };
+            writes.push(("admin_password_hash".into(), hashed));
+            // Rotating the main password retires any old recovery password
+            // unless the same request explicitly sets a new one.
+            if !changing_recovery {
+                writes.push(("emergency_password_hash".into(), String::new()));
             }
             continue;
         }
-        // The recovery credential stands outside the sessions: setting it does
-        // not sign anyone out, and clearing it (empty string) removes the
-        // fallback path entirely.
         if key == "emergency_password" {
-            if value.is_empty() {
-                if let Err(e) = app.db.set("emergency_password_hash", "") {
-                    return fail(e);
-                }
+            let hashed = if value.is_empty() {
+                String::new()
             } else {
-                match hash_password(value) {
-                    Ok(h) => {
-                        if let Err(e) = app.db.set("emergency_password_hash", &h) {
-                            return fail(e);
-                        }
-                    }
+                match crate::auth::hash_password_async(value.to_owned()).await {
+                    Ok(h) => h,
                     Err(e) => return fail(e),
                 }
-            }
+            };
+            writes.push(("emergency_password_hash".into(), hashed));
             continue;
         }
-        if let Err(e) = app.db.set(key, value) {
+        writes.push((key.clone(), value.to_owned()));
+    }
+    for (k, v) in &writes {
+        if let Err(e) = app.db.set(k, v) {
             return fail(e);
+        }
+    }
+    let mut reissued = String::new();
+    if changing_main {
+        let ip = client_ip(
+            trust_cf_ip(&app),
+            trust_private_xff(&app),
+            &trusted_proxies(&app),
+            &headers,
+            peer.ip(),
+        );
+        match app.db.drop_all_sessions().and_then(|()| issue_session(&app, &headers, ip)) {
+            Ok(cookie) => reissued = cookie,
+            Err(e) => return fail(e),
         }
     }
     // A display setting saved from the status page is on the page on its next
@@ -3368,15 +3429,40 @@ mod tests {
     #[tokio::test]
     async fn changing_the_password_kills_other_sessions_but_not_the_caller() {
         let app = std::sync::Arc::new(app());
+        let old_pw = "initial-password-123";
+        app.db.set("admin_password_hash", &crate::auth::hash_password(old_pw).unwrap()).unwrap();
+        app.db
+            .set("emergency_password_hash", &crate::auth::hash_password("old-recovery-pass!").unwrap())
+            .unwrap();
         let stale = random_token();
         app.db.create_session(&sha256(&stale), Utc::now().timestamp() + 3_600, "").unwrap();
 
-        let body = Json(json!({"admin_password": "a-long-enough-password"}));
+        // Missing or wrong current_password is refused.
+        let denied = save_settings(
+            Admin,
+            axum::extract::State(app.clone()),
+            test_peer(),
+            HeaderMap::new(),
+            Json(json!({"admin_password": "a-long-enough-password"})),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert!(app.db.session_valid(&sha256(&stale)), "denied change keeps sessions");
+
+        let body = Json(json!({
+            "current_password": old_pw,
+            "admin_password": "a-long-enough-password"
+        }));
         let response =
             save_settings(Admin, axum::extract::State(app.clone()), test_peer(), HeaderMap::new(), body)
                 .await;
-
+        assert_eq!(response.status(), StatusCode::OK);
         assert!(!app.db.session_valid(&sha256(&stale)), "sessions must not outlive the old password");
+        assert_eq!(
+            app.db.get("emergency_password_hash").as_deref(),
+            Some(""),
+            "rotating the main password retires any old recovery password"
+        );
 
         // The caller receives a replacement rather than being logged out by its
         // own password change.
@@ -3437,6 +3523,32 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(app.db.get("admin_password_hash").is_none(), "the password must not have changed");
         assert!(app.db.session_valid(&sha256(&live)), "a rejected change must not log anyone out");
+
+        // Four CJK characters are 12 UTF-8 bytes but only 4 characters: refused.
+        let cjk = save_settings(
+            Admin,
+            axum::extract::State(app.clone()),
+            test_peer(),
+            HeaderMap::new(),
+            Json(json!({"emergency_password": "一二三四"})),
+        )
+        .await;
+        assert_eq!(cjk.status(), StatusCode::BAD_REQUEST);
+
+        // Background light|dark URLs must validate BOTH segments as https://.
+        assert!(setting_error(
+            &app,
+            "bg_desktop",
+            &json!("https://ok.example/a.png|http://bad.example/b.png")
+        )
+        .is_some());
+        assert!(setting_error(
+            &app,
+            "bg_desktop",
+            &json!("https://ok.example/a.png|https://ok.example/b.png")
+        )
+        .is_none());
+        assert!(setting_error(&app, "github_proxy", &json!("https://100.100.100.200/")).is_some());
     }
 
     /// Housekeeping clamps whatever it finds, so an unparsable value is not an
@@ -3568,9 +3680,13 @@ mod tests {
                 .count()
         };
 
+        let pw = "backup-test-password";
+        app.db.set("admin_password_hash", &crate::auth::hash_password(pw).unwrap()).unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-current-password", pw.parse().unwrap());
         let handler = tokio::spawn({
             let app = app.clone();
-            async move { db_backup(Admin, State(app)).await }
+            async move { db_backup(Admin, State(app), hdrs).await }
         });
         // The moment the copy exists on disk is the moment to walk out on it.
         for _ in 0..2000 {

@@ -65,18 +65,33 @@ fn reader(app: &App) -> Option<Arc<Reader<Vec<u8>>>> {
     Some(shared)
 }
 
+/// Outcome of local GeoIP resolution: distinguishes "online provider selected"
+/// from "local provider selected, no database or IP not found" so a local-only
+/// configuration never silently leaks node IPs to ipinfo.io.
+pub enum Lookup {
+    Found(String),
+    Miss,
+    Online,
+}
+
 /// The country for `ip` from the local database, when the selected provider is
-/// a local one and its database is present. `None` leaves the badge hidden,
-/// the same state an unreachable online lookup leaves.
-pub fn lookup(app: &App, ip: &str) -> Option<String> {
+/// a local one and its database is present. `Miss` leaves the badge hidden
+/// without any outbound request; `Online` tells the caller to use ipinfo.io.
+pub fn lookup(app: &App, ip: &str) -> Lookup {
     if !matches!(provider(app), "maxmind" | "dbip") {
-        return None;
+        return Lookup::Online;
     }
-    let reader = reader(app)?;
-    let address: IpAddr = ip.parse().ok()?;
-    let found = reader.lookup(address).ok()?.decode::<maxminddb::geoip2::Country>().ok()??;
-    let code = found.country.iso_code?;
-    Some(code.to_ascii_uppercase())
+    let Some(reader) = reader(app) else { return Lookup::Miss };
+    let Ok(address) = ip.parse::<IpAddr>() else { return Lookup::Miss };
+    let code = reader
+        .lookup(address)
+        .ok()
+        .and_then(|res| res.decode::<maxminddb::geoip2::Country>().ok().flatten())
+        .and_then(|found| found.country.iso_code);
+    match code {
+        Some(cc) => Lookup::Found(cc.to_ascii_uppercase()),
+        None => Lookup::Miss,
+    }
 }
 
 /// When the local database was last replaced, and how large it is: what the
@@ -302,5 +317,15 @@ mod tests {
         assert_eq!(std::fs::metadata(&dst).unwrap().len(), 16, "truncated at the cap");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_geoip_provider_never_falls_back_to_online_ipinfo() {
+        let app = App::for_test(crate::db::Db::open(":memory:").unwrap());
+        assert!(matches!(lookup(&app, "1.1.1.1"), Lookup::Online));
+        app.db.set("geoip_provider", "maxmind").unwrap();
+        assert!(matches!(lookup(&app, "1.1.1.1"), Lookup::Miss));
+        app.db.set("geoip_provider", "dbip").unwrap();
+        assert!(matches!(lookup(&app, "1.1.1.1"), Lookup::Miss));
     }
 }

@@ -180,11 +180,11 @@ pub fn setting_error(key: &str, value: &str) -> Option<String> {
                 return Some("webhook URL must start with http:// or https://".into());
             }
             let literal = url.as_ref().and_then(|u| u.host_str()).is_some_and(|host| {
-                host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>().is_ok_and(link_local)
+                host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>().is_ok_and(forbidden_ip)
             });
             (literal).then_some(
-                "the webhook host is a link-local address, where nothing receives \
-                 notifications -- only the cloud metadata services answer there",
+                "the webhook host is a cloud metadata or link-local address, where nothing receives \
+                 notifications",
             )
         }
         "notify_webhook_body" => serde_json::from_str::<Value>(&render(value, &sample(), r#"s"i\te"#, true))
@@ -343,33 +343,82 @@ fn client() -> Result<&'static reqwest::Client, Failure> {
 /// session turned hostile -- a stolen cookie, a cross-site write -- would
 /// otherwise read the instance's identity credentials out of the metadata
 /// endpoint through this channel, which sends whatever the URL's owner asks.
-fn link_local(ip: IpAddr) -> bool {
+/// Addresses where cloud instance metadata endpoints live and no notification
+/// relay belongs:
+/// - IPv4 link-local `169.254.0.0/16` (AWS/GCP/Azure IMDS)
+/// - IPv4 CGNAT `100.64.0.0/10` (Alibaba Cloud ECS IMDS `100.100.100.200`)
+/// - IPv6 link-local `fe80::/10`
+/// - AWS IPv6 IMDS `fd00:ec2::254`
+pub(crate) fn forbidden_ip(ip: IpAddr) -> bool {
+    const AWS_V6_IMDS: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
     match ip.to_canonical() {
-        IpAddr::V4(v4) => v4.is_link_local(),
-        // The stable library has no predicate for IPv6 link-local (fe80::/10).
-        IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_link_local() || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0 == 0xfe80) || v6 == AWS_V6_IMDS,
     }
 }
 
-/// Whether a webhook URL names a link-local target, by literal or by
-/// resolution at the moment of sending.
-///
-/// Resolved here rather than trusted to the connection: reqwest resolves
-/// independently when it connects, so a name that flips between answers can
-/// still reach the address it hands the client rather than the one checked.
-/// Redirects are already refused outright, which is the other way a forbidden
-/// address hides behind an innocent one; this closes the door a plain URL
-/// walks through. Resolution errors are left to the fetch, which reports them
-/// as it always did.
-async fn link_local_target(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else { return false };
-    let Some(host) = parsed.host_str() else { return false };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return link_local(ip);
+/// Resolves a webhook target once, rejects any cloud-metadata/link-local
+/// answer, and returns a client pinned to the verified addresses so reqwest
+/// never performs a second DNS lookup (closing DNS-rebinding TOCTOU).
+async fn webhook_client(url: &str) -> Result<reqwest::Client, Failure> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| Failure {
+        retry: false,
+        wait: None,
+        reason: format!("invalid webhook URL: {e}"),
+    })?;
+    let host = parsed.host_str().ok_or_else(|| Failure {
+        retry: false,
+        wait: None,
+        reason: "webhook URL has no host".into(),
+    })?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let blocked = || Failure {
+        retry: false,
+        wait: None,
+        reason: "the webhook host resolves to a cloud metadata or link-local address".into(),
+    };
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if forbidden_ip(ip) {
+            return Err(blocked());
+        }
+        return Ok(client()?.clone());
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
-    tokio::net::lookup_host((host, port)).await.is_ok_and(|mut addrs| addrs.any(|a| link_local(a.ip())))
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare, port))
+        .await
+        .map_err(|e| Failure { retry: true, wait: None, reason: format!("DNS lookup failed: {e}") })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(Failure { retry: true, wait: None, reason: "DNS lookup returned no addresses".into() });
+    }
+    if addrs.iter().any(|a| forbidden_ip(a.ip())) {
+        return Err(blocked());
+    }
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(bare, &addrs)
+        .build()
+        .map_err(|e| Failure { retry: false, wait: None, reason: e.to_string() })
+}
+
+/// Extracts a short structured error message from a JSON response (Telegram's
+/// `description`, Discord's `message`, WeCom's `errmsg`), avoiding reflecting
+/// raw internal HTML/text pages back to the caller.
+fn error_detail(body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<Value>(body) else { return String::new() };
+    for key in ["description", "message", "errmsg", "error"] {
+        if let Some(s) = val.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(200).collect();
+            }
+        }
+    }
+    String::new()
 }
 
 async fn post(app: &App, channel: &Channel, note: &Note) -> Result<(), Failure> {
@@ -381,17 +430,7 @@ async fn post(app: &App, channel: &Channel, note: &Note) -> Result<(), Failure> 
             .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
             .json(&json!({"chat_id": chat, "text": render(text, note, &site, false)})),
         Channel::Webhook { url, headers, body } => {
-            // Refused before the request is built, whatever form the address
-            // takes; see `link_local_target`.
-            if link_local_target(url).await {
-                return Err(Failure {
-                    retry: false,
-                    wait: None,
-                    reason: "the webhook host is link-local, where nothing receives \
-                             notifications -- only the cloud metadata services answer there"
-                        .into(),
-                });
-            }
+            let pinned = webhook_client(url).await?;
             // `insert` into one map: `RequestBuilder::header` and `HeaderMap::extend`
             // both append, which would send a configured Content-Type alongside the
             // default instead of in its place.
@@ -402,7 +441,7 @@ async fn post(app: &App, channel: &Channel, note: &Note) -> Result<(), Failure> 
             {
                 map.insert(name, value);
             }
-            client()?.post(url).headers(map).body(render(body, note, &site, true))
+            pinned.post(url).headers(map).body(render(body, note, &site, true))
         }
     };
     // The URL is stripped from the error: Telegram's carries the bot token and a
@@ -421,11 +460,10 @@ async fn post(app: &App, channel: &Channel, note: &Note) -> Result<(), Failure> 
         let reason = format!("{status}: the URL redirects; enter the address it redirects to");
         return Err(Failure { retry: false, wait: None, reason });
     }
-    // The first chunk carries the reason (Telegram's `description`, Discord's
-    // `message`) without reading an error page of arbitrary length.
     let head = response.chunk().await.ok().flatten().unwrap_or_default();
     let body = String::from_utf8_lossy(&head);
-    let reason = format!("{status}: {}", body.chars().take(300).collect::<String>().trim());
+    let detail = error_detail(&body);
+    let reason = if detail.is_empty() { status.to_string() } else { format!("{status}: {detail}") };
     if status == StatusCode::TOO_MANY_REQUESTS {
         return Err(Failure { retry: true, wait: retry_wait(&body), reason });
     }
@@ -905,36 +943,42 @@ mod tests {
     #[test]
     fn a_webhook_belongs_nowhere_in_link_local_space_and_anywhere_a_relay_runs() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        for refused in ["169.254.169.254", "169.254.0.1", "fe80::1", "::ffff:169.254.169.254"] {
-            assert!(link_local(ip(refused)), "{refused}");
+        for refused in [
+            "169.254.169.254",
+            "169.254.0.1",
+            "100.100.100.200",
+            "fe80::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "::ffff:100.100.100.200",
+        ] {
+            assert!(forbidden_ip(ip(refused)), "{refused}");
         }
         for allowed in
             ["127.0.0.1", "::1", "10.0.0.5", "172.18.0.4", "192.168.1.6", "fd00::1", "203.0.113.10"]
         {
-            assert!(!link_local(ip(allowed)), "{allowed}");
+            assert!(!forbidden_ip(ip(allowed)), "{allowed}");
         }
 
         // The settings gate refuses the literal form immediately; the send-time
         // check covers names that resolve there.
         assert!(setting_error("notify_webhook_url", "http://169.254.169.254/hook").is_some());
+        assert!(setting_error("notify_webhook_url", "http://100.100.100.200/latest/meta-data/").is_some());
         assert!(setting_error("notify_webhook_url", "http://[fe80::1]/hook").is_some());
-        // A hostname in link-local space is caught by resolution at send time;
-        // the ones that matter here answer without leaving the host.
+        assert!(setting_error("notify_webhook_url", "http://[fd00:ec2::254]/hook").is_some());
         assert_eq!(setting_error("notify_webhook_url", "http://127.0.0.1:8080/hook"), None);
         assert_eq!(setting_error("notify_webhook_url", "http://10.0.0.5:8080/hook"), None);
     }
 
-    /// The send-time check on literals, and on a name that resolves without
-    /// leaving the host: `localhost` answers loopback, which a same-host relay
-    /// is, so it stays allowed end to end.
     #[tokio::test]
     async fn a_webhook_url_names_its_link_local_target_however_it_is_spelled() {
-        assert!(link_local_target("http://169.254.169.254/latest/meta-data/").await);
-        assert!(link_local_target("https://[fe80::1]:8443/hook").await);
-        assert!(!link_local_target("http://127.0.0.1:9099/hook").await);
-        assert!(!link_local_target("http://localhost:9099/hook").await);
-        // Unparsable is the fetch's error to report, not this check's.
-        assert!(!link_local_target("not a url").await);
+        assert!(webhook_client("http://169.254.169.254/latest/meta-data/").await.is_err());
+        assert!(webhook_client("http://100.100.100.200/latest/meta-data/").await.is_err());
+        assert!(webhook_client("https://[fe80::1]:8443/hook").await.is_err());
+        assert!(webhook_client("http://[fd00:ec2::254]/latest/meta-data/").await.is_err());
+        assert!(webhook_client("http://127.0.0.1:9099/hook").await.is_ok());
+        assert!(webhook_client("http://localhost:9099/hook").await.is_ok());
+        assert!(webhook_client("not a url").await.is_err());
     }
 
     #[test]

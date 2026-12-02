@@ -73,6 +73,9 @@ pub struct App {
     pub secrets: PathBuf,
     /// Alerts on their way out; see `notify::send`.
     pub notes: tokio::sync::mpsc::Sender<notify::Note>,
+    /// Caps concurrent Argon2 verification per hub instance (avoids OOM floods
+    /// in production without cross-test contention in parallel unit tests).
+    pub password_gate: tokio::sync::Semaphore,
 }
 
 impl App {
@@ -99,6 +102,7 @@ impl App {
             themes,
             secrets,
             notes,
+            password_gate: auth::password_gate(),
         }
     }
 
@@ -187,37 +191,50 @@ fn cf_visitor_https(headers: &HeaderMap) -> bool {
 /// page. Only a request that both carries `Origin` and names a different host
 /// is refused -- curl, the agent installer and the agents themselves send no
 /// Origin and pass untouched, and a read is never refused.
-pub async fn same_origin(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+/// Rejects cross-origin API writes and WebSocket upgrades. Fails closed if an
+/// `Origin` header is present but unreadable, or if `Host` is missing when
+/// `Origin` is sent, and enforces HTTPS scheme alignment when the hub or proxy
+/// indicates HTTPS.
+pub(crate) fn origin_matches_request(app: &App, headers: &HeaderMap) -> bool {
+    let Some(raw_origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = raw_origin.to_str() else {
+        return false;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let require_https =
+        forwarded_proto(headers).map_or_else(|| app.site.starts_with("https://"), |scheme| scheme == "https");
+    origin_names_host_checked(origin, host, require_https)
+}
+
+pub async fn same_origin(
+    axum::extract::State(app): axum::extract::State<Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     if path.starts_with("/api/")
         && !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS)
+        && !origin_matches_request(&app, req.headers())
     {
-        let headers = req.headers();
-        let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-        if let Some((origin, host)) = origin.zip(host) {
-            if !origin_names_host(origin, host) {
-                return (
-                    StatusCode::FORBIDDEN,
-                    "请求被拒绝：来源站点与面板地址不一致（反代需透传 Host 与 Origin）",
-                )
-                    .into_response();
-            }
-        }
+        return (StatusCode::FORBIDDEN, "请求被拒绝：来源站点与面板地址不一致（反代需透传 Host 与 Origin）")
+            .into_response();
     }
     next.run(req).await
 }
 
-/// Marks every API response `Cache-Control: no-store`; see the layer above.
-///
-/// And every response that is not a protocol switch, the pages' as much as the
-/// API's, `X-Content-Type-Options: nosniff`: the hub says what each body is, and
-/// a browser takes its word rather than guessing from the bytes. A reverse
-/// proxy in front usually adds it -- nginx and most CDN edges do -- but a hub
-/// reached without one should not be the softer for that.
+/// Marks every API response `Cache-Control: no-store`, every non-1xx response
+/// `X-Content-Type-Options: nosniff`, and every `/admin` document with
+/// anti-clickjacking headers (`X-Frame-Options` + `CSP frame-ancestors`) so
+/// even bare reverse-proxy templates protect the panel.
 async fn no_store(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let is_api = req.uri().path().starts_with("/api/");
+    let path = req.uri().path().to_owned();
+    let is_api = path.starts_with("/api/");
+    let is_admin = path == "/admin" || path.starts_with("/admin/");
     let mut response = next.run(req).await;
     if is_api && !response.headers().contains_key(header::CACHE_CONTROL) {
         response.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().expect("static value"));
@@ -226,42 +243,54 @@ async fn no_store(req: axum::extract::Request, next: axum::middleware::Next) -> 
         response
             .headers_mut()
             .insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().expect("static value"));
+        if is_admin {
+            response.headers_mut().insert(header::X_FRAME_OPTIONS, "DENY".parse().expect("static value"));
+            response.headers_mut().insert(
+                header::CONTENT_SECURITY_POLICY,
+                "frame-ancestors 'none'".parse().expect("static value"),
+            );
+        }
     }
     response
 }
 
-/// Whether `Origin` (an absolute URL) addresses the same host the request's
-/// `Host` header names. Hostnames match case-insensitively; an explicit port in
-/// `Origin` must appear in `Host` too, and a bracketed IPv6 literal compares by
-/// its address rather than its spelling with brackets.
+/// Whether `Origin` (an absolute http/https URL) addresses the same host and
+/// effective port that `Host` names.
+#[cfg(test)]
 pub(crate) fn origin_names_host(origin: &str, host: &str) -> bool {
+    origin_names_host_checked(origin, host, false)
+}
+
+pub(crate) fn origin_names_host_checked(origin: &str, host: &str, require_https: bool) -> bool {
     let Ok(url) = reqwest::Url::parse(origin) else { return false };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if require_https && url.scheme() != "https" {
+        return false;
+    }
     let Some(origin_host) = url.host_str() else { return false };
     let host = host.split('/').next().unwrap_or("");
     let (host_name, host_port) = match host.rsplit_once(':') {
-        // A port, not the colon inside an unbracketed IPv6 literal (which the
-        // Host header never carries) or a bracketed one (whose brackets keep
-        // the address intact for the strip below).
         Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
             (name, Some(port))
         }
         _ => (host, None),
     };
-    // Both sides may or may not carry the brackets of an IPv6 literal --
-    // `Host` writes them, `Url::host_str` keeps them -- so the comparison
-    // strips them from each rather than from one.
     fn unbracketed(v: &str) -> &str {
         v.trim_start_matches('[').trim_end_matches(']')
     }
     if !unbracketed(host_name).eq_ignore_ascii_case(unbracketed(origin_host)) {
         return false;
     }
-    match (url.port(), host_port) {
-        // The origin names the port the browser used; Host agreeing on the
-        // hostname is all a default port can say.
-        (None, _) => true,
-        (Some(port), Some(named)) => port.to_string() == named,
-        (Some(_), None) => false,
+    match (url.port(), url.port_or_known_default(), host_port) {
+        // Explicit port in Host must match Origin's effective port (so default-port
+        // http://host cannot pass against Host: host:8443).
+        (_, Some(origin_port), Some(named)) => origin_port.to_string() == named,
+        // Implicit default port in Host matches only an Origin with no explicit
+        // non-default port (`url.port()` is already None for default ports).
+        (None, _, None) => true,
+        _ => false,
     }
 }
 
@@ -614,12 +643,18 @@ async fn agent_binary(State(app): State<Shared>, Path(arch): Path<String>) -> Re
             return (StatusCode::BAD_GATEWAY, format!("release download failed: {}", res.status()))
                 .into_response()
         }
-        Err(e) => return (StatusCode::BAD_GATEWAY, format!("release download failed: {e}")).into_response(),
+        Err(e) => {
+            warn!("agent binary {arch} fetch failed: {e}");
+            return (StatusCode::BAD_GATEWAY, "release download failed").into_response();
+        }
     };
     let mut res = res;
     let bytes = match read_capped(&mut res, MAX_AGENT_BYTES).await {
         Ok(bytes) => bytes,
-        Err(e) => return (StatusCode::BAD_GATEWAY, format!("release download failed: {e}")).into_response(),
+        Err(e) => {
+            warn!("agent binary {arch} read failed: {e}");
+            return (StatusCode::BAD_GATEWAY, "release download failed").into_response();
+        }
     };
     let got = hex::encode(sha2::Sha256::digest(&bytes));
     if got != pinned {
@@ -831,7 +866,7 @@ async fn main() -> Result<()> {
         // them -- layered after the merge so the two upload routes, the heaviest
         // writes the panel makes, stand behind the same gate as every other.
         // Reads, and requests without an Origin at all, pass through.
-        .layer(axum::middleware::from_fn(same_origin))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), same_origin))
         // Every /api answer is either per-request state or a credential, and
         // neither may sit in a shared cache: the panel's settings and session
         // list carry as much as the token read that already sets no-store
@@ -1316,6 +1351,15 @@ mod tests {
         for (origin, host) in refused {
             assert!(!origin_names_host(origin, host), "{origin} must not pass for {host}");
         }
+        assert!(
+            !origin_names_host("http://hub.example.com", "hub.example.com:8443"),
+            "default port in Origin must not match an explicit non-default port in Host"
+        );
+        assert!(
+            !origin_names_host_checked("http://hub.example.com", "hub.example.com", true),
+            "plaintext http Origin must not pass when HTTPS is required"
+        );
+        assert!(origin_names_host_checked("https://hub.example.com", "hub.example.com", true));
     }
 
     /// The proxy is a hub setting rather than an install-command argument, so

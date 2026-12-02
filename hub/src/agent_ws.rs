@@ -326,11 +326,12 @@ fn locate(app: Shared, node_id: i64, ip: String) {
 
     tokio::spawn(async move {
         // A local provider answers without a request; ipinfo stays online. A
-        // local provider without its database reads as no answer, the same
-        // state an outage of the online one leaves.
+        // local provider without its database or with an unmapped address stops
+        // here (`Miss`) and never falls back to ipinfo.io.
         let cc = match crate::geo::lookup(&app, &ip) {
-            Some(cc) => cc,
-            None => {
+            crate::geo::Lookup::Found(cc) => cc,
+            crate::geo::Lookup::Miss => return debug!("node {node_id}: local GeoIP missed {ip}"),
+            crate::geo::Lookup::Online => {
                 let lookup = async {
                     let url = format!("https://ipinfo.io/{ip}/country");
                     anyhow::Ok(app.http.get(url).send().await?.error_for_status()?.text().await?)
