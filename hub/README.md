@@ -231,10 +231,10 @@ ingress:
 1. **Host 与 `X-Forwarded-Proto: https` 必须透传**（nginx 用上面的 `proxy_set_header`，Apache 用 `ProxyPreserveHost On`）。少一样，面板添加/安装节点就会 403，报错会提示「请通过 HTTPS 域名访问面板」。
 2. **`client_max_body_size` 至少 8m**：备份导入和主题上传按 4 MiB 分片传输，请求体上限不够会传一半失败。
 3. **WebSocket 升级头要放行**（上面的 `Upgrade`/`Connection` 两行）：实时推送和 agent 上报都是长连接。
-4. **反代或 WAF 按路径正向白名单时**，除 `/` 与 `/api/` 外还要放行 `/install.sh`、`/agent/{arch}`（节点安装）和 `/node/{id}`（状态页详情页直链刷新）。Cloudflare 代理（橙云）场景可在后台「设置」打开 `cf_connecting_ip`，节点国家识别才不会被边缘地址冲掉。
+4. **反代或 WAF 按路径正向白名单时**，除 `/` 与 `/api/` 外还要放行 `/install.sh`、`/agent/{arch}`（节点安装）和 `/node/{id}`（状态页详情页直链刷新）。Cloudflare 代理（橙云）场景可在后台「设置」打开 `cf_connecting_ip`，节点国家识别才不会被边缘地址冲掉；**开启此项时必须在防火墙或 nginx 层只放行 Cloudflare 回源网段（或使用 Cloudflare Tunnel / Authenticated Origin Pulls）**，避免攻击者直连源站伪造 `CF-Connecting-IP` 绕过登录限速。
 5. **反代与 hub 之间经过内网**（如 Docker 桥接的两个容器）时，要到后台「设置」打开「内网 X-Forwarded-For」。它默认关闭：v1.6.14 起新装的 hub 不再信任内网地址发来的 X-Forwarded-For——反代在本机回环时用不着它，hub 直接面向公网时开着它等于让同网段的机器自报来源。升级上来的部署保持原来的做法，hub 启动时会把它记成明确的「开」，要收紧就手动关掉。同网段还有不受信机器时（同一个 Docker bridge 上还跑着别的东西），内网开关等于把伪造来源的能力交给它们——这时改填「信任的代理地址」：逗号分隔的 IP 或网段（如 `172.18.0.4, 10.0.0.0/24`），只有列出的地址发来的 `X-Forwarded-For` 会被信任，比整段内网收紧得多。
-6. **默认的 IP 归属查询走 ipinfo.io**（在线、无需注册）：每台服务器的连接地址每小时最多外发一次，只换回两个字母的国家码。介意出网可在「设置 → 地理位置识别」切换到 db-ip 或 MaxMind 本地库，本地库完全不出网。
-7. **hub 自己会发 `X-Content-Type-Options: nosniff`**（v1.6.13 起）。反向代理上如果也加了一行，响应里会有两行相同的头，无害；嫌重复就去掉反代里的那一行。
+6. **默认的 IP 归属查询走 ipinfo.io**（在线、无需注册）：每台服务器的连接地址每小时最多外发一次，只换回两个字母的国家码。介意出网可在「设置 → 地理位置识别」切换到 db-ip 或 MaxMind 本地库，本地库完全不出网（且查不到时不会回退到 ipinfo.io）。
+7. **安全响应头与敏感操作二次确认**：hub 默认发送 `X-Content-Type-Options: nosniff`，并在管理后台 `/admin` 页面自动附加 `X-Frame-Options: DENY` 与 `Content-Security-Policy: frame-ancestors 'none'` 防止点击劫持；改密、开关两步验证、导出备份与上传主题包均需输入当前密码二次确认。反向代理上如果也加了 `nosniff`，响应里会有两行相同的头，无害；嫌重复就去掉反代里的那一行。
 
 ## 常见坑
 

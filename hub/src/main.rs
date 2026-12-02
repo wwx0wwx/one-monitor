@@ -338,7 +338,7 @@ pub(crate) mod test_support {
 /// voy → cas → new) means moving this tag in the same change that cuts it. Not
 /// settings: redirecting them implies a fork, which rebuilds these lines anyway.
 const AGENT_REPO: &str = "wwx0wwx/one-monitor";
-const AGENT_TAG: &str = "cas";
+const AGENT_TAG: &str = "new";
 
 /// The sha256 of every agent binary `AGENT_TAG` published, `<arch> <sha>` per
 /// line, beside `web-theme.pin` and held to the same discipline: the digest is
