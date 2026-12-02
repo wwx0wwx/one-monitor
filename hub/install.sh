@@ -78,6 +78,14 @@ SERVER="$GIVEN://$REST"
 # matches an address rather than a prefix: `127.evil.com` is a registered name
 # resolving wherever its owner points it, and reading it as loopback would hand
 # this plaintext channel to that owner.
+# Reject whitespace, quotes, newlines and shell metacharacters before $SERVER is
+# written into $ENV_FILE (which OpenRC's root start_pre sources with `.`).
+case "$SERVER" in
+"" | *[!A-Za-z0-9._:/\[\]-]*)
+	echo "server URL contains unsupported characters; refusing to write $ENV_FILE" >&2
+	exit 2
+	;;
+esac
 HOST="${SERVER#*://}"
 HOST="${HOST%%/*}"
 # RFC 3986 places userinfo before the host, so `127.0.0.1:28080@evil.example.com`
@@ -163,7 +171,7 @@ TMP="$(mktemp)"
 trap 'rm -f "$TMP"' EXIT
 
 echo "downloading monitor-agent ($ARCH)"
-curl -fsSL "$URL" -o "$TMP"
+curl -fsSL --connect-timeout 15 --max-time 180 "$URL" -o "$TMP"
 
 # Downloaded before the registration below, because that step spends a node: the
 # key returns a token and the panel gains a row, while the env file recording it
@@ -182,9 +190,9 @@ if [ -z "$TOKEN" ]; then
 	# Only for the same hub: a token issued by hub A means nothing to hub B, and
 	# retaining it would leave the agent authenticating indefinitely against a
 	# node that was never created, with this installer reporting success.
-	CACHED=$(sed -n 's/^MONITOR_SERVER=//p' "$ENV_FILE" 2>/dev/null || true)
+	CACHED=$(sed -n 's/^MONITOR_SERVER=//p' "$ENV_FILE" 2>/dev/null | tr -d "'" || true)
 	if [ "${CACHED%/}" = "${SERVER%/}" ]; then
-		TOKEN=$(sed -n 's/^MONITOR_TOKEN=//p' "$ENV_FILE" 2>/dev/null || true)
+		TOKEN=$(sed -n 's/^MONITOR_TOKEN=//p' "$ENV_FILE" 2>/dev/null | tr -d "'" || true)
 		if [ -n "$TOKEN" ]; then
 			echo "this machine is already registered; keeping its token"
 		fi
@@ -249,9 +257,10 @@ install -m 0755 "$TMP" "$BIN"
 (
 	umask 077
 	cat >"$ENV_FILE" <<ENV
-MONITOR_SERVER=$SERVER
-MONITOR_TOKEN=$TOKEN
+MONITOR_SERVER='$SERVER'
+MONITOR_TOKEN='$TOKEN'
 ENV
+	chmod 0600 "$ENV_FILE"
 )
 
 if [ "$INIT" = openrc ]; then

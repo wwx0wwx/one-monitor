@@ -264,6 +264,13 @@ install_hub() {
 	# the clear, and there is no port to firewall. Reaching it is the reverse
 	# proxy's responsibility, and 127.0.0.1 rather than [::1] because that is
 	# every proxy's default upstream; the hub binds one address, not both.
+	if [ -n "$SITE" ]; then
+		case "$SITE" in
+		*[!A-Za-z0-9._:/\[\]-]*)
+			die "--site 包含非法字符（不允许空白、引号或 systemd % 说明符）"
+			;;
+		esac
+	fi
 	args="--listen 127.0.0.1:$PORT --db $DATA/monitor.db"
 	[ -z "$SITE" ] || args="$args --site $SITE"
 	cat >"$UNIT" <<UNIT
@@ -350,7 +357,7 @@ UNIT
 		printf '     用 nginx / caddy / cf tunnel 任选一种，把 hub.example.com 换成你的域名，\n'
 		printf '     配好之后用域名访问面板，我相信这难不倒你。\n\n'
 		proxy_configs
-		printf '\n     %s四点注意与完整说明见 README 的「反向代理」一节。%s\n' "$D" "$N"
+		printf '\n     %s七点注意与完整说明见 README 的「反向代理」一节。%s\n' "$D" "$N"
 	fi
 }
 
@@ -377,6 +384,8 @@ server {
     server_name hub.example.com;
     ssl_certificate     /etc/letsencrypt/live/hub.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/hub.example.com/privkey.pem;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Content-Security-Policy "frame-ancestors 'self';" always;
 
     location / {
         proxy_pass http://127.0.0.1:$PORT;
