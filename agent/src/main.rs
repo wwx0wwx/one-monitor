@@ -25,7 +25,7 @@ use collect::Collector;
 /// each flown farther than the last. Reported to the hub in every hello and
 /// shown to the operator, never compared programmatically; the Cargo package
 /// version stays numeric because the toolchain requires semver.
-pub const CODENAME: &str = "cas";
+pub const CODENAME: &str = "new";
 
 struct Args {
     server: String,
@@ -93,9 +93,10 @@ fn ws_url(server: &str, insecure: bool) -> Result<String> {
     let base = server.trim_end_matches('/');
     let scheme = if insecure { "ws" } else { "wss" };
     let base = match base.split_once("://") {
-        Some(("https", rest)) => format!("wss://{rest}"),
-        Some(("http", rest)) => format!("ws://{rest}"),
-        Some(("wss" | "ws", _)) => base.to_owned(),
+        Some((s, rest)) if s.eq_ignore_ascii_case("https") => format!("wss://{rest}"),
+        Some((s, rest)) if s.eq_ignore_ascii_case("http") => format!("ws://{rest}"),
+        Some((s, rest)) if s.eq_ignore_ascii_case("wss") => format!("wss://{rest}"),
+        Some((s, rest)) if s.eq_ignore_ascii_case("ws") => format!("ws://{rest}"),
         _ => format!("{scheme}://{base}"),
     };
     // RFC 3986 places userinfo before the host, so `127.0.0.1:28080@evil.example.com`
@@ -129,7 +130,7 @@ fn is_loopback(url: &str) -> bool {
         Some(v6) => v6.split(']').next().unwrap_or(""),
         None => authority.split(':').next().unwrap_or(""),
     };
-    host.parse::<std::net::IpAddr>().map_or(host == "localhost", |ip| ip.is_loopback())
+    host.parse::<std::net::IpAddr>().map_or(host.eq_ignore_ascii_case("localhost"), |ip| ip.is_loopback())
 }
 
 #[derive(Deserialize)]
@@ -333,7 +334,8 @@ async fn session(
     // every other write, so no two writes can each claim a full HUB_SILENCE.
     let mut last_frame = Instant::now();
 
-    send(&mut ws, notify("hello", serde_json::to_value(collector.facts())?), remaining(last_frame)).await?;
+    send(&mut ws, notify("hello", serde_json::to_value(collector.facts().await)?), remaining(last_frame))
+        .await?;
 
     let (result_tx, mut result_rx) = mpsc::channel::<Message>(64);
     let mut ping_tasks: Vec<(PingTask, tokio::task::JoinHandle<()>)> = Vec::new();
@@ -343,7 +345,7 @@ async fn session(
     let result = loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let m = serde_json::to_value(collector.collect())?;
+                let m = serde_json::to_value(collector.collect().await)?;
                 if let Err(e) = send(&mut ws, notify("report", m), remaining(last_frame)).await { break Err(e); }
             }
             // Rebuilt each pass from the last frame, so silence costs exactly
@@ -499,14 +501,22 @@ const MAX_PING_ADDRS: usize = 3;
 /// require either a genuinely overrunning resolver or a test-only deadline
 /// parameter. The assertions below spell `Some(-1)`, so collapsing the two
 /// answers back into one `i32` fails to compile.
+/// Bounds concurrent `getaddrinfo` threads under a wedged resolver so dropped
+/// `lookup_host` futures cannot grow the blocking pool past `MemoryMax=64M`.
+static DNS_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
 async fn tcp_ping(target: &str) -> Option<i32> {
-    // Bounded by the handshake deadline: a resolution slower than a connect is
-    // useless as a latency sample, and `lookup_host` has no deadline of its own
-    // -- glibc against a black-holed nameserver takes tens of seconds.
-    //
-    // This does not cancel the underlying `getaddrinfo`, which runs to
-    // completion on a blocking thread; it only keeps this probe on cadence.
-    let Ok(resolved) = tokio::time::timeout(HANDSHAKE_DEADLINE, tokio::net::lookup_host(target)).await else {
+    let Ok(permit) = DNS_GATE.try_acquire() else {
+        return None;
+    };
+    // Keep the permit attached to the lookup task so a timed-out `getaddrinfo`
+    // continues holding its slot until the kernel actually returns.
+    let target = target.to_owned();
+    let lookup = tokio::spawn(async move {
+        let _permit = permit;
+        tokio::net::lookup_host(target).await
+    });
+    let Ok(Ok(resolved)) = tokio::time::timeout(HANDSHAKE_DEADLINE, lookup).await else {
         return None;
     };
     // A resolution error is an unreachable target, which is what -1 reports.
@@ -618,6 +628,9 @@ mod tests {
     #[test]
     fn ws_url_upgrades_scheme_and_refuses_plaintext_to_remote() {
         assert_eq!(ws_url("https://hub.example.com/", false).unwrap(), "wss://hub.example.com/api/agent/ws");
+        assert_eq!(ws_url("HTTPS://hub.example.com/", false).unwrap(), "wss://hub.example.com/api/agent/ws");
+        assert!(ws_url("HTTP://hub.example.com/", false).is_err());
+        assert_eq!(ws_url("http://LOCALHOST:28080", false).unwrap(), "ws://LOCALHOST:28080/api/agent/ws");
         assert_eq!(ws_url("http://127.0.0.1:28080", false).unwrap(), "ws://127.0.0.1:28080/api/agent/ws");
         // A bare host defaults to TLS rather than leaking the token.
         assert!(ws_url("hub.example.com", false).unwrap().starts_with("wss://"));

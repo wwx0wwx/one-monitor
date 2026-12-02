@@ -3,10 +3,12 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::thread::JoinHandle;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use tokio::sync::mpsc as tokio_mpsc;
 
 /// Interfaces that carry neither this machine's traffic nor its identity:
 /// loopback, container and VM networks, and tunnels whose bytes reach the wire
@@ -154,45 +156,76 @@ const DISK_WAIT: Duration = Duration::from_millis(200);
 /// At most one probe is under way. While it is, a report goes out at once with
 /// the last figures -- disk totals move slowly -- and the next report after it
 /// returns takes its answer.
+/// Runs `statvfs` on a single reusable OS thread and awaits its answer
+/// asynchronously on the Tokio runtime:
+/// - No per-second OS thread churn (one worker serves the process lifetime).
+/// - No `std::thread::sleep` blocking the single-threaded runtime, so a slow
+///   mount never adds jitter to concurrent TCP probes.
+/// - At most one probe is in flight; while it is stuck, reports go out with
+///   the last known figures and absorb its result once it returns.
+type DiskJob = Box<dyn FnOnce() -> (u64, u64) + Send>;
+
 #[derive(Default)]
 struct DiskProbe {
     last: (u64, u64),
-    running: Option<JoinHandle<(u64, u64)>>,
+    in_flight: bool,
+    jobs: Option<std_mpsc::SyncSender<DiskJob>>,
+    answers: Option<tokio_mpsc::UnboundedReceiver<(u64, u64)>>,
 }
 
 impl DiskProbe {
-    /// The figures to report now: a fresh answer if one arrives within `wait`,
-    /// otherwise the last one there was.
-    fn figures(&mut self, mounts: Vec<String>) -> (u64, u64) {
-        self.figures_with(move || disk_usage(&mounts), DISK_WAIT)
+    fn ensure_worker(&mut self) {
+        if self.jobs.is_some() {
+            return;
+        }
+        let (job_tx, job_rx) = std_mpsc::sync_channel::<DiskJob>(1);
+        let (ans_tx, ans_rx) = tokio_mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                if ans_tx.send(job()).is_err() {
+                    break;
+                }
+            }
+        });
+        self.jobs = Some(job_tx);
+        self.answers = Some(ans_rx);
     }
 
-    fn figures_with(
+    /// The figures to report now: a fresh answer if one arrives within `wait`,
+    /// otherwise the last one there was.
+    async fn figures(&mut self, mounts: Vec<String>) -> (u64, u64) {
+        self.figures_with(move || disk_usage(&mounts), DISK_WAIT).await
+    }
+
+    async fn figures_with(
         &mut self,
         probe: impl FnOnce() -> (u64, u64) + Send + 'static,
         wait: Duration,
     ) -> (u64, u64) {
-        self.take_answer();
-        if self.running.is_none() {
-            self.running = Some(std::thread::spawn(probe));
-        }
-        let deadline = Instant::now() + wait;
-        while !self.take_answer() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        self.last
-    }
-
-    /// Takes the answer of a probe that has returned, if one has. True when
-    /// nothing is under way afterwards.
-    fn take_answer(&mut self) -> bool {
-        if self.running.as_ref().is_some_and(JoinHandle::is_finished) {
-            let finished = self.running.take().and_then(|handle| handle.join().ok());
-            if let Some(figures) = finished {
+        self.ensure_worker();
+        // Drain any answer that arrived since the previous report.
+        if let Some(rx) = &mut self.answers {
+            while let Ok(figures) = rx.try_recv() {
                 self.last = figures;
+                self.in_flight = false;
             }
         }
-        self.running.is_none()
+        if !self.in_flight {
+            if let Some(tx) = &self.jobs {
+                if tx.try_send(Box::new(probe)).is_ok() {
+                    self.in_flight = true;
+                }
+            }
+        }
+        if self.in_flight {
+            if let Some(rx) = &mut self.answers {
+                if let Ok(Some(figures)) = tokio::time::timeout(wait, rx.recv()).await {
+                    self.last = figures;
+                    self.in_flight = false;
+                }
+            }
+        }
+        self.last
     }
 }
 
@@ -208,11 +241,11 @@ impl Collector {
         Self::default()
     }
 
-    pub fn facts(&mut self) -> Facts {
+    pub async fn facts(&mut self) -> Facts {
         let (v4, v6) = addresses();
         let mem = meminfo();
         let (cpu_name, cpu_cores) = cpuinfo();
-        let (disk_total, _) = self.disk.figures(real_mount_points());
+        let (disk_total, _) = self.disk.figures(real_mount_points()).await;
         Facts {
             hostname: read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "unknown".into()),
             os: os_pretty_name(),
@@ -230,11 +263,11 @@ impl Collector {
         }
     }
 
-    pub fn collect(&mut self) -> Metrics {
+    pub async fn collect(&mut self) -> Metrics {
         let mem = meminfo();
         let (mem_total, mem_used) = mem_used(&mem);
         let (swap_total, swap_used) = swap_used(&mem);
-        let (disk_total, disk_used) = self.disk.figures(real_mount_points());
+        let (disk_total, disk_used) = self.disk.figures(real_mount_points()).await;
         let (rx_total, tx_total) = net_totals();
         let (rx, tx) = self.net_rate(rx_total, tx_total, Instant::now());
         let (tcp, udp) = conn_counts();
@@ -408,19 +441,63 @@ fn uptime() -> u64 {
 /// machine's address. [`is_stacked`] is not applied here: it answers whether
 /// bytes were already counted lower down, and a bridge holding the host address
 /// is both stacked and this machine.
-fn addresses() -> (String, String) {
-    let (mut v4, mut v6) = (String::new(), String::new());
-    for iface in if_addrs::get_if_addrs().unwrap_or_default() {
-        if skip_iface(&iface.name) || iface.is_link_local() || !iface.is_oper_up() {
-            continue;
-        }
-        match iface.ip() {
-            std::net::IpAddr::V4(ip) if v4.is_empty() => v4 = ip.to_string(),
-            std::net::IpAddr::V6(ip) if v6.is_empty() => v6 = ip.to_string(),
-            _ => {}
+fn is_global_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    let cgnat = a == 100 && (64..=127).contains(&b);
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_documentation()
+        && !ip.is_multicast()
+        && !cgnat
+}
+
+fn is_global_v6(ip: Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    let ula = (seg0 & 0xfe00) == 0xfc00;
+    let link_local = (seg0 & 0xffc0) == 0xfe80;
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !ula && !link_local
+}
+
+/// Picks one IPv4 and one IPv6 address, preferring globally routable addresses
+/// over private/ULA ones so dual-homed hosts with a cloud private NIC report
+/// their public address rather than the internal one.
+fn pick_addresses(ips: impl IntoIterator<Item = IpAddr>) -> (String, String) {
+    let (mut v4_global, mut v4_fallback) = (None, None);
+    let (mut v6_global, mut v6_fallback) = (None, None);
+    for ip in ips {
+        match ip {
+            IpAddr::V4(v4) => {
+                if is_global_v4(v4) {
+                    v4_global.get_or_insert(v4);
+                } else {
+                    v4_fallback.get_or_insert(v4);
+                }
+            }
+            IpAddr::V6(v6) => {
+                if is_global_v6(v6) {
+                    v6_global.get_or_insert(v6);
+                } else {
+                    v6_fallback.get_or_insert(v6);
+                }
+            }
         }
     }
-    (v4, v6)
+    (
+        v4_global.or(v4_fallback).map(|ip| ip.to_string()).unwrap_or_default(),
+        v6_global.or(v6_fallback).map(|ip| ip.to_string()).unwrap_or_default(),
+    )
+}
+
+fn addresses() -> (String, String) {
+    let ips = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|iface| !skip_iface(&iface.name) && !iface.is_link_local() && iface.is_oper_up())
+        .map(|iface| iface.ip());
+    pick_addresses(ips)
 }
 
 /// Sums the kernel's lifetime byte counters, one count per byte on the wire.
@@ -494,6 +571,46 @@ fn mount_rows(text: &str) -> Vec<(&str, &str, &str)> {
         .collect()
 }
 
+/// Decodes the four octal escapes the Linux kernel writes into /proc/self/mounts
+/// (`\040` space, `\011` tab, `\012` newline, `\134` backslash) in a single pass
+/// so `\134040` decodes to `\040` rather than a backslash followed by a space.
+fn unescape_mount_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            match &bytes[i + 1..i + 4] {
+                b"040" => {
+                    out.push(' ');
+                    i += 4;
+                    continue;
+                }
+                b"011" => {
+                    out.push('\t');
+                    i += 4;
+                    continue;
+                }
+                b"012" => {
+                    out.push('\n');
+                    i += 4;
+                    continue;
+                }
+                b"134" => {
+                    out.push('\\');
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn parse_mounts(text: &str) -> Vec<String> {
     let mut seen = Vec::new();
     let mut out = Vec::new();
@@ -520,7 +637,7 @@ fn parse_mounts(text: &str) -> Vec<String> {
             continue;
         }
         seen.push(key);
-        out.push(mount.replace("\\040", " "));
+        out.push(unescape_mount_path(mount));
     }
     out
 }
@@ -542,10 +659,10 @@ pub fn shadowed_mounts(text: &str) -> Vec<String> {
                 && !skip_fstype(fstype)
                 && rows[i + 1..]
                     .iter()
-                    .find(|(_, m, _)| m == mount)
+                    .rfind(|(_, m, _)| m == mount)
                     .is_some_and(|(_, _, top)| skip_fstype(top))
         })
-        .map(|(_, (_, mount, _))| mount.replace("\\040", " "))
+        .map(|(_, (_, mount, _))| unescape_mount_path(mount))
         .collect()
 }
 
@@ -608,17 +725,26 @@ fn proc_count() -> u32 {
         .unwrap_or(0)
 }
 
-fn cpuinfo() -> (String, u32) {
-    let text = read_text("/proc/cpuinfo");
-    let name = text
-        .lines()
-        .find_map(|l| {
+fn parse_cpuinfo(text: &str) -> (String, u32) {
+    let lookup = |keys: &[&str]| {
+        text.lines().find_map(|l| {
             let (k, v) = l.split_once(':')?;
-            matches!(k.trim(), "model name" | "Model" | "cpu model").then(|| v.trim().to_owned())
+            let v = v.trim();
+            (!v.is_empty() && keys.contains(&k.trim())).then(|| v.to_owned())
         })
+    };
+    // x86 carries `model name`, RISC-V/MIPS/some ARM carry `Model`/`cpu model`,
+    // and bare aarch64 VMs often emit only `Hardware` or `CPU part`.
+    let name = lookup(&["model name", "Model", "cpu model"])
+        .or_else(|| lookup(&["Hardware"]))
+        .or_else(|| lookup(&["CPU part"]).map(|part| format!("ARM ({part})")))
         .unwrap_or_else(|| "unknown".into());
     let cores = text.lines().filter(|l| l.starts_with("processor")).count().max(1) as u32;
     (name, cores)
+}
+
+fn cpuinfo() -> (String, u32) {
+    parse_cpuinfo(&read_text("/proc/cpuinfo"))
 }
 
 // `cores` above counts logical processors, hyperthreads included, because that
@@ -856,10 +982,10 @@ mod tests {
         assert!(shadowed_mounts("/dev/vda1 / ext4 rw 0 0\ntmpfs /run tmpfs rw 0 0\n").is_empty());
     }
 
-    #[test]
-    fn real_host_collection_is_sane() {
+    #[tokio::test]
+    async fn real_host_collection_is_sane() {
         let mut c = Collector::new();
-        let f = c.facts();
+        let f = c.facts().await;
         assert!(!f.hostname.is_empty() && f.cpu_cores >= 1 && f.mem_total > 0);
         // Whatever this host reports must parse, and a virtual bridge must not
         // be selected.
@@ -868,7 +994,7 @@ mod tests {
         assert!(!f.ipv4.is_empty() || !f.ipv6.is_empty(), "a reachable host has at least one address");
         // The prefix filter is the only guard keeping a docker bridge out.
         assert!(!f.ipv4.starts_with("172.17."), "a virtual bridge is not this machine's address");
-        let m = c.collect();
+        let m = c.collect().await;
         assert!(!m.boot_id.is_empty(), "boot_id drives reboot detection");
         assert!(m.mem_used > 0 && m.mem_used < m.mem_total);
         assert!(m.disk_used <= m.disk_total && m.disk_total > 0);
@@ -942,35 +1068,57 @@ mod tests {
     }
 
     /// `statvfs` on a mount whose server has stopped answering does not return.
-    /// The report must still go out, and must not start a probe per report
-    /// while the first is stuck.
-    #[test]
-    fn the_figures_do_not_wait_for_a_mount_that_does_not_answer() {
+    /// The report must still go out without blocking the Tokio runtime, and
+    /// must reuse its single worker thread rather than spawning one per tick.
+    #[tokio::test]
+    async fn the_figures_do_not_wait_for_a_mount_that_does_not_answer() {
         use std::sync::atomic::Ordering::SeqCst;
         let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut disk = DiskProbe::default();
         let t0 = Instant::now();
-        let first = disk.figures_with(slow_probe(started.clone()), Duration::from_millis(20));
-        let second = disk.figures_with(slow_probe(started.clone()), Duration::from_millis(20));
+        let first = disk.figures_with(slow_probe(started.clone()), Duration::from_millis(20)).await;
+        let second = disk.figures_with(slow_probe(started.clone()), Duration::from_millis(20)).await;
         assert_eq!((first, second), ((0, 0), (0, 0)), "nothing is known yet");
         assert!(t0.elapsed() < Duration::from_millis(300), "neither report waited for the mount");
-        // The probe begins on its own thread; it may take a moment under load.
         for _ in 0..200 {
             if started.load(SeqCst) > 0 {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(started.load(SeqCst), 1, "one probe under way, not one per report");
 
-        std::thread::sleep(Duration::from_millis(900));
-        let third = disk.figures_with(slow_probe(started.clone()), Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let third = disk.figures_with(slow_probe(started.clone()), Duration::from_millis(20)).await;
         assert_eq!(third, (100, 40), "its answer goes out with the next report");
         assert_eq!(started.load(SeqCst), 2, "and the next probe starts only now");
 
-        std::thread::sleep(Duration::from_millis(900));
-        let fresh = disk.figures_with(|| (7, 3), Duration::from_millis(200));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let fresh = disk.figures_with(|| (7, 3), Duration::from_millis(200)).await;
         assert_eq!(fresh, (7, 3), "a probe that answers in time is reported at once");
+    }
+
+    #[test]
+    fn mount_escapes_shadow_order_arm_cpu_and_global_ip_selection() {
+        assert_eq!(unescape_mount_path("/mnt/a\\040b\\011c\\134040d"), "/mnt/a b\tc\\040d");
+        // Stack: real ext4 -> tmpfs -> real xfs on top => NOT shadowed because topmost is real!
+        let restacked = "/dev/vda1 /data ext4 rw 0 0\n\
+                         tmpfs /data tmpfs rw 0 0\n\
+                         /dev/vdb1 /data xfs rw 0 0\n";
+        assert!(shadowed_mounts(restacked).is_empty());
+        // ARM64 cpuinfo without model name falls back cleanly.
+        let arm =
+            "processor\t: 0\nBogoMIPS\t: 48.00\nCPU part\t: 0xd0c\n\nprocessor\t: 1\nCPU part\t: 0xd0c\n";
+        assert_eq!(parse_cpuinfo(arm), ("ARM (0xd0c)".into(), 2));
+        // Global unicast wins over private/ULA addresses regardless of NIC order.
+        let (v4, v6) = pick_addresses([
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            IpAddr::V6("fd00::1".parse().unwrap()),
+            IpAddr::V6("2606:4700::1".parse().unwrap()),
+        ]);
+        assert_eq!(v4, "1.1.1.1");
+        assert_eq!(v6, "2606:4700::1");
     }
 
     #[test]
@@ -1004,10 +1152,10 @@ mod crosscheck {
     /// and the page cache sysinfo counts as used are both gigabytes.
     ///
     /// Values are printed, so `cargo test crosscheck -- --nocapture` shows them.
-    #[test]
-    fn memory_and_disk_agree_with_free_and_df_on_this_machine() {
+    #[tokio::test]
+    async fn memory_and_disk_agree_with_free_and_df_on_this_machine() {
         let mut c = Collector::new();
-        let m = c.collect();
+        let m = c.collect().await;
         let gib = |b: u64| b as f64 / 1024.0 / 1024.0 / 1024.0;
         println!("mem  used={:.2}G total={:.2}G", gib(m.mem_used), gib(m.mem_total));
         println!("disk used={:.2}G total={:.2}G", gib(m.disk_used), gib(m.disk_total));
