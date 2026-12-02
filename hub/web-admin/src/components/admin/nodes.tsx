@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { api, type Node } from "@/lib/api"
 import { moveIds, visibleNeighbour } from "@/lib/order"
-import { bytes, FOREVER, money, monthUsage, uptime } from "@/lib/format"
+import { bytes, CYCLES, FOREVER, money, monthUsage, uptime } from "@/lib/format"
 
 import { Addresses, ConfirmDialog, animate } from "./shared"
 import { BillingForm, CreateNode, InstallDialog, NodeForm, RegisterDialog, useRegisterWindow } from "./dialogs"
@@ -29,11 +29,10 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
   const [billing, setBilling] = useState<Node | null>(null)
   const [installing, setInstalling] = useState<Node | null>(null)
   const [registering, setRegistering] = useState(false)
-  const reg = useRegisterWindow()
-  // The one settings read this page makes: whether two-step login is on. Read
-  // from /settings like the security page itself, so the banner agrees with the
-  // page it sends the operator to.
-  const { s: settings } = useSettings()
+  // Single settings read shared by both the 2FA nudge banner and the register
+  // window indicator, avoiding duplicate `/api/settings` calls on mount.
+  const { s: settings, err: settingsErr } = useSettings()
+  const reg = useRegisterWindow(settings, Boolean(settingsErr))
   // Dismissed, not "done": the banner must survive reloads until it is either
   // acted on or explicitly closed, but not nag across devices. The storage
   // calls can throw (privacy modes, storage disabled); degrading to "not
@@ -232,21 +231,20 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
         </Button>
       </div>
 
+      <p className="text-xs text-muted-foreground md:hidden">表格支持左右滑动，可查看状态、流量、价格与操作</p>
       <Card className="overflow-x-auto p-0">
         <Table>
           <TableHeader>
-            {/* Percentages, or the address column swallows every spare pixel
-                and pushes status across the table. */}
             <TableRow>
               {/* Pinned to the left edge: on a phone the table is twice the
                   screen, and the name is what tells a row from its neighbour
                   while the rest scrolls. */}
-              <TableHead className="sticky left-0 z-20 w-[20%] bg-background">名称</TableHead>
-              <TableHead className="w-[22%]">IP</TableHead>
-              <TableHead className="w-[12%]">状态</TableHead>
-              <TableHead className="w-[16%]">流量</TableHead>
-              <TableHead className="w-[10%]">价格</TableHead>
-              <TableHead className="w-[12%]">到期</TableHead>
+              <TableHead className="sticky left-0 z-20 w-[18%] bg-background">名称</TableHead>
+              <TableHead className="w-[19%]">IP</TableHead>
+              <TableHead className="w-[11%]">状态</TableHead>
+              <TableHead className="w-[15%]">流量</TableHead>
+              <TableHead className="w-[12%]">价格</TableHead>
+              <TableHead className="w-[10%]">到期</TableHead>
               <TableHead className="text-right">操作</TableHead>
             </TableRow>
           </TableHeader>
@@ -309,9 +307,13 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
                   <Addresses node={n} />
                 </TableCell>
                 <TableCell>
-                  <Badge variant={n.online ? "default" : "secondary"} className="font-normal">
-                    {n.online ? "在线" : "离线"}
-                  </Badge>
+                  {n.online ? (
+                    <Badge variant="default" className="font-normal">在线</Badge>
+                  ) : n.last_seen === 0 && n.cpu_cores === 0 && n.mem_total === 0 ? (
+                    <Badge variant="outline" className="font-normal text-muted-foreground">未接入</Badge>
+                  ) : (
+                    <Badge variant="secondary" className="font-normal">离线</Badge>
+                  )}
                   {!n.public && <Badge variant="outline" className="ml-1 font-normal">不公开</Badge>}
                   {/* Under the badge, not inside it: the column is a tenth of
                       the table and the three do not share one line. */}
@@ -329,10 +331,10 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
                     {" / "}{n.traffic_limit > 0 ? bytes(n.traffic_limit) : FOREVER}
                   </span>
                 </TableCell>
-                <TableCell className="tnum text-sm">
-                  {n.price > 0 ? money(n.price, n.currency) : "免费"}
+                <TableCell className="tnum text-sm whitespace-nowrap">
+                  {n.price > 0 ? `${money(n.price, n.currency)} / ${CYCLES[n.billing_cycle] ?? n.billing_cycle}` : "免费"}
                 </TableCell>
-                <TableCell className="text-sm">{n.expires_at || FOREVER}</TableCell>
+                <TableCell className="text-sm whitespace-nowrap">{n.expires_at || FOREVER}</TableCell>
                 <TableCell className="text-right whitespace-nowrap">
                   {/* Reordering without a drag: touch screens have no reliable
                       one (long-press fights the system gestures) and the
@@ -358,14 +360,14 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
                   >
                     <ChevronDown />
                   </Button>
-                  <Button variant="ghost" size="icon" disabled={!canProvision} onClick={() => setInstalling(n)} title="安装 Agent" aria-label="安装 Agent">
-                    <Download />
+                  <Button variant="ghost" size="xs" disabled={!canProvision} onClick={() => setInstalling(n)} title="安装 Agent" aria-label="安装 Agent">
+                    <Download /> 安装
                   </Button>
-                  <Button variant="ghost" size="icon" onClick={() => setEditing(n)} title="编辑服务器" aria-label="编辑服务器">
-                    <Pencil />
+                  <Button variant="ghost" size="xs" onClick={() => setEditing(n)} title="编辑服务器" aria-label="编辑服务器">
+                    <Pencil /> 编辑
                   </Button>
-                  <Button variant="ghost" size="icon" onClick={() => setBilling(n)} title="续费设置" aria-label="续费设置">
-                    <CalendarClock />
+                  <Button variant="ghost" size="xs" onClick={() => setBilling(n)} title="续费设置" aria-label="续费设置">
+                    <CalendarClock /> 续费
                   </Button>
                   <Button variant="ghost" size="icon" onClick={() => setDeleting(n)} title="删除服务器" aria-label="删除服务器">
                     <Trash2 className="text-destructive" />
@@ -402,6 +404,11 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
           node={editing}
           onClose={() => setEditing(null)}
           onSaved={refresh}
+          onOpenBilling={() => {
+            const target = editing
+            setEditing(null)
+            setBilling(target)
+          }}
         />
       )}
       {billing && (

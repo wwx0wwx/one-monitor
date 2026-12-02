@@ -1,6 +1,6 @@
 // Notifications: channels, templates, the offline-nodes picker.
 import { useState } from "react"
-import { ChevronRight, Send } from "lucide-react"
+import { ChevronRight, Eye, EyeOff, Send } from "lucide-react"
 import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
@@ -131,8 +131,12 @@ export function OfflineNodes({ nodes, refresh }: { nodes: Node[]; refresh: () =>
 export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void }) {
   const { s, err, reload, set, save } = useSettings()
   const [testing, setTesting] = useState(false)
+  const [showWebhookUrl, setShowWebhookUrl] = useState(false)
   if (!s) return <SettingsStatus s={s} err={err} reload={reload} />
   const text = (k: string) => String(s[k] ?? "")
+  const telegramConfigured = !!s.notify_telegram_token_set && text("notify_telegram_chat") !== ""
+  const webhookConfigured = !!s.notify_webhook_url_set
+  const anyChannel = telegramConfigured || webhookConfigured
   // A credential is sent only when something was typed: the field starts empty
   // because the hub never returns the stored value.
   const typed = (...keys: string[]) =>
@@ -161,13 +165,19 @@ export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void 
               Telegram 和 Webhook 配了哪个就发哪个，也可以同时用。服务器掉线通知在下方按服务器打开；流量和到期提醒对填了额度、到期日的服务器生效。
             </p>
           </div>
-          <Button size="sm" variant="secondary" disabled={testing} onClick={test}>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={testing || !anyChannel}
+            title={anyChannel ? undefined : "请先配置并保存至少一个通知渠道"}
+            onClick={test}
+          >
             <Send /> {testing ? "发送中…" : "发送测试"}
           </Button>
         </div>
       </Card>
 
-      <ChannelCard title="Telegram" configured={!!s.notify_telegram_token_set && text("notify_telegram_chat") !== ""}>
+      <ChannelCard title="Telegram" configured={telegramConfigured}>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Bot Token" hint={secretHint("notify_telegram_token")}>
             <Input
@@ -207,15 +217,27 @@ export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void 
         </div>
       </ChannelCard>
 
-      <ChannelCard title="Webhook" configured={!!s.notify_webhook_url_set}>
+      <ChannelCard title="Webhook" configured={webhookConfigured}>
         <Field label="URL" hint={secretHint("notify_webhook_url")}>
-          <Input
-            type="password"
-            autoComplete="off"
-            placeholder={s.notify_webhook_url_set ? "••••••••" : "https://…"}
-            value={text("notify_webhook_url")}
-            onChange={(e) => set("notify_webhook_url", e.target.value)}
-          />
+          <div className="flex gap-2">
+            <Input
+              type={showWebhookUrl ? "text" : "password"}
+              autoComplete="off"
+              placeholder={s.notify_webhook_url_set ? "••••••••" : "https://…"}
+              value={text("notify_webhook_url")}
+              onChange={(e) => set("notify_webhook_url", e.target.value)}
+            />
+            <Button
+              type="button"
+              size="icon"
+              variant="outline"
+              onClick={() => setShowWebhookUrl((v) => !v)}
+              title={showWebhookUrl ? "隐藏 URL" : "显示 URL"}
+              aria-label={showWebhookUrl ? "隐藏 Webhook URL" : "显示 Webhook URL"}
+            >
+              {showWebhookUrl ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+            </Button>
+          </div>
         </Field>
         <Field label="请求头" hint={`可选，一行一个。${s.notify_webhook_headers_set ? "已设置，留空不变" : ""}`}>
           <textarea
@@ -261,7 +283,7 @@ export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void 
           <Field label="流量提醒（%）" hint="本期用量达到该比例和 100% 时各提醒一次，0 关闭">
             <Input type="number" min={0} max={100} value={text("notify_traffic")} onChange={(e) => set("notify_traffic", e.target.value)} />
           </Field>
-          <Field label="到期提醒（天）" hint="每天 9 点汇总这么多天内到期的服务器，自动续期时也提醒，0 关闭">
+          <Field label="到期提醒（天）" hint="每天 09:00（按 Hub 服务器时区）汇总这么多天内到期的服务器，自动续期时也提醒，0 关闭">
             <Input type="number" min={0} max={365} value={text("notify_expiry")} onChange={(e) => set("notify_expiry", e.target.value)} />
           </Field>
         </div>

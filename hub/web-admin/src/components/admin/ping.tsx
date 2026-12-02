@@ -19,12 +19,19 @@ export function Ping({ nodes }: { nodes: Node[] }) {
   const [tasks, setTasks] = useState<PingTask[] | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [editing, setEditing] = useState<Partial<PingTask> | null>(null)
+  const [intervalText, setIntervalText] = useState("60")
   const [deleting, setDeleting] = useState<PingTask | null>(null)
   const [saving, setSaving] = useState(false)
   const [removing, setRemoving] = useState(false)
-  // The server picker starts closed: on a fleet of a hundred the flat checkbox
-  // list made this dialog taller than the screen.
+  // The server picker starts open for new tasks (or small fleets) so operators
+  // never accidentally create an unassigned 0-node monitor.
   const [pickerOpen, setPickerOpen] = useState(false)
+
+  function openEditor(task: Partial<PingTask>) {
+    setEditing(task)
+    setIntervalText(String(task.interval ?? 60))
+    setPickerOpen(!task.id || nodes.length <= 8)
+  }
 
   const load = () =>
     api<{ tasks: PingTask[] }>("/ping-tasks")
@@ -38,9 +45,13 @@ export function Ping({ nodes }: { nodes: Node[] }) {
   async function save() {
     if (!editing) return
     if (!editing.name?.trim() || !editing.target?.trim()) return toast.error("请填写名称和目标")
+    const parsedInterval = intervalText.trim() === "" ? 60 : Math.round(Number(intervalText))
+    if (!Number.isFinite(parsedInterval) || parsedInterval < 5 || parsedInterval > 3600) {
+      return toast.error("间隔必须在 5 到 3600 秒之间")
+    }
     setSaving(true)
     try {
-      await api("/ping-tasks", { method: "POST", body: JSON.stringify(editing) })
+      await api("/ping-tasks", { method: "POST", body: JSON.stringify({ ...editing, interval: parsedInterval }) })
       toast.success("已保存，正在下发")
       setEditing(null)
       load()
@@ -76,7 +87,7 @@ export function Ping({ nodes }: { nodes: Node[] }) {
   return (
     <div className="space-y-4">
       <div className="flex justify-end">
-        <Button onClick={() => setEditing({ name: "", target: "", interval: 60, nodes: [] })}>
+        <Button onClick={() => openEditor({ name: "", target: "", interval: 60, nodes: [] })}>
           <Plus /> 添加监控
         </Button>
       </div>
@@ -100,7 +111,7 @@ export function Ping({ nodes }: { nodes: Node[] }) {
                 <TableCell className="tnum text-sm">{t.interval}s</TableCell>
                 <TableCell className="text-sm text-muted-foreground">{t.nodes.length} 台</TableCell>
                 <TableCell className="text-right whitespace-nowrap">
-                  <Button variant="ghost" size="icon" onClick={() => setEditing(t)} title="编辑监控" aria-label="编辑监控"><Pencil /></Button>
+                  <Button variant="ghost" size="icon" onClick={() => openEditor(t)} title="编辑监控" aria-label="编辑监控"><Pencil /></Button>
                   <Button variant="ghost" size="icon" onClick={() => setDeleting(t)} title="删除监控" aria-label="删除监控">
                     <Trash2 className="text-destructive" />
                   </Button>
@@ -151,28 +162,40 @@ export function Ping({ nodes }: { nodes: Node[] }) {
                   <Input autoFocus={!editing.id} value={editing.name ?? ""} onChange={(e) => setEditing({ ...editing, name: e.target.value })} placeholder="浙江移动v4" />
                 </Field>
                 <Field label="间隔（秒）" hint="5–3600">
-                  {/* `|| 60`, as the three other number boxes on this page do:
-                      an emptied `type="number"` reads back as "", and Number("")
-                      is 0 -- which the hub used to clamp into a 5-second probe on
-                      every assigned node. It refuses that now, so this keeps a
-                      cleared box from being a round trip to an error. */}
-                  <Input type="number" min="5" max="3600" value={editing.interval ?? 60} onChange={(e) => setEditing({ ...editing, interval: Number(e.target.value) || 60 })} />
+                  <Input type="number" min="5" max="3600" value={intervalText} onChange={(e) => setIntervalText(e.target.value)} />
                 </Field>
               </div>
               <Field label="目标地址" hint="host:port">
                 <Input value={editing.target ?? ""} onChange={(e) => setEditing({ ...editing, target: e.target.value })} placeholder="112.13.210.86:443" />
               </Field>
               <div className="space-y-2">
-                <div className="flex items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <Label className="text-sm font-medium">
                     运行服务器
-                    {editing.nodes?.length ? (
-                      <span className="ml-1 text-xs text-muted-foreground">已选 {editing.nodes.length} / {nodes.length}</span>
-                    ) : null}
+                    <span className={`ml-1.5 text-xs ${(editing.nodes?.length ?? 0) === 0 ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"}`}>
+                      已选 {editing.nodes?.length ?? 0} / {nodes.length} 台
+                      {(editing.nodes?.length ?? 0) === 0 && nodes.length > 0 ? "（未选时不会执行）" : ""}
+                    </span>
                   </Label>
-                  <Button type="button" size="sm" variant="ghost" onClick={() => setPickerOpen((v) => !v)}>
-                    {pickerOpen ? "收起" : "展开"}
-                  </Button>
+                  <div className="flex items-center gap-1">
+                    {nodes.length > 0 && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          setEditing((t) =>
+                            t ? { ...t, nodes: (t.nodes?.length ?? 0) === nodes.length ? [] : nodes.map((n) => n.id) } : t,
+                          )
+                        }
+                      >
+                        {(editing.nodes?.length ?? 0) === nodes.length ? "清空" : "全选"}
+                      </Button>
+                    )}
+                    <Button type="button" size="sm" variant="ghost" onClick={() => setPickerOpen((v) => !v)}>
+                      {pickerOpen ? "收起" : "展开"}
+                    </Button>
+                  </div>
                 </div>
                 {pickerOpen && (
                   <div className="max-h-64 space-y-1 overflow-y-auto rounded-lg border bg-muted/20 p-2">

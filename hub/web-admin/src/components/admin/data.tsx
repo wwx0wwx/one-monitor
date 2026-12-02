@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input"
 import { api, download, lastChunkOffset, restoreOutcome, upload } from "@/lib/api"
 import { bytes } from "@/lib/format"
 
-import { ConfirmDialog, Field } from "./shared"
+import { ConfirmDialog, Field, PasswordDialog } from "./shared"
 import { SettingsStatus, useSettings } from "./settings"
 
 export type DbInfo = {
@@ -36,7 +36,7 @@ export function Data() {
   const [err, setErr] = useState<string | null>(null)
   const { s, err: settingsErr, reload, set, save } = useSettings()
   const [busy, setBusy] = useState("")
-  const [confirm, setConfirm] = useState<"vacuum" | null>(null)
+  const [confirm, setConfirm] = useState<"vacuum" | "backup" | null>(null)
   const [pending, setPending] = useState<File | null>(null)
   const [sent, setSent] = useState(0)
   // The last piece has been sent: the hub applies the backup as soon as it
@@ -69,10 +69,10 @@ export function Data() {
   // every fetch here, with no timeout and no 401 handling -- a proxy that hangs
   // the request left a button that silently did nothing. Same route as api(),
   // then a blob and a synthetic click.
-  async function backup() {
+  async function backup(currentPassword: string) {
     setBusy("backup")
     try {
-      const res = await download("/db/backup")
+      const res = await download("/db/backup", { "X-Current-Password": currentPassword })
       const url = URL.createObjectURL(await res.blob())
       const a = document.createElement("a")
       a.href = url
@@ -84,6 +84,7 @@ export function Data() {
       // STARTED at click, and a browser that has not taken its snapshot of the
       // blob yet would abort on an already-dead URL.
       setTimeout(() => URL.revokeObjectURL(url), 1000)
+      setConfirm(null)
     } catch (e) {
       toast.error((e as Error).message)
     } finally {
@@ -247,6 +248,8 @@ export function Data() {
                 save({
                   retention_metrics_days: String(s.retention_metrics_days || "7"),
                   retention_ping_days: String(s.retention_ping_days || "7"),
+                }).then((ok) => {
+                  if (ok) load()
                 })
               }
             >
@@ -285,7 +288,7 @@ export function Data() {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" disabled={busy === "backup"} onClick={backup}>
+          <Button size="sm" disabled={busy === "backup"} onClick={() => setConfirm("backup")}>
             <Download /> {busy === "backup" ? "导出中…" : "导出备份"}
           </Button>
           <Button size="sm" variant="secondary" disabled={!!busy} onClick={() => picker.current?.click()}>
@@ -304,6 +307,17 @@ export function Data() {
         </div>
       </Card>
 
+      {confirm === "backup" && (
+        <PasswordDialog
+          title="导出数据库备份"
+          description="导出文件包含全部服务器凭证与登录密码哈希，请妥善保管。请输入当前密码确认。"
+          confirmLabel={busy === "backup" ? "导出中…" : "确认导出"}
+          variant="default"
+          busy={busy === "backup"}
+          onClose={() => setConfirm(null)}
+          onConfirm={backup}
+        />
+      )}
       {confirm === "vacuum" && (
         <ConfirmDialog
           title="回收空间？"
@@ -325,10 +339,10 @@ export function Data() {
           confirmLabel={
             busy === "restore" ? `已上传 ${bytes(sent)} / ${bytes(pending.size)}` : mismatch ? "仍然恢复" : "确认恢复"
           }
-          // While earlier pieces are still going up, cancelling stays possible
-          // the dialog's own way (Esc / clicking outside, which runs onClose);
-          // once the last piece has been sent the cancel button says so and stops.
+          // While earlier pieces are still going up, cancelling stays possible;
+          // once the last piece has been sent the cancel button disables and says so.
           cancelLabel={restoring ? "正在恢复，不可取消" : "取消"}
+          cancelDisabled={restoring}
           busy={!!busy}
           onClose={() => {
             if (restoring) return

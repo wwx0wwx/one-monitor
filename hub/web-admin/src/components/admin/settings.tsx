@@ -18,17 +18,19 @@ export type Settings = Record<string, string | boolean>
 // Two pages write settings, and each loads only what it displays.
 export function useSettings() {
   const [s, setS] = useState<Settings | null>(null)
+  const [saved, setSaved] = useState<Settings | null>(null)
   // A failed load used to leave `s` null forever and the page silently blank;
   // the error plus a retry keep the operator in the loop instead.
   const [err, setErr] = useState<string | null>(null)
   const [reload, setReload] = useState(0)
   useEffect(() => {
     api<Settings>("/settings")
-      .then((d) => { setS(d); setErr(null) })
+      .then((d) => { setS(d); setSaved(d); setErr(null) })
       .catch((e: Error) => setErr(e.message || "网络错误"))
   }, [reload])
   return {
     s,
+    saved,
     err,
     reload: () => setReload((n) => n + 1),
     // The `*_set` flags come back as booleans while every other key is a
@@ -42,6 +44,7 @@ export function useSettings() {
         // credential comes back as a flag, so the typed value must not linger,
         // while another card's unsaved edits on the same page must survive.
         const fresh = await api<Settings>("/settings")
+        setSaved(fresh)
         setS((old) => {
           const next = { ...old }
           for (const key of Object.keys(patch)) next[key] = fresh[key]
@@ -88,10 +91,12 @@ export function SettingsStatus({ s, err, reload }: { s: Settings | null; err: st
 }
 
 export function SettingsTab() {
-  const { s, err, reload, set, save } = useSettings()
+  const { s, saved, err, reload, set, save } = useSettings()
   const [updating, setUpdating] = useState(false)
   if (!s) return <SettingsStatus s={s} err={err} reload={reload} />
   const provider = String(s.geoip_provider ?? "ipinfo")
+  const savedProvider = String(saved?.geoip_provider ?? "ipinfo")
+  const providerDirty = provider !== savedProvider
 
   async function updateGeoip() {
     setUpdating(true)
@@ -229,22 +234,13 @@ export function SettingsTab() {
         </div>
         {provider === "maxmind" && (
           <Field label="License Key" hint={s.geoip_license_key_set ? "已设置，留空不变" : "MaxMind 账号里 Manage License Keys 生成"}>
-            <Input type="password" placeholder={s.geoip_license_key_set ? "••••••••" : ""} onChange={(e) => set("geoip_license_key", e.target.value)} />
+            <Input
+              type="password"
+              value={String(s.geoip_license_key ?? "")}
+              placeholder={s.geoip_license_key_set ? "••••••••" : ""}
+              onChange={(e) => set("geoip_license_key", e.target.value)}
+            />
           </Field>
-        )}
-        {provider !== "ipinfo" && (
-          <div className="flex flex-wrap items-center gap-3">
-            <Button size="sm" variant="secondary" disabled={updating} onClick={updateGeoip}>
-              <RefreshCw className={updating ? "animate-spin" : ""} /> {updating ? "更新中…" : "更新数据库"}
-            </Button>
-            {s.geoip_updated ? (
-              <span className="text-xs text-muted-foreground">
-                当前数据库 {bytes(Number(s.geoip_size))}，更新于 {new Date(Number(s.geoip_updated) * 1000).toLocaleString()}
-              </span>
-            ) : (
-              <span className="text-xs text-muted-foreground">还没有本地数据库，点更新下载</span>
-            )}
-          </div>
         )}
         <div>
           <Button
@@ -263,6 +259,24 @@ export function SettingsTab() {
             保存识别设置
           </Button>
         </div>
+        {provider !== "ipinfo" && (
+          <div className="flex flex-wrap items-center gap-3 border-t pt-4">
+            <Button size="sm" variant="secondary" disabled={updating || providerDirty} onClick={updateGeoip}>
+              <RefreshCw className={updating ? "animate-spin" : ""} /> {updating ? "更新中…" : "更新数据库"}
+            </Button>
+            {providerDirty ? (
+              <span className="text-xs text-amber-600 dark:text-amber-400">
+                请先点击上方「保存识别设置」，再下载更新本地数据库
+              </span>
+            ) : s.geoip_updated ? (
+              <span className="text-xs text-muted-foreground">
+                当前数据库 {bytes(Number(s.geoip_size))}，更新于 {new Date(Number(s.geoip_updated) * 1000).toLocaleString()}
+              </span>
+            ) : (
+              <span className="text-xs text-muted-foreground">还没有本地数据库，点更新下载</span>
+            )}
+          </div>
+        )}
       </Card>
     </div>
   )

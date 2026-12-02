@@ -69,7 +69,7 @@ export default function App() {
   const [dark, toggleTheme] = useTheme()
   const [me, setMe] = useState<Me | null>(null)
   const [meError, setMeError] = useState("")
-  const { nodes, admin, error, refresh } = useNodes()
+  const { nodes, admin, error, refresh } = useNodes(Boolean(me?.authed))
 
   const loadMe = useCallback(() => {
     // `|| "..."` because an empty message reads as no error: api() falls back to
@@ -123,24 +123,24 @@ export default function App() {
   return (
     <div className="min-h-svh">
       <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl items-center gap-3 px-4 py-3">
+        <div className="mx-auto flex max-w-7xl items-center gap-2 px-4 py-3 sm:gap-3">
           {/* The site name is the way back to the status page, as in the
               theme's own header. */}
-          <a href="/" className="font-semibold transition-opacity hover:opacity-70">
+          <a href="/" className="min-w-0 truncate font-semibold transition-opacity hover:opacity-70">
             {me.site_name || "Monitor"}
           </a>
-          <span className="text-xs text-muted-foreground">后台</span>
+          <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">后台</span>
           <div className="flex-1" />
           {/* The status page is a separate app, so this is a navigation. */}
-          <Button variant="ghost" size="sm" asChild>
+          <Button variant="ghost" size="sm" className="shrink-0" asChild>
             <a href="/">
               <ExternalLink /> 状态面板
             </a>
           </Button>
-          <Button variant="ghost" size="icon" onClick={toggleTheme} title="切换主题" aria-label="切换主题">
+          <Button variant="ghost" size="icon" className="shrink-0" onClick={toggleTheme} title="切换主题" aria-label="切换主题">
             {dark ? <Sun /> : <Moon />}
           </Button>
-          <Button variant="ghost" size="icon" onClick={signOut} title="退出登录" aria-label="退出登录">
+          <Button variant="ghost" size="icon" className="shrink-0" onClick={signOut} title="退出登录" aria-label="退出登录">
             <LogOut />
           </Button>
         </div>

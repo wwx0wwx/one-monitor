@@ -12,7 +12,7 @@ import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import { api, upload } from "@/lib/api"
 
-import { ConfirmDialog } from "./shared"
+import { ConfirmDialog, PasswordDialog } from "./shared"
 import type { Settings } from "./settings"
 
 export type Theme = {
@@ -33,10 +33,14 @@ export function Themes() {
   const [busy, setBusy] = useState("")
   const [doomed, setDoomed] = useState<Theme | null>(null)
   const [zoomed, setZoomed] = useState<Theme | null>(null)
+  const [pendingUpload, setPendingUpload] = useState<File | null>(null)
   const picker = useRef<HTMLInputElement>(null)
-  // 站点级的状态页背景：存在设置键里，所有访客看到同一张图。链接和开关在这里，
-  // 透明度、模糊、铺满这些观感细节在状态页右上角的「主题设置」（需登录）。
-  const [bg, setBg] = useState({ enabled: "off", desktop: "", mobile: "" })
+  // 站点级的状态页背景：开关与链接草稿各自独立保存，避免失焦保存与开关竞态。
+  const [bgEnabled, setBgEnabled] = useState<"on" | "off">("off")
+  const [bgDesktop, setBgDesktop] = useState("")
+  const [bgMobile, setBgMobile] = useState("")
+  const [bgSaved, setBgSaved] = useState({ desktop: "", mobile: "" })
+  const [savingBg, setSavingBg] = useState(false)
   // One error per load, so a failed background read cannot be erased by the
   // theme list's success and vice versa. Either failing used to be swallowed
   // entirely -- the list one even answered `[]`, so a broken fetch read as
@@ -47,11 +51,12 @@ export function Themes() {
   const loadBg = () =>
     api<Settings>("/settings")
       .then((s) => {
-        setBg({
-          enabled: s.bg_enabled === "on" ? "on" : "off",
-          desktop: String(s.bg_desktop ?? ""),
-          mobile: String(s.bg_mobile ?? ""),
-        })
+        const desktop = String(s.bg_desktop ?? "")
+        const mobile = String(s.bg_mobile ?? "")
+        setBgEnabled(s.bg_enabled === "on" ? "on" : "off")
+        setBgDesktop(desktop)
+        setBgMobile(mobile)
+        setBgSaved({ desktop, mobile })
         setBgErr(null)
       })
       .catch((e: Error) => setBgErr(e.message || "网络错误"))
@@ -70,20 +75,37 @@ export function Themes() {
   }
   useEffect(() => { load() }, [])
 
-  async function saveBg(patch: Partial<typeof bg>) {
-    // Shown at once, and put back if the hub did not take it: a link left on
-    // screen that was never saved reads as saved until a reload drops it.
-    const before = bg
-    setBg({ ...bg, ...patch })
-    const body: Record<string, string> = {}
-    if (patch.enabled !== undefined) body.bg_enabled = patch.enabled
-    if (patch.desktop !== undefined) body.bg_desktop = patch.desktop
-    if (patch.mobile !== undefined) body.bg_mobile = patch.mobile
+  async function toggleBg(on: boolean) {
+    const next: "on" | "off" = on ? "on" : "off"
+    const prev = bgEnabled
+    setBgEnabled(next)
     try {
-      await api("/settings", { method: "PUT", body: JSON.stringify(body) })
+      await api("/settings", { method: "PUT", body: JSON.stringify({ bg_enabled: next }) })
+      toast.success(on ? "已开启背景图" : "已关闭背景图")
     } catch (e) {
-      setBg(before)
+      setBgEnabled(prev)
       toast.error(`${(e as Error).message}（没有保存，已改回原值）`)
+    }
+  }
+
+  async function saveBgUrls(e?: React.FormEvent) {
+    e?.preventDefault()
+    const desktop = bgDesktop.trim()
+    const mobile = bgMobile.trim()
+    setSavingBg(true)
+    try {
+      await api("/settings", {
+        method: "PUT",
+        body: JSON.stringify({ bg_desktop: desktop, bg_mobile: mobile }),
+      })
+      setBgDesktop(desktop)
+      setBgMobile(mobile)
+      setBgSaved({ desktop, mobile })
+      toast.success("背景图链接已保存")
+    } catch (err) {
+      toast.error((err as Error).message)
+    } finally {
+      setSavingBg(false)
     }
   }
 
@@ -97,13 +119,16 @@ export function Themes() {
     }
   }
 
-  async function install(file: File) {
+  async function install(file: File, currentPassword: string) {
     setBusy("upload")
     try {
-      const { theme } = await upload<{ theme: Theme }>("/themes", file)
+      const { theme } = await upload<{ theme: Theme }>("/themes", file, undefined, {
+        headers: { "X-Current-Password": currentPassword },
+      })
       // The hub reads a theme from disk on every request, so it is already live;
       // reloading the list only brings this page up to date.
       toast.success(`已安装 ${theme.name} ${theme.version}`)
+      setPendingUpload(null)
       load()
     } catch (e) {
       toast.error((e as Error).message)
@@ -183,38 +208,43 @@ export function Themes() {
             </p>
           </div>
           <Switch
-            checked={bg.enabled === "on"}
-            onCheckedChange={(on) => saveBg({ enabled: on ? "on" : "off" })}
+            checked={bgEnabled === "on"}
+            onCheckedChange={toggleBg}
             aria-label="背景图开关"
           />
         </div>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <div className="space-y-1.5">
-            <Label className="text-xs">桌面版链接</Label>
-            {/* key 随设置刷新，未保存的草稿在重新载入时让位 */}
-            <Input
-              key={bg.desktop}
-              defaultValue={bg.desktop}
-              placeholder="https://…"
-              onBlur={(e) => {
-                const next = e.currentTarget.value.trim()
-                if (next !== bg.desktop) saveBg({ desktop: next })
-              }}
-            />
+        <form onSubmit={saveBgUrls} className="space-y-3">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label className="text-xs">桌面版链接</Label>
+              <Input
+                value={bgDesktop}
+                placeholder="https://…"
+                onChange={(e) => setBgDesktop(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs">移动版链接</Label>
+              <Input
+                value={bgMobile}
+                placeholder="https://…"
+                onChange={(e) => setBgMobile(e.target.value)}
+              />
+            </div>
           </div>
-          <div className="space-y-1.5">
-            <Label className="text-xs">移动版链接</Label>
-            <Input
-              key={bg.mobile}
-              defaultValue={bg.mobile}
-              placeholder="https://…"
-              onBlur={(e) => {
-                const next = e.currentTarget.value.trim()
-                if (next !== bg.mobile) saveBg({ mobile: next })
-              }}
-            />
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              type="submit"
+              size="sm"
+              disabled={savingBg || (bgDesktop.trim() === bgSaved.desktop && bgMobile.trim() === bgSaved.mobile)}
+            >
+              {savingBg ? "保存中…" : "保存背景图链接"}
+            </Button>
+            <span className="text-xs text-muted-foreground">
+              支持 <code>浅色图|暗色图</code> 格式分别指定深浅色背景
+            </span>
           </div>
-        </div>
+        </form>
       </Card>
 
       <Card className="gap-4 p-5">
@@ -241,7 +271,7 @@ export function Themes() {
             onChange={(e) => {
               const file = e.target.files?.[0]
               e.target.value = ""
-              if (file) install(file)
+              if (file) setPendingUpload(file)
             }}
           />
         </div>
@@ -290,6 +320,7 @@ export function Themes() {
                     size="icon"
                     variant="ghost"
                     title="从 GitHub 更新"
+                    aria-label={`从 GitHub 更新 ${theme.name}`}
                     disabled={!!busy}
                     onClick={() => update(theme)}
                   >
@@ -300,7 +331,14 @@ export function Themes() {
                     directory to delete -- it is also the fallback everything
                     else lands on. */}
                 {!theme.builtin && (
-                  <Button size="icon" variant="ghost" disabled={!!busy} onClick={() => setDoomed(theme)}>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    title="删除主题"
+                    aria-label={`删除 ${theme.name}`}
+                    disabled={!!busy}
+                    onClick={() => setDoomed(theme)}
+                  >
                     <Trash2 />
                   </Button>
                 )}
@@ -336,6 +374,17 @@ export function Themes() {
         </Dialog>
       )}
 
+      {pendingUpload && (
+        <PasswordDialog
+          title={`安装主题包「${pendingUpload.name}」？`}
+          description="主题代码会在访客浏览器中执行，请确认来源可信并输入当前密码继续安装。"
+          confirmLabel={busy === "upload" ? "安装中…" : "确认安装"}
+          variant="default"
+          busy={busy === "upload"}
+          onClose={() => setPendingUpload(null)}
+          onConfirm={(pw) => install(pendingUpload, pw)}
+        />
+      )}
       {doomed && (
         <ConfirmDialog
           title={`删除 ${doomed.name}？`}

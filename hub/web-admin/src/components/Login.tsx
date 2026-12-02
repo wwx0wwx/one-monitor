@@ -32,7 +32,12 @@ export function Login({ totp, onDone }: { totp: boolean; onDone: () => void }) {
   return (
     <div className="grid min-h-svh place-items-center p-6">
       <Card className="w-full max-w-sm gap-5 p-6">
-        <h1 className="text-lg font-semibold">登录后台</h1>
+        <div className="flex items-center justify-between gap-2">
+          <h1 className="text-lg font-semibold">登录后台</h1>
+          <a href="/" className="text-xs text-muted-foreground transition-colors hover:text-foreground">
+            ← 返回状态页
+          </a>
+        </div>
 
         {error && (
           <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>
@@ -41,7 +46,8 @@ export function Login({ totp, onDone }: { totp: boolean; onDone: () => void }) {
         <form onSubmit={submit} className="space-y-3">
           <div className="space-y-1.5">
             <Label htmlFor="password" className="text-xs">
-              密码<span className="text-muted-foreground">（忘记验证器时可用应急密码登录）</span>
+              密码
+              {totp && <span className="text-muted-foreground">（忘记验证器时可用应急密码登录）</span>}
             </Label>
             <Input
               id="password"
@@ -56,7 +62,16 @@ export function Login({ totp, onDone }: { totp: boolean; onDone: () => void }) {
                 服务器路径——这个 bundle 公开可取，文件布局不该跟着出门，
                 找回方法留在部署文档里。 */}
             <p className="text-xs text-muted-foreground">
-              初始密码显示在安装完成时的输出里，只显示一次；错过了请查阅部署文档（hub/README）找回
+              初始密码显示在安装完成时的输出里，只显示一次；错过了请查阅{" "}
+              <a
+                href="https://github.com/wwx0wwx/one-monitor/blob/main/hub/README.md"
+                target="_blank"
+                rel="noreferrer"
+                className="underline hover:text-foreground"
+              >
+                部署文档（hub/README）
+              </a>{" "}
+              找回
             </p>
           </div>
           {totp && (

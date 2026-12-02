@@ -1,7 +1,7 @@
 // Pieces every section of the panel reaches for: field layout, the
 // confirm dialog, small utilities. Split out of the one-file Admin.tsx
 // this panel used to be; a pure move, no behaviour change.
-import { cloneElement, isValidElement, useId } from "react"
+import { cloneElement, isValidElement, useId, useState } from "react"
 import { flushSync } from "react-dom"
 import { Copy } from "lucide-react"
 import { toast } from "sonner"
@@ -75,7 +75,7 @@ export function Addresses({ node }: { node: Node }) {
           className="tnum group inline-flex items-center gap-1 text-sm hover:text-foreground"
         >
           {address}
-          <Copy className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
+          <Copy className="size-3 shrink-0 opacity-40 transition-opacity group-hover:opacity-100" />
         </button>
       ))}
     </div>
@@ -113,13 +113,24 @@ export function Field({ label, hint, className = "", children }: { label: string
 }
 
 
-export function ConfirmDialog({ title, description, confirmLabel, cancelLabel = "取消", busy = false, onClose, onConfirm }: {
+export function ConfirmDialog({
+  title,
+  description,
+  confirmLabel,
+  cancelLabel = "取消",
+  busy = false,
+  cancelDisabled,
+  onClose,
+  onConfirm,
+}: {
   title: string
   description: string
   confirmLabel: string
   /** The cancel button's own text, for the one dialog whose cancel means something while busy (a restore in progress). */
   cancelLabel?: string
   busy?: boolean
+  /** Override cancel button disabled state independently from `busy` (e.g. allow aborting chunk uploads before the final chunk). */
+  cancelDisabled?: boolean
   onClose: () => void
   onConfirm: () => void
 }) {
@@ -131,12 +142,61 @@ export function ConfirmDialog({ title, description, confirmLabel, cancelLabel = 
           <DialogDescription className="leading-relaxed">{description}</DialogDescription>
         </DialogHeader>
         <DialogFooter className="border-t pt-4">
-          {/* Busy disables cancelling too: the confirmed action is under way and
-              usually cannot be stopped (vacuum, a restore that has begun), and
-              a cancel that only looks like it worked is worse than none. */}
-          <Button variant="ghost" onClick={onClose} disabled={busy}>{cancelLabel}</Button>
+          <Button variant="ghost" onClick={onClose} disabled={cancelDisabled ?? busy}>{cancelLabel}</Button>
           <Button variant="destructive" onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>
         </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+/** Prompts for the operator's current password before a sensitive action. */
+export function PasswordDialog({
+  title,
+  description,
+  confirmLabel,
+  variant = "destructive",
+  busy = false,
+  onClose,
+  onConfirm,
+}: {
+  title: string
+  description: string
+  confirmLabel: string
+  variant?: "default" | "destructive"
+  busy?: boolean
+  onClose: () => void
+  onConfirm: (password: string) => void
+}) {
+  const [password, setPassword] = useState("")
+  return (
+    <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription className="leading-relaxed">{description}</DialogDescription>
+        </DialogHeader>
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (password && !busy) onConfirm(password)
+          }}
+        >
+          <Field label="当前密码">
+            <Input
+              type="password"
+              autoFocus
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </Field>
+          <DialogFooter className="border-t pt-4">
+            <Button type="button" variant="ghost" onClick={onClose} disabled={busy}>取消</Button>
+            <Button type="submit" variant={variant} disabled={busy || !password}>{confirmLabel}</Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   )

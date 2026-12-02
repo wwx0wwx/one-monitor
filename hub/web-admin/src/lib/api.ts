@@ -274,8 +274,8 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 /** For the responses that are not JSON: same timeout, same 401 exit, a Response to read a blob from. */
-export async function download(path: string): Promise<Response> {
-  return raw(path)
+export async function download(path: string, headers?: Record<string, string>): Promise<Response> {
+  return raw(path, headers ? { headers } : undefined)
 }
 
 /**
@@ -336,20 +336,25 @@ export async function upload<T>(
   path: string,
   file: File,
   onProgress?: (sent: number) => void,
-  signal?: AbortSignal,
+  signalOrOpts?: AbortSignal | { signal?: AbortSignal; headers?: Record<string, string> },
   // The two trailing parameters exist for the test: a fake POST fails on
   // schedule, and a no-op sleep keeps the backoff from adding seconds to the
   // suite. No caller passes them.
-  post: (offset: number) => Promise<Response> = (offset) =>
-    request(uploadPath(path, offset, file.size), {
-      method: "POST",
-      headers: { "content-type": "application/octet-stream" },
-      body: file.slice(offset, offset + CHUNK),
-      signal,
-    }),
+  post?: (offset: number) => Promise<Response>,
   sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
 ): Promise<T> {
   if (file.size === 0) throw new ApiError(400, "文件是空的")
+  const signal = signalOrOpts instanceof AbortSignal ? signalOrOpts : signalOrOpts?.signal
+  const extraHeaders = signalOrOpts instanceof AbortSignal ? undefined : signalOrOpts?.headers
+  const send =
+    post ??
+    ((offset: number) =>
+      request(uploadPath(path, offset, file.size), {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream", ...extraHeaders },
+        body: file.slice(offset, offset + CHUNK),
+        signal,
+      }))
   let last: Response | null = null
   for (let offset = 0; offset < file.size; offset += CHUNK) {
     // A chunk boundary is a genuine stopping point: the hub applies nothing until
@@ -359,7 +364,7 @@ export async function upload<T>(
     let res: Response
     for (let attempt = 0; ; attempt++) {
       try {
-        res = await post(offset)
+        res = await send(offset)
         if (res.ok) break
         if (res.status >= 500 || res.status === 429) {
           if (attempt < 2) {
@@ -434,9 +439,10 @@ export function restoreOutcome(
 
 /**
  * Live node list. Uses the WebSocket the hub pushes every two seconds, falling
- * back to polling if it cannot be established.
+ * back to polling if it cannot be established. Disabled while signed out so
+ * the login screen does not open background streams or poll 401s.
  */
-export function useNodes() {
+export function useNodes(enabled = true) {
   const [nodes, setNodes] = useState<Node[] | null>(null)
   // null until a frame reports it. The panel treats an explicit false as the
   // session no longer being an admin one, so an unanswered first fetch must not
@@ -446,10 +452,24 @@ export function useNodes() {
   const [reload, setReload] = useState(0)
 
   useEffect(() => {
+    if (!enabled) return
     let socket: WebSocket | null = null
     let poll: ReturnType<typeof setInterval> | null = null
     let retry: ReturnType<typeof setTimeout> | null = null
     let closed = false
+
+    const stop = () => {
+      closed = true
+      socket?.close()
+      if (poll) {
+        clearInterval(poll)
+        poll = null
+      }
+      if (retry) {
+        clearTimeout(retry)
+        retry = null
+      }
+    }
 
     const fetchOnce = () =>
       api<{ nodes: Node[]; admin: boolean }>("/nodes")
@@ -463,7 +483,10 @@ export function useNodes() {
           // With the public page switched off, a revoked session receives a 401
           // here and on the stream, so the frame that would report admin=false
           // never arrives and the panel would retain the list it already had.
-          if (e instanceof ApiError && e.status === 401) setAdmin(false)
+          if (e instanceof ApiError && e.status === 401) {
+            stop()
+            setAdmin(false)
+          }
         })
 
     fetchOnce()
@@ -473,6 +496,7 @@ export function useNodes() {
     // outlives a deploy would remain on the fallback poll for the rest of its
     // life, refreshing at a fifth of the live rate with no indication.
     const connect = () => {
+      if (closed) return
       try {
         socket = new WebSocket(url)
       } catch {
@@ -499,13 +523,8 @@ export function useNodes() {
     }
     connect()
 
-    return () => {
-      closed = true
-      socket?.close()
-      if (poll) clearInterval(poll)
-      if (retry) clearTimeout(retry)
-    }
-  }, [reload])
+    return stop
+  }, [reload, enabled])
 
   return { nodes, admin, error, refresh: () => setReload((n) => n + 1) }
 }

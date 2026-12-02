@@ -4,6 +4,7 @@ import {
   ApiError,
   api,
   changes,
+  download,
   GIB,
   lastChunkOffset,
   NetworkError,
@@ -217,4 +218,24 @@ test("three network failures in a row exhaust the retries and surface the error"
     (e: Error) => e instanceof TypeError,
   )
   expect(calls).toBe(3)
+})
+
+test("download and upload forward optional re-auth headers", async () => {
+  const fetch_ = globalThis.fetch
+  const seen: Record<string, string | undefined>[] = []
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const h = (init?.headers ?? {}) as Record<string, string | undefined>
+    seen.push({ ...h })
+    return new Response('{"ok":true}', { status: 200 })
+  }) as typeof fetch
+  try {
+    await download("/db/backup", { "X-Current-Password": "pw-backup" })
+    await upload("/themes", file, undefined, { headers: { "X-Current-Password": "pw-theme" } })
+    expect(seen).toEqual([
+      { "X-Current-Password": "pw-backup" },
+      { "content-type": "application/octet-stream", "X-Current-Password": "pw-theme" },
+    ])
+  } finally {
+    globalThis.fetch = fetch_
+  }
 })

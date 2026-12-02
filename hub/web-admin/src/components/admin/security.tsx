@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input"
 import { api } from "@/lib/api"
 import QRCode from "qrcode"
 
-import { ConfirmDialog, Field, copy } from "./shared"
+import { ConfirmDialog, Field, PasswordDialog, copy } from "./shared"
 import { SettingsStatus, useSettings, type Settings } from "./settings"
 
 export type Session = { id: string; current: boolean; created_at: number; ip: string }
@@ -26,7 +26,7 @@ const sessionTime = new Intl.DateTimeFormat("zh-CN", {
   hourCycle: "h23",
 })
 
-export function Sessions() {
+export function Sessions({ reloadKey = 0 }: { reloadKey?: number }) {
   const [rows, setRows] = useState<Session[] | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [busy, setBusy] = useState("")
@@ -43,7 +43,7 @@ export function Sessions() {
         toast.error(e.message)
         setErr(e.message || "网络错误")
       })
-  useEffect(() => { load() }, [])
+  useEffect(() => { load() }, [reloadKey])
 
   async function remove() {
     if (!doomed) return
@@ -124,17 +124,21 @@ export function Sessions() {
 
 export function Security({ siteName }: { siteName: string }) {
   const { s, err, reload, set, save } = useSettings()
+  const [sessionsTick, setSessionsTick] = useState(0)
+  const [currentPassword, setCurrentPassword] = useState("")
   const [password, setPassword] = useState("")
+  const [recoveryCurrentPassword, setRecoveryCurrentPassword] = useState("")
   const [recovery, setRecovery] = useState("")
   // The TOTP binding flow: begin returns a secret the operator scans or
   // pastes into an authenticator app; confirm proves the app holds the same
-  // secret with one live code. Neither step is stored until confirm succeeds.
+  // secret with one live code and the operator's current password.
   const [binding, setBinding] = useState<{ secret: string } | null>(null)
+  const [totpPassword, setTotpPassword] = useState("")
   const [code, setCode] = useState("")
   const [busy, setBusy] = useState(false)
   const [confirmOff, setConfirmOff] = useState(false)
   // Clearing the recovery password ends the one sign-in route that skips the
-  // code; that earns a confirm, like turning TOTP off above does.
+  // code; that earns a password-confirmed dialog, like turning TOTP off does.
   const [confirmClear, setConfirmClear] = useState(false)
   // The QR of the otpauth:// URI, rendered locally: no third-party image
   // service learns the secret, and dark mode needs the white pad anyway.
@@ -156,7 +160,7 @@ export function Security({ siteName }: { siteName: string }) {
   if (!s) {
     return (
       <>
-        <Sessions />
+        <Sessions reloadKey={sessionsTick} />
         <SettingsStatus s={s} err={err} reload={reload} />
       </>
     )
@@ -169,6 +173,7 @@ export function Security({ siteName }: { siteName: string }) {
       setQr("")
       setBinding(r)
       setCode("")
+      setTotpPassword("")
     } catch (e) {
       toast.error((e as Error).message)
     } finally {
@@ -180,9 +185,13 @@ export function Security({ siteName }: { siteName: string }) {
     if (!binding) return
     setBusy(true)
     try {
-      await api("/auth/totp", { method: "PUT", body: JSON.stringify({ secret: binding.secret, code }) })
+      await api("/auth/totp", {
+        method: "PUT",
+        body: JSON.stringify({ secret: binding.secret, code, current_password: totpPassword }),
+      })
       toast.success("两步验证已开启")
       setBinding(null)
+      setTotpPassword("")
       // The flag drives the sign-in page's code field; re-read rather than
       // guess, same as every credential flag here. Stored as the boolean the
       // hub sends -- the comparisons below and the nodes banner rely on it.
@@ -195,25 +204,25 @@ export function Security({ siteName }: { siteName: string }) {
     }
   }
 
-  async function disableTotp() {
+  async function disableTotp(currentPw: string) {
     setBusy(true)
     try {
-      await api("/auth/totp", { method: "DELETE" })
+      await api("/auth/totp", { method: "DELETE", headers: { "X-Current-Password": currentPw } })
       toast.success("两步验证已关闭")
       set("totp_set", false)
+      setConfirmOff(false)
     } catch (e) {
       toast.error((e as Error).message)
     } finally {
       setBusy(false)
-      setConfirmOff(false)
     }
   }
 
-  async function clearRecovery() {
+  async function clearRecovery(currentPw: string) {
     setBusy(true)
     // save() reports rather than throws; the dialog stays open on failure so
     // the retry is the button again, not a re-read of the card above.
-    const ok = await save({ emergency_password: "" })
+    const ok = await save({ current_password: currentPw, emergency_password: "" })
     setBusy(false)
     if (ok) setConfirmClear(false)
   }
@@ -222,7 +231,7 @@ export function Security({ siteName }: { siteName: string }) {
 
   return (
     <div className="space-y-4">
-      <Sessions />
+      <Sessions reloadKey={sessionsTick} />
 
       <Card className="gap-4 p-5">
         <div>
@@ -272,21 +281,31 @@ export function Security({ siteName }: { siteName: string }) {
                 </Button>
               </div>
             </Field>
-            <Field label="输入 App 显示的 6 位验证码完成绑定">
-              <div className="flex gap-2">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="当前密码">
+                <Input
+                  type="password"
+                  autoComplete="current-password"
+                  value={totpPassword}
+                  onChange={(e) => setTotpPassword(e.target.value)}
+                />
+              </Field>
+              <Field label="输入 App 显示的 6 位验证码">
                 <Input
                   inputMode="numeric"
                   placeholder="000000"
                   value={code}
                   onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                  className="w-28 font-mono"
+                  className="font-mono"
                 />
-                <Button size="sm" disabled={busy || code.length !== 6} onClick={confirmTotp}>
-                  确认开启
-                </Button>
-                <Button size="sm" variant="ghost" onClick={() => setBinding(null)}>取消</Button>
-              </div>
-            </Field>
+              </Field>
+            </div>
+            <div className="flex gap-2">
+              <Button size="sm" disabled={busy || !totpPassword || code.length !== 6} onClick={confirmTotp}>
+                确认开启
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => { setBinding(null); setTotpPassword("") }}>取消</Button>
+            </div>
           </div>
         ) : (
           <div className="flex flex-wrap gap-2">
@@ -307,22 +326,41 @@ export function Security({ siteName }: { siteName: string }) {
         <div>
           <h3 className="text-sm font-medium">密码</h3>
           <p className="mt-1 text-xs text-muted-foreground">
-            登录的主密码。修改后其它设备登录立即失效，当前设备不受影响。
+            登录的主密码。修改后其它设备登录立即失效，已设置的应急密码也会一并清除，当前设备不受影响。
           </p>
         </div>
-        <Field label="新密码" hint="至少 12 位">
-          <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" />
-        </Field>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="当前密码">
+            <Input
+              type="password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              autoComplete="current-password"
+            />
+          </Field>
+          <Field label="新密码" hint="至少 12 位">
+            <Input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              autoComplete="new-password"
+            />
+          </Field>
+        </div>
         <div>
           <Button
             size="sm"
-            disabled={password.length < 12}
+            disabled={!currentPassword || password.length < 12}
             onClick={() =>
               // Cleared only on success: a failed save used to wipe the field,
               // and retyping a 12-character password to retry is its own
               // punishment.
-              save({ admin_password: password }).then((ok) => {
-                if (ok) setPassword("")
+              save({ current_password: currentPassword, admin_password: password }).then((ok) => {
+                if (ok) {
+                  setCurrentPassword("")
+                  setPassword("")
+                  setSessionsTick((n) => n + 1)
+                }
               })
             }
           >
@@ -335,35 +373,57 @@ export function Security({ siteName }: { siteName: string }) {
         <div>
           <h3 className="text-sm font-medium">应急密码</h3>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            丢失验证器时的后备入口：用它可以不输验证码登录（会推送一条登录提醒）。找回后请重新绑定两步验证。留空保存即清除。
+            丢失验证器时的后备入口：用它可以不输验证码登录（会推送一条登录提醒）。找回后请重新绑定两步验证。
           </p>
         </div>
-        <Field label={s.emergency_password_set ? "新应急密码（留空保存 = 清除）" : "应急密码"} hint={s.emergency_password_set ? "已设置" : "未设置，建议设置一个以防验证器丢失"}>
-          <Input type="password" value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="new-password" />
-        </Field>
-        <div>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="当前密码">
+            <Input
+              type="password"
+              value={recoveryCurrentPassword}
+              onChange={(e) => setRecoveryCurrentPassword(e.target.value)}
+              autoComplete="current-password"
+            />
+          </Field>
+          <Field
+            label={s.emergency_password_set ? "新应急密码" : "应急密码"}
+            hint={s.emergency_password_set ? "已设置，输入新值可覆盖（至少 12 位）" : "未设置，建议设置一个以防验证器丢失（至少 12 位）"}
+          >
+            <Input
+              type="password"
+              value={recovery}
+              onChange={(e) => setRecovery(e.target.value)}
+              autoComplete="new-password"
+            />
+          </Field>
+        </div>
+        <div className="flex flex-wrap gap-2">
           <Button
             size="sm"
-            disabled={recovery.length > 0 && recovery.length < 12}
-            onClick={() => {
-              // Clearing (empty field while one is set) is the destructive
-              // shape and confirms first; saving a new value is a plain edit.
-              if (!recovery && s.emergency_password_set) setConfirmClear(true)
-              else
-                save({ emergency_password: recovery }).then((ok) => {
-                  if (ok) setRecovery("")
-                })
-            }}
+            disabled={!recoveryCurrentPassword || recovery.length < 12}
+            onClick={() =>
+              save({ current_password: recoveryCurrentPassword, emergency_password: recovery }).then((ok) => {
+                if (ok) {
+                  setRecoveryCurrentPassword("")
+                  setRecovery("")
+                }
+              })
+            }
           >
-            {recovery ? "保存应急密码" : s.emergency_password_set ? "清除应急密码" : "保存应急密码"}
+            保存应急密码
           </Button>
+          {s.emergency_password_set && (
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirmClear(true)}>
+              清除应急密码
+            </Button>
+          )}
         </div>
       </Card>
 
       {confirmOff && (
-        <ConfirmDialog
+        <PasswordDialog
           title="关闭两步验证？"
-          description="关闭后登录只需密码。应急密码等所有登录方式都不再要求验证码。"
+          description="关闭后登录只需密码。应急密码等所有登录方式都不再要求验证码。请输入当前密码确认。"
           confirmLabel="关闭两步验证"
           busy={busy}
           onClose={() => setConfirmOff(false)}
@@ -371,9 +431,9 @@ export function Security({ siteName }: { siteName: string }) {
         />
       )}
       {confirmClear && (
-        <ConfirmDialog
+        <PasswordDialog
           title="清除应急密码？"
-          description="应急密码是丢失验证器时唯一免验证码的登录入口，清除后只剩常规密码与验证器。"
+          description="应急密码是丢失验证器时唯一免验证码的登录入口，清除后只剩常规密码与验证器。请输入当前密码确认。"
           confirmLabel="清除应急密码"
           busy={busy}
           onClose={() => setConfirmClear(false)}

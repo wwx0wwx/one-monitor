@@ -4,6 +4,8 @@
 
 import { Bell, Database, Palette, Radio, Server, Settings, Shield } from "lucide-react"
 
+import { Button } from "@/components/ui/button"
+import { Card } from "@/components/ui/card"
 import { type Node } from "@/lib/api"
 
 
@@ -48,7 +50,7 @@ export function Admin({
           and the panel looked like it had four pages. */}
       <nav aria-label="后台导航" className="flex flex-wrap gap-1 md:w-44 md:shrink-0 md:flex-nowrap md:flex-col">
         {ADMIN_SECTIONS.map(({ path: to, label, icon: Icon }) => {
-          const active = path === to
+          const active = path === to || (to === "/admin/nodes" && path === "/admin")
           return (
             <button
               key={to}
@@ -66,7 +68,9 @@ export function Admin({
       </nav>
 
       <div className="min-w-0 flex-1">
-        {path === "/admin/ping" ? (
+        {path === "/admin" || path === "/admin/nodes" ? (
+          <Nodes nodes={nodes} refresh={refresh} site={site} canProvision={canProvision} go={go} />
+        ) : path === "/admin/ping" ? (
           <Ping nodes={nodes} />
         ) : path === "/admin/notify" ? (
           <Notify nodes={nodes} refresh={refresh} />
@@ -79,7 +83,14 @@ export function Admin({
         ) : path === "/admin/settings" ? (
           <SettingsTab />
         ) : (
-          <Nodes nodes={nodes} refresh={refresh} site={site} canProvision={canProvision} go={go} />
+          <Card className="items-start gap-3 p-6">
+            <p className="text-sm text-muted-foreground">
+              没有这个后台页面：<code className="text-foreground">{path}</code>
+            </p>
+            <Button size="sm" variant="outline" onClick={() => go("/admin/nodes")}>
+              返回服务器列表
+            </Button>
+          </Card>
         )}
       </div>
     </div>

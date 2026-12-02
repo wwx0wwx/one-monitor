@@ -61,13 +61,15 @@ export function CreateNode({ onClose, onSaved }: {
   )
 }
 
-export function NodeForm({ node, onClose, onSaved }: {
+export function NodeForm({ node, onClose, onSaved, onOpenBilling }: {
   node: Node
   onClose: () => void
   onSaved: () => void
+  onOpenBilling?: () => void
 }) {
   const [form, setForm] = useState(node)
   const [limitGib, setLimitGib] = useState(String(node.traffic_limit / GIB || ""))
+  const [resetDay, setResetDay] = useState(String(node.traffic_reset_day || 1))
   const [saving, setSaving] = useState(false)
   const gib = (bytes: number) => String(Number((bytes / GIB).toFixed(3)))
   const [traffic, setTraffic] = useState(() =>
@@ -80,6 +82,8 @@ export function NodeForm({ node, onClose, onSaved }: {
 
   async function save() {
     if (!form.name.trim()) return toast.error("请填写服务器名称")
+    const parsedResetDay = Math.round(Number(resetDay))
+    const nextResetDay = resetDay.trim() === "" ? 1 : Math.min(31, Math.max(1, parsedResetDay || 1))
     const patch = changes(node, {
       name: form.name.trim(),
       public: form.public,
@@ -88,7 +92,7 @@ export function NodeForm({ node, onClose, onSaved }: {
       group: form.group.trim(),
       traffic_mode: form.traffic_mode,
       traffic_limit: Math.round(Number(limitGib) * GIB),
-      traffic_reset_day: Math.min(31, Math.max(1, Math.round(Number(form.traffic_reset_day) || 1))),
+      traffic_reset_day: nextResetDay,
     })
     const correction = trafficCorrection(pristine.current, traffic)
     if ([patch.traffic_limit, ...Object.values(correction)].some((v) => v !== undefined && (!Number.isSafeInteger(v) || v < 0))) {
@@ -143,8 +147,8 @@ export function NodeForm({ node, onClose, onSaved }: {
             </Field>
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="每月重置日" hint="1–31。本月流量按新周期重算，总流量不变">
-              <Input type="number" min={1} max={31} value={form.traffic_reset_day} onChange={(e) => set("traffic_reset_day", Number(e.target.value))} />
+            <Field label="每月重置日" hint="1–31。修改重置日会清零当前周期已累计流量（总流量不变），如需保留请展开下方「流量校正」填回">
+              <Input type="number" min={1} max={31} value={resetDay} onChange={(e) => setResetDay(e.target.value)} />
             </Field>
             <Field label="备注" hint="仅管理员可见">
               <Input value={form.remark ?? ""} onChange={(e) => set("remark", e.target.value)} placeholder="商家、用途" />
@@ -183,9 +187,14 @@ export function NodeForm({ node, onClose, onSaved }: {
             </span>
             <Switch checked={form.public} onCheckedChange={(v) => set("public", v)} />
           </label>
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            离线通知不再按服务器单独设置，请到「通知」页统一开关。
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs leading-relaxed text-muted-foreground">
+            <span>离线通知按服务器分别开关，可在「通知」页统一管理；价格与到期时间在「续费」中修改。</span>
+            {onOpenBilling && (
+              <Button type="button" size="xs" variant="outline" onClick={onOpenBilling}>
+                去改续费
+              </Button>
+            )}
+          </div>
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>取消</Button>
@@ -317,42 +326,52 @@ export function registerCommand(site: string, key: string) {
   return `curl -fsSL ${site}/install.sh | sh -s -- ${args.join(" ")}`
 }
 
-// The window lives on the hub; this reads it back and counts down, which is also
-// what makes an expired one disappear from the panel without interaction.
-export function useRegisterWindow() {
-  const [key, setKey] = useState("")
-  const [until, setUntil] = useState(0)
+// The window lives on the hub; this derives the initial state from the shared
+// settings read (avoiding a duplicate `/api/settings` request) and ticks only
+// while a window is actually open.
+export function useRegisterWindow(initial?: Settings | null, initialFailed = false) {
+  const [override, setOverride] = useState<{ key: string; until: number } | null>(null)
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000))
   // A failed read used to be swallowed, which rendered the "open a window"
   // button as if none were open -- the operator could not tell a closed window
   // from a broken fetch, and a retry meant guessing.
-  const [readFailed, setReadFailed] = useState(false)
+  const [retryFailed, setRetryFailed] = useState<boolean | null>(null)
 
   const read = () =>
     api<Settings>("/settings")
       .then((s) => {
-        setKey(String(s.register_key ?? ""))
-        setUntil(Number(s.register_until ?? 0))
-        setReadFailed(false)
+        setOverride({ key: String(s.register_key ?? ""), until: Number(s.register_until ?? 0) })
+        setNow(Math.floor(Date.now() / 1000))
+        setRetryFailed(false)
       })
-      .catch(() => setReadFailed(true))
+      .catch(() => setRetryFailed(true))
+
   useEffect(() => {
-    read()
+    if (initial === undefined) void read()
+  }, [initial])
+
+  const key = override ? override.key : String(initial?.register_key ?? "")
+  const until = override ? override.until : Number(initial?.register_until ?? 0)
+  const readFailed = retryFailed ?? (!override && !initial && initialFailed)
+  const left = key === "" ? 0 : Math.max(0, until - now)
+  const counting = left > 0
+  useEffect(() => {
+    if (!counting) return
     const timer = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000)
     return () => clearInterval(timer)
-  }, [])
+  }, [counting])
 
   return {
     key,
-    left: key === "" ? 0 : Math.max(0, until - now),
+    left,
     readFailed,
     read,
     async open() {
       try {
         const w = await api<{ register_key: string; register_until: string }>("/register-window", { method: "POST" })
-        setKey(w.register_key)
-        setUntil(Number(w.register_until))
-        setReadFailed(false)
+        setOverride({ key: w.register_key, until: Number(w.register_until) })
+        setNow(Math.floor(Date.now() / 1000))
+        setRetryFailed(false)
       } catch (e) {
         toast.error((e as Error).message)
       }
@@ -360,8 +379,7 @@ export function useRegisterWindow() {
     async close() {
       try {
         await api("/register-window", { method: "DELETE" })
-        setKey("")
-        setUntil(0)
+        setOverride({ key: "", until: 0 })
         toast.success("注册窗口已关闭")
       } catch (e) {
         toast.error((e as Error).message)
@@ -473,7 +491,8 @@ export function InstallDialog({ node, site, onClose, onRotated }: {
   const command = token ? installCommand(site, token, seconds) : ""
 
   // The toggle stores the setting itself: on with an address, or off clearing
-  // it. The install command never changes -- the hub relays either way.
+  // it on the hub while preserving the typed draft so the operator can re-enable
+  // without retyping. The install command never changes -- the hub relays either way.
   async function toggleProxy(on: boolean, address = proxy ?? "") {
     if (on && !address.trim()) {
       toast.error("请先填写代理地址，例如 https://ghfast.top")
@@ -482,7 +501,7 @@ export function InstallDialog({ node, site, onClose, onRotated }: {
     const next = on ? address.trim() : ""
     try {
       await api("/settings", { method: "PUT", body: JSON.stringify({ github_proxy: next }) })
-      setProxy(next)
+      if (on) setProxy(next)
       setProxyOn(on)
       toast.success(on ? "已启用 GitHub 代理" : "已改为直连 GitHub")
     } catch (e) {
@@ -532,7 +551,9 @@ export function InstallDialog({ node, site, onClose, onRotated }: {
                 onChange={(e) => setProxy(e.target.value)}
                 placeholder="https://ghfast.top"
               />
-              <Button size="sm" variant="outline" disabled={!proxyOn} onClick={() => toggleProxy(true)}>保存</Button>
+              <Button size="sm" variant="outline" disabled={!(proxy ?? "").trim()} onClick={() => toggleProxy(true)}>
+                {proxyOn ? "保存" : "保存并启用"}
+              </Button>
             </div>
           </div>
           <div className="space-y-2">
