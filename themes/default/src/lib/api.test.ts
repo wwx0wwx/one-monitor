@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vitest"
-import { api, safeNodes, type Node } from "./api.ts"
+import { api, clearSpeedSamples, recordSpeedSample, safeNodes, speedSeriesFor, type Node } from "./api.ts"
 
 const node = { id: 1, metrics: { uptime: 100, cpu: 1, load: [0.1, 0.2, 0.3],
   mem_total: 1024, mem_used: 512, swap_total: 0, swap_used: 0, disk_total: 2048, disk_used: 1024,
@@ -78,4 +78,15 @@ test("a network failure is reported as that, in the page's language, and not as 
   } finally {
     globalThis.fetch = fetch_
   }
+})
+
+test("speedSeriesFor aggregates only the requested node subset", () => {
+  clearSpeedSamples()
+  const a = { ...node, id: 1, online: true, metrics: { ...node.metrics!, net_rx: 120, net_tx: 60 } }
+  const b = { ...node, id: 2, online: true, metrics: { ...node.metrics!, net_rx: 280, net_tx: 140 } }
+  recordSpeedSample([a, b])
+  expect(speedSeriesFor([a, b])).toEqual([{ rx: 400, tx: 200 }])
+  expect(speedSeriesFor([b])).toEqual([{ rx: 280, tx: 140 }])
+  expect(speedSeriesFor([])).toEqual([{ rx: 0, tx: 0 }])
+  clearSpeedSamples()
 })

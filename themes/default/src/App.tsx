@@ -46,29 +46,41 @@ function useNodeRoute() {
   ] as const
 }
 
+const THEME_CHOICE = "theme-choice"
+
 function useTheme() {
-  const [dark, setDark] = useState(() => {
-    // localStorage throws when the browser locks it down (privacy mode, quota,
-    // disabled cookies): the saved choice degrades to null and the system
-    // preference answers instead, rather than the page failing to load.
-    let saved: string | null = null
+  // Only an explicit toggle writes THEME_CHOICE; first-time visitors stay in
+  // system mode and track live OS dark/light changes across visits.
+  const readChoice = (): boolean | null => {
     try {
-      saved = localStorage.getItem("theme")
+      const saved = localStorage.getItem(THEME_CHOICE)
+      return saved === "dark" ? true : saved === "light" ? false : null
     } catch {
-      saved = null
+      return null
     }
-    return saved ? saved === "dark" : matchMedia("(prefers-color-scheme: dark)").matches
-  })
+  }
+  const [followSystem, setFollowSystem] = useState(() => readChoice() === null)
+  const [dark, setDark] = useState(() => readChoice() ?? matchMedia("(prefers-color-scheme: dark)").matches)
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark)
-    // The preference simply goes unremembered this visit; the toggle keeps working.
-    try {
-      localStorage.setItem("theme", dark ? "dark" : "light")
-    } catch {
-      /* the class was already applied above */
-    }
   }, [dark])
-  return [dark, () => setDark((d) => !d)] as const
+  useEffect(() => {
+    if (!followSystem) return
+    const mq = matchMedia("(prefers-color-scheme: dark)")
+    const sync = () => setDark(mq.matches)
+    mq.addEventListener("change", sync)
+    return () => mq.removeEventListener("change", sync)
+  }, [followSystem])
+  return [dark, () => {
+    const next = !dark
+    try {
+      localStorage.setItem(THEME_CHOICE, next ? "dark" : "light")
+    } catch {
+      /* the class is still toggled for this visit */
+    }
+    setFollowSystem(false)
+    setDark(next)
+  }] as const
 }
 
 export default function App() {
@@ -120,11 +132,13 @@ export default function App() {
 
   const sorted = [...(nodes ?? [])].sort((a, b) => a.sort - b.sort || a.id - b.id)
   const selected = sorted.find((n) => n.id === open)
-  // The group filter is a dimension the operator files servers under; the list
-  // stays flat otherwise, as it always was.
+  // The group filter is a dimension the operator files servers under; if the
+  // selected group is renamed or removed on the hub, fall back to "全部" so the
+  // page never misreports an existing fleet as empty.
   const [group, setGroup] = useState("")
   const groups = [...new Set(sorted.map((n) => n.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"))
-  const shown = group ? sorted.filter((n) => n.group === group) : sorted
+  const activeGroup = group && groups.includes(group) ? group : ""
+  const shown = activeGroup ? sorted.filter((n) => n.group === activeGroup) : sorted
 
   // `/node/{id}` is a page people bookmark and share, so the tab needs the node's
   // name. The site name rather than a fixed string, since the hub lets an operator
@@ -165,8 +179,8 @@ export default function App() {
         <div className="mx-auto max-w-[1400px] px-4 py-3 sm:px-6">
           {/* The site name is one way back to the list; the node page also
               carries its own back button. */}
-          <div className="flex items-center gap-3">
-            <button className="font-semibold transition-opacity hover:opacity-70" onClick={() => go(null)}>
+          <div className="flex items-center gap-2 sm:gap-3">
+            <button className="shrink-0 whitespace-nowrap font-semibold transition-opacity hover:opacity-70" onClick={() => go(null)}>
               {me.site_name || "Monitor"}
             </button>
             {me.site_description?.trim() && (
@@ -175,12 +189,12 @@ export default function App() {
             <div className="flex-1" />
             {/* The panel is a separate app built into the hub, not part of this
                 theme, so this is a navigation rather than a route. */}
-            <Button variant="ghost" size="sm" asChild>
+            <Button variant="ghost" size="sm" asChild className="shrink-0">
               <a href="/admin/">
                 <Wrench /> {me.authed ? "进入后台" : "登录"}
               </a>
             </Button>
-            <Button variant="ghost" size="icon" onClick={toggleTheme} title="切换主题" aria-label="切换深浅色">
+            <Button variant="ghost" size="icon" className="shrink-0" onClick={toggleTheme} title="切换主题" aria-label="切换深浅色">
               {dark ? <Sun /> : <Moon />}
             </Button>
           </div>
@@ -219,15 +233,15 @@ export default function App() {
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   onClick={() => setGroup("")}
-                  className={`rounded-full border px-2.5 py-1 text-xs transition-colors ${group === "" ? "border-primary bg-secondary font-medium" : "text-muted-foreground hover:bg-muted"}`}
+                  className={`rounded-full border px-2.5 py-1 text-xs transition-colors ${activeGroup === "" ? "border-primary bg-secondary font-medium" : "text-muted-foreground hover:bg-muted"}`}
                 >
                   全部 {sorted.length}
                 </button>
                 {groups.map((g) => (
                   <button
                     key={g}
-                    onClick={() => setGroup(g === group ? "" : g)}
-                    className={`rounded-full border px-2.5 py-1 text-xs transition-colors ${g === group ? "border-primary bg-secondary font-medium" : "text-muted-foreground hover:bg-muted"}`}
+                    onClick={() => setGroup(g === activeGroup ? "" : g)}
+                    className={`rounded-full border px-2.5 py-1 text-xs transition-colors ${g === activeGroup ? "border-primary bg-secondary font-medium" : "text-muted-foreground hover:bg-muted"}`}
                   >
                     {g} {sorted.filter((n) => n.group === g).length}
                   </button>
@@ -240,9 +254,9 @@ export default function App() {
               <p className="mt-1 text-xs">（站点管理员可从右上角「登录」进入后台，添加第一台服务器）</p>
             </div>
             ) : (
-              <div className="grid items-start gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                 {shown.map((n: Node) => (
-                  <NodeCard key={n.id} node={n} onOpen={() => go(n.id)} />
+                  <NodeCard key={n.id} node={n} onOpen={() => go(n.id)} authed={me.authed} />
                 ))}
               </div>
             )}

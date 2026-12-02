@@ -95,9 +95,11 @@ function trafficFoot(node: Node) {
     : `${bytes(monthUsage(node))} / ${FOREVER}`
 }
 
-// No date means nothing expires: a permanent host, or one with no renewal set. A
-// blank corner asserts neither.
+// No date or a one-time purchase means nothing expires. A blank corner asserts neither.
 function Expiry({ node }: { node: Node }) {
+  if (node.billing_cycle === "once") {
+    return <span className="text-xs text-muted-foreground" title="一次性付费，无到期日">一次性</span>
+  }
   const days = daysUntil(node.expires_at)
   if (days === null) return <span className="text-xs text-muted-foreground" title="永不到期">{FOREVER}</span>
   const tone = days < 0 ? "text-destructive" : days <= 7 ? "text-warn" : "text-muted-foreground"
@@ -108,7 +110,7 @@ function Expiry({ node }: { node: Node }) {
   )
 }
 
-export function NodeCard({ node, onOpen }: { node: Node; onOpen: () => void }) {
+export function NodeCard({ node, onOpen, authed = false }: { node: Node; onOpen: () => void; authed?: boolean }) {
   const m = node.metrics
 
   return (
@@ -118,7 +120,7 @@ export function NodeCard({ node, onOpen }: { node: Node; onOpen: () => void }) {
       // OS line below does not wrap, so on a phone the card would grow past its
       // column and scroll the page sideways. The truncate inside only takes effect
       // once the card is allowed to be narrower.
-      className="min-w-0 cursor-pointer gap-0 p-4 transition-colors hover:border-ring"
+      className="h-full min-w-0 cursor-pointer gap-0 p-4 transition-colors hover:border-ring"
       role="button"
       tabIndex={0}
       onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen())}
@@ -148,13 +150,13 @@ export function NodeCard({ node, onOpen }: { node: Node; onOpen: () => void }) {
           the live figures blank beats a stretched card with one line in it. */}
       {deployed(node) ? (
         <>
-          <div className="mt-4 grid grid-cols-2 gap-x-4 gap-y-4">
+          <div className="my-4 grid grid-cols-2 gap-x-4 gap-y-4">
             {/* The core count belongs beside the word CPU: it is what the
                 percentage and the load averages are both measured against. */}
             <Meter
               label={`CPU ${node.cpu_cores} 核`}
               pct={m ? m.cpu : null}
-              foot={m ? m.load.map((n) => n.toFixed(2)).join(" ") : "—"}
+              foot={m ? `负载 ${m.load.map((n) => n.toFixed(2)).join(" ")}` : "—"}
             />
             <Meter
               label="内存"
@@ -174,34 +176,31 @@ export function NodeCard({ node, onOpen }: { node: Node; onOpen: () => void }) {
             />
           </div>
 
-          <div className="mt-4 grid grid-cols-2 gap-x-4 gap-y-2 border-t pt-4 text-xs">
-            <span className="tnum inline-flex items-center gap-1.5">
+          <div className="mt-auto grid grid-cols-2 gap-x-4 gap-y-2 border-t pt-4 text-xs">
+            <span className="tnum inline-flex items-center gap-1.5" title="当前下行 / 入站速率">
               <ArrowDown className="size-3 text-muted-foreground" />
               {m ? rate(m.net_rx) : "—"}
             </span>
-            <span className="tnum inline-flex items-center gap-1.5">
+            <span className="tnum inline-flex items-center gap-1.5" title="当前上行 / 出站速率">
               <ArrowUp className="size-3 text-muted-foreground" />
               {m ? rate(m.net_tx) : "—"}
             </span>
-            <span className="tnum inline-flex items-center gap-1.5 text-muted-foreground">
+            <span className="tnum inline-flex items-center gap-1.5 text-muted-foreground" title="累计下行 / 入站流量">
               <ArrowDown className="size-3" />
               {bytes(node.total_rx)}
             </span>
-            <span className="tnum inline-flex items-center gap-1.5 text-muted-foreground">
+            <span className="tnum inline-flex items-center gap-1.5 text-muted-foreground" title="累计上行 / 出站流量">
               <ArrowUp className="size-3" />
               {bytes(node.total_tx)}
             </span>
           </div>
         </>
       ) : (
-        /* Never connected: nothing to plot, so the card stays short rather than
-           padding out to match its neighbours. */
-        <div className="mt-3 flex items-center justify-between gap-3 text-sm leading-relaxed text-muted-foreground">
-          <p>还没有接入。在后台生成安装命令并执行一次。</p>
-          {/* When it falls due is the operator's entry, known before the machine
-              ever reports. */}
-          <Expiry node={node} />
-        </div>
+        /* Expiry already sits in the top-right corner beside Status; do not
+           render a second copy here. */
+        <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
+          {authed ? "还没有接入。在后台生成安装命令并执行一次。" : "等待节点上线"}
+        </p>
       )}
     </Card>
   )

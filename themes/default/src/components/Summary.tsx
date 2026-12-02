@@ -2,18 +2,18 @@ import { Activity, ArrowDown, ArrowDownUp, ArrowUp, Gauge, Server } from "lucide
 
 import { Card } from "@/components/ui/card"
 import { deployed } from "@/components/NodeCard"
-import { speedHistory, type Node } from "@/lib/api"
+import { speedSeriesFor, type Node } from "@/lib/api"
 import { bytes, rate } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
-function Tile({ icon: Icon, label, children }: {
-  icon: typeof Server; label: string; children: React.ReactNode
+function Tile({ icon: Icon, label, title, children }: {
+  icon: typeof Server; label: string; title?: string; children: React.ReactNode
 }) {
   return (
-    <Card className="gap-0 p-3">
+    <Card className="gap-0 p-3" title={title}>
       <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-        <Icon className="size-3.5" />
-        {label}
+        <Icon className="size-3.5 shrink-0" />
+        <span className="truncate">{label}</span>
       </div>
       {children}
     </Card>
@@ -28,11 +28,11 @@ function Tile({ icon: Icon, label, children }: {
 function Flow({ down, up, className }: { down: string; up: string; className?: string }) {
   return (
     <div className={cn("tnum grid grid-cols-1 gap-x-2 sm:grid-cols-2", className)}>
-      <span className="inline-flex items-center gap-1">
+      <span className="inline-flex items-center gap-1" title="下行 / 入站">
         <ArrowDown className="size-3 shrink-0 text-muted-foreground" />
         {down}
       </span>
-      <span className="inline-flex items-center gap-1">
+      <span className="inline-flex items-center gap-1" title="上行 / 出站">
         <ArrowUp className="size-3 shrink-0 text-muted-foreground" />
         {up}
       </span>
@@ -81,9 +81,10 @@ export function Summary({ nodes }: { nodes: Node[] }) {
     null,
   )
   const cpu = busiest?.metrics?.cpu ?? 0
-  // The same push produced `nodes` and this sample, so the figure above the line
-  // is that line's last point.
-  const now = speedHistory.at(-1) ?? { rx: 0, tx: 0 }
+  // Computed for the currently visible `nodes` slice so group filters reflect
+  // only the filtered servers' live throughput and sparkline.
+  const speedSeries = speedSeriesFor(nodes)
+  const now = speedSeries.at(-1) ?? { rx: 0, tx: 0 }
 
   return (
     <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -96,7 +97,7 @@ export function Summary({ nodes }: { nodes: Node[] }) {
         </div>
       </Tile>
 
-      <Tile icon={Activity} label="最忙服务器">
+      <Tile icon={Activity} label="最忙服务器 · 按 CPU" title="按当前 CPU 占用最高的在线服务器选出">
         <div className="tnum mt-1 text-xl font-semibold">{busiest ? `${cpu.toFixed(1)}%` : "—"}</div>
         <div className={cn("mt-auto truncate pt-1 text-xs", cpu >= 85 ? "font-medium text-foreground" : "text-muted-foreground")}>
           {busiest ? busiest.name : "无在线服务器"}
@@ -118,10 +119,20 @@ export function Summary({ nodes }: { nodes: Node[] }) {
         <div className="mt-auto pt-1">
           <Spark
             series={[
-              { values: speedHistory.map((s) => s.rx), className: "text-foreground" },
-              { values: speedHistory.map((s) => s.tx), className: "text-muted-foreground" },
+              { values: speedSeries.map((s) => s.rx), className: "text-foreground" },
+              { values: speedSeries.map((s) => s.tx), className: "text-muted-foreground" },
             ]}
           />
+          <div className="mt-0.5 flex items-center gap-3 text-[10px] text-muted-foreground">
+            <span className="inline-flex items-center gap-1">
+              <span className="inline-block h-0.5 w-2.5 bg-foreground" aria-hidden />
+              下行
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="inline-block h-0.5 w-2.5 bg-muted-foreground" aria-hidden />
+              上行
+            </span>
+          </div>
         </div>
       </Tile>
     </div>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { ArrowLeft } from "lucide-react"
 import { median } from "d3-array"
 import {
@@ -8,7 +8,7 @@ import {
 
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
-import { Country, Status, Tags } from "@/components/NodeCard"
+import { Country, deployed, Status, Tags } from "@/components/NodeCard"
 import { api, type Node } from "@/lib/api"
 import { CHART_REFRESH_MS, nextRefreshWait } from "@/lib/refresh"
 import {
@@ -89,10 +89,13 @@ const TABS = [
   { key: "latency", label: "网络延迟" },
 ] as const
 
-function Panel({ title, children }: { title: string; children: React.ReactNode }) {
+function Panel({ title, legend, children }: { title: string; legend?: React.ReactNode; children: React.ReactNode }) {
   return (
     <div>
-      <h4 className="mb-2 text-xs font-medium text-muted-foreground">{title}</h4>
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <h4 className="text-xs font-medium text-muted-foreground">{title}</h4>
+        {legend}
+      </div>
       <div className="h-40 w-full text-muted-foreground">{children}</div>
     </div>
   )
@@ -180,77 +183,63 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
   // Where the brush has been dragged, so the axis reticks for the visible span
   // rather than retaining the whole window's ticks.
   const [zoom, setZoom] = useState<[number, number] | null>(null)
-  // Where the chart begins on screen, so its height can occupy the remainder.
+  // Where the chart begins on screen, measured via layout effect rather than an
+  // inline ref callback so 2s live updates never trigger synchronous reflow.
+  const chartBoxRef = useRef<HTMLDivElement>(null)
   const [chartTop, setChartTop] = useState(0)
 
+  // Single coordinated effect owns both the initial load and the 10-second
+  // background refresh, sharing `inFlight` so visibility changes cannot fire
+  // duplicate concurrent fetches for the same window.
   useEffect(() => {
     let active = true
-    // The charts must not continue drawing the old range while the new one is in
-    // flight.
+    let inFlight = false
+    let wait = CHART_REFRESH_MS
+    let timer: ReturnType<typeof setTimeout> | undefined
     // oxlint-disable-next-line react/set-state-in-effect
     setData(null)
     // oxlint-disable-next-line react/set-state-in-effect
     setZoom(null)
     // oxlint-disable-next-line react/set-state-in-effect
     setFailed("")
-    // What this screen can resolve, in device pixels, which is the unit the line
-    // is drawn in: a 1280-wide retina panel has 2560 of them for a day of minutes.
-    // Read here rather than from a ref, since the hub only thins further, an
-    // approximate figure suffices, and the viewport is known before layout. A
-    // rotation keeps whatever it fetched with.
-    //
-    // The tab determines which half is requested; the other accounted for a third
-    // to two thirds of every response and was never drawn.
-    const points = Math.round(globalThis.innerWidth * (globalThis.devicePixelRatio || 1))
-    const series = tab === "latency" ? "ping" : "metrics"
-    api<{ metrics: Point[]; ping: PingPoint[]; probes: Probes; loss?: Loss }>(
-      `/nodes/${node.id}/metrics?hours=${hours}&points=${points}&series=${series}`,
-    )
-      .then((next) => { if (active) setData(next) })
-      .catch((e: Error) => {
-        // `|| "..."` as in App.tsx: HTTP/2 dropped statusText, so a bodiless
-        // failure from a proxy arrives as the empty string and renders as no
-        // error.
-        if (active) { setFailed(e.message || "网络错误"); setData({ metrics: [], ping: [], probes: {} }) }
-      })
-    return () => { active = false }
-  }, [node.id, hours, tab])
 
-  // How often the window is fetched again while this screen is open, and what
-  // a refresh that does not get through does to that: see lib/refresh.
-  useEffect(() => {
     const points = Math.round(globalThis.innerWidth * (globalThis.devicePixelRatio || 1))
     const series = tab === "latency" ? "ping" : "metrics"
-    let active = true
-    let inFlight = false
-    let wait = CHART_REFRESH_MS
-    let timer: ReturnType<typeof setTimeout> | undefined
-    // A refresh keeps what is drawn -- the brush included -- and says nothing
-    // when it cannot get through: a chart already on screen is no place for an
-    // error line, and the next one is ten seconds away. What it does take away
-    // is the line the first read left when it failed: the figures have arrived,
-    // and there is nothing left to report. Nor does it run in a background tab,
-    // where nobody is watching and the request would only add to the hub's
-    // load.
-    const refresh = () => {
+    const path = `/nodes/${node.id}/metrics?hours=${hours}&points=${points}&series=${series}`
+
+    const fetchWindow = (initial: boolean) => {
       clearTimeout(timer)
-      // One already in flight asks for this screen, and books the next.
-      if (!active || inFlight || document.visibilityState === "hidden") return
+      if (!active || inFlight || (!initial && document.visibilityState === "hidden")) return
       inFlight = true
-      api<{ metrics: Point[]; ping: PingPoint[]; probes: Probes; loss?: Loss }>(
-        `/nodes/${node.id}/metrics?hours=${hours}&points=${points}&series=${series}`,
-      )
+      api<{ metrics: Point[]; ping: PingPoint[]; probes: Probes; loss?: Loss }>(path)
         .then((next) => {
-          if (active) { setData(next); setFailed("") }
+          if (!active) return
+          setData(next)
+          setFailed("")
           wait = nextRefreshWait(wait, true)
         })
-        .catch(() => { wait = nextRefreshWait(wait, false) })
-        .finally(() => { inFlight = false; if (active) timer = setTimeout(refresh, wait) })
+        .catch((e: Error) => {
+          if (!active) return
+          if (initial) {
+            setFailed(e.message || "网络错误")
+            setData({ metrics: [], ping: [], probes: {} })
+          }
+          wait = nextRefreshWait(wait, false)
+        })
+        .finally(() => {
+          inFlight = false
+          if (active) timer = setTimeout(() => fetchWindow(false), wait)
+        })
     }
-    timer = setTimeout(refresh, CHART_REFRESH_MS)
-    // Back in the foreground, at once: the tab was not refreshing while hidden.
-    document.addEventListener("visibilitychange", refresh)
-    return () => { active = false; clearTimeout(timer); document.removeEventListener("visibilitychange", refresh) }
+
+    fetchWindow(true)
+    const onVisible = () => { if (document.visibilityState === "visible") fetchWindow(false) }
+    document.addEventListener("visibilitychange", onVisible)
+    return () => {
+      active = false
+      clearTimeout(timer)
+      document.removeEventListener("visibilitychange", onVisible)
+    }
   }, [node.id, hours, tab])
 
   const m = node.metrics
@@ -354,16 +343,36 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
     ...AXIS,
   })
 
+  const answeredPings = pingSeries.reduce((n, s) => n + s.points.filter((p) => p.latency !== null).length, 0)
+  const totalPings = pingSeries.reduce((n, s) => n + s.points.length, 0)
+  const showLatencyChart = Boolean(data && !failed && tab === "latency" && pingSeries.length > 0 && answeredPings >= 2)
+  useLayoutEffect(() => {
+    if (!showLatencyChart) return
+    const measure = () => {
+      const el = chartBoxRef.current
+      if (!el) return
+      const next = Math.round(el.getBoundingClientRect().top + scrollY)
+      setChartTop((prev) => (prev === next ? prev : next))
+    }
+    measure()
+    addEventListener("resize", measure)
+    return () => removeEventListener("resize", measure)
+  }, [showLatencyChart, node.id])
+
+  const attached = deployed(node)
+  const brushFrom = zoom ? Math.min(zoom[0], Math.max(0, pingRows.length - 1)) : 0
+  const brushTo = zoom ? Math.min(zoom[1], Math.max(0, pingRows.length - 1)) : Math.max(0, pingRows.length - 1)
+
   return (
     <div className="space-y-4">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
         {/* Ghost on foreground, the page's own black-on-white either way: a
             keyboard reader needs the same way out the site name offers a
             pointer. */}
         <Button variant="ghost" size="icon-sm" onClick={onBack} aria-label="返回" title="返回" className="shrink-0">
           <ArrowLeft />
         </Button>
-        <h2 className="truncate text-lg font-medium">{node.name}</h2>
+        <h2 className="min-w-0 text-lg font-medium break-words">{node.name}</h2>
         <Country node={node} />
         <Status node={node} />
       </div>
@@ -373,31 +382,39 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
           which only a signed-in panel ever receives. */}
       <Tags node={node} className="" />
 
-      {/* One flat row of facts: what is left after the traffic figures moved
-          out is one machine's spec sheet, and a box around a single topic is
-          just a box. Three across at lg, two at md, one on a phone -- a kernel
-          version or a CPU model needs about 270px to stay whole. */}
+      {!attached && (
+        <p className="text-sm text-muted-foreground">
+          该节点尚未接入，等待 Agent 首次上报硬件规格与监控数据。
+        </p>
+      )}
+
+      {/* One flat row of facts: hardware specs appear only once the agent has
+          reported at least once, avoiding bogus 0 核 / 0 B entries. */}
       <dl className="grid gap-x-6 gap-y-3 md:grid-cols-2 lg:grid-cols-3">
-        <Fact label="系统" value={[osName(node.os), node.kernel].filter(Boolean).join(" · ")} />
-        <Fact
-          label="CPU"
-          value={node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}` : `${node.cpu_cores} 核`}
-        />
-        <Fact label="内存 / 硬盘" value={`${bytes(node.mem_total)} / ${bytes(node.disk_total)}`} />
-        <Fact
-          label="架构"
-          value={[node.arch, node.virt !== "none" ? node.virt : "", m ? `${m.procs} 进程` : ""]
-            .filter(Boolean)
-            .join(" · ")}
-        />
-        <Fact label="今日流量" value={`↓ ${bytes(node.day_rx)} · ↑ ${bytes(node.day_tx)}`} />
+        {attached && (
+          <>
+            <Fact label="系统" value={[osName(node.os), node.kernel].filter(Boolean).join(" · ")} />
+            <Fact
+              label="CPU"
+              value={node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}` : `${node.cpu_cores} 核`}
+            />
+            <Fact label="内存 / 硬盘" value={`${bytes(node.mem_total)} / ${bytes(node.disk_total)}`} />
+            <Fact
+              label="架构"
+              value={[node.arch, node.virt !== "none" ? node.virt : "", m ? `${m.procs} 进程` : ""]
+                .filter(Boolean)
+                .join(" · ")}
+            />
+            <Fact label="今日流量" value={`↓ ${bytes(node.day_rx)} · ↑ ${bytes(node.day_tx)}`} />
+          </>
+        )}
         <Fact
           label="续费"
           value={[
             node.price > 0
               ? `${money(node.price, node.currency)} / ${CYCLES[node.billing_cycle] ?? node.billing_cycle}`
               : "免费",
-            node.expires_at ? `${node.expires_at} 到期` : FOREVER,
+            node.billing_cycle === "once" ? "无到期日" : node.expires_at ? `${node.expires_at} 到期` : FOREVER,
           ].join(" · ")}
         />
       </dl>
@@ -433,7 +450,10 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
             ))}
           </div>
           {tab === "latency" && (
-            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+            <label
+              className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground"
+              title="Hampel 滤波：滤除孤立尖峰，保留正常延迟"
+            >
               <input
                 type="checkbox"
                 checked={smooth}
@@ -453,22 +473,20 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
       ) : tab === "latency" ? (
         pingSeries.length === 0 ? (
           <p className="py-8 text-center text-sm text-muted-foreground">这段时间没有延迟数据</p>
+        ) : totalPings > 0 && answeredPings === 0 ? (
+          <p className="py-8 text-center text-sm text-muted-foreground">探测全部超时：目标不可达或链路丢包 100%，请检查探测目标</p>
+        ) : answeredPings < 2 ? (
+          <p className="py-8 text-center text-sm text-muted-foreground">数据积累中，稍后再看</p>
         ) : (
           // An explicit pixel height on the column, so the chart can be `flex-1`
           // within it while the legend takes what it needs: four probes are one row
           // of chips on a desktop and two on a phone, so any fixed reservation is
           // wrong on one of them.
           <div
-            // `+ scrollY`, because getBoundingClientRect is measured from the
-            // viewport and this callback runs on every render; a live node
-            // re-renders every two seconds, so a scrolled page would re-derive the
-            // height from a top that has moved.
-            ref={(el) => {
-              if (el) setChartTop(el.getBoundingClientRect().top + scrollY)
-            }}
+            ref={chartBoxRef}
             style={
               chartTop
-                ? { height: `calc(100svh - ${Math.round(chartTop)}px - 1rem)` }
+                ? { height: `calc(100svh - ${chartTop}px - 1rem)` }
                 : undefined
             }
             className="flex min-h-72 flex-col gap-3">
@@ -484,13 +502,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                 <ResponsiveContainer>
                   <ComposedChart data={pingRows}>
                     <CartesianGrid strokeDasharray="3 3" className="stroke-border" vertical={false} />
-                    <XAxis
-                      {...timeAxis(
-                        pingRows,
-                        Math.min(zoom?.[0] ?? 0, pingRows.length - 1),
-                        Math.min(zoom?.[1] ?? pingRows.length - 1, pingRows.length - 1),
-                      )}
-                    />
+                    <XAxis {...timeAxis(pingRows, brushFrom, brushTo)} />
                     {/* Not anchored at zero: these lines live in a narrow band
                         far from it, and zero flattens every wobble. */}
                     <YAxis unit="ms" width={52} domain={["auto", "auto"]} {...AXIS} />
@@ -501,7 +513,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                       // `dataKey` is `t7`/`s7`; the loss sits at `l7`.
                       formatter={(v, name, item) => {
                         const loss = Number(item?.payload?.[`l${String(item.dataKey).slice(1)}`] ?? 0)
-                        return [`${Number(v)} ms${loss > 0 ? ` · 丢 ${loss}%` : ""}`, name]
+                        return [`${Number(v).toFixed(1)} ms${loss > 0 ? ` · 丢 ${loss}%` : ""}`, name]
                       }}
                       contentStyle={{ fontSize: 12 }}
                     />
@@ -544,6 +556,8 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                       dataKey="ts"
                       height={22}
                       travellerWidth={8}
+                      startIndex={brushFrom}
+                      endIndex={brushTo}
                       tickFormatter={clockFor(hours)}
                       className="fill-muted"
                       stroke="var(--color-muted-foreground)"
@@ -601,6 +615,8 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
         )
       ) : data.metrics.length === 0 ? (
         <p className="py-8 text-center text-sm text-muted-foreground">这段时间没有历史数据</p>
+      ) : data.metrics.length < 2 ? (
+        <p className="py-8 text-center text-sm text-muted-foreground">数据积累中，稍后再看</p>
       ) : (
         <div className="space-y-5">
           <Panel title="CPU">
@@ -642,7 +658,21 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
 
           {/* A rate has no total to be a fraction of, so this one climbs the
               ladder like CPU rather than pinning to a capacity. */}
-          <Panel title="网络速率">
+          <Panel
+            title="网络速率"
+            legend={(
+              <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
+                <span className="inline-flex items-center gap-1">
+                  <span className="inline-block h-0.5 w-3 bg-[var(--color-ok)]" aria-hidden />
+                  下行
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="inline-block h-0.5 w-3 bg-[var(--color-chart-1)]" aria-hidden />
+                  上行
+                </span>
+              </div>
+            )}
+          >
             <ResponsiveContainer>
               <LineChart data={metricRows}>
                 <CartesianGrid strokeDasharray="3 3" className="stroke-border" vertical={false} />
