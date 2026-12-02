@@ -562,7 +562,7 @@ fn keep_private_proxy_trust(app: &App) {
     match app.db.set("trust_private_xff", "on") {
         Ok(()) => info!(
             "trusting X-Forwarded-For from private-network proxies as this hub always has; \
-             the switch is now explicit, under Security"
+             the switch is now explicit, under Settings"
         ),
         Err(e) => warn!("could not record how private-network proxies are trusted: {e:#}"),
     }
@@ -595,10 +595,11 @@ const RELAY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
 /// again. That outbound fetch is the dearest thing an anonymous caller can ask
 /// for, and it was asked for once per node. Under 2 MiB each, against a unit
 /// file that allows 256 MiB.
-static RELAYED: [std::sync::OnceLock<Vec<u8>>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+static RELAYED: [std::sync::OnceLock<axum::body::Bytes>; 2] =
+    [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
 
 /// Where `arch`'s verified agent is kept, for the two architectures there is one.
-fn relayed(arch: &str) -> Option<&'static std::sync::OnceLock<Vec<u8>>> {
+fn relayed(arch: &str) -> Option<&'static std::sync::OnceLock<axum::body::Bytes>> {
     match arch {
         "x86_64" => Some(&RELAYED[0]),
         "aarch64" => Some(&RELAYED[1]),
@@ -668,6 +669,7 @@ async fn agent_binary(State(app): State<Shared>, Path(arch): Path<String>) -> Re
         return (StatusCode::BAD_GATEWAY, "release does not match the pinned digest; refusing")
             .into_response();
     }
+    let bytes = axum::body::Bytes::from(bytes);
     // Lost only a race with another request that finished the same fetch.
     let _ = cache.set(bytes.clone());
     ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
@@ -814,6 +816,8 @@ async fn main() -> Result<()> {
         .route("/api/agent/register", post(api::agent_register))
         .route("/install.sh", get(install_script))
         .route("/agent/{arch}", get(agent_binary))
+        // Convenience redirect for visitors guessing `/login` instead of `/admin/`.
+        .route("/login", get(|| async { axum::response::Redirect::temporary("/admin/") }))
         // Read paths; the public page reaches these unauthenticated.
         .route("/api/me", get(api::me))
         .route("/api/nodes", get(api::nodes))

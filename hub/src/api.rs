@@ -18,7 +18,9 @@ use crate::auth::{
     authed, client_ip, current_session, issue_session, issued_at, random_token, trust_cf_ip,
     trust_private_xff, trusted_proxies, with_cookies,
 };
-use crate::db::{ChecksumMismatch, Node, NodePatch, PingTask, Traffic, TrafficPatch};
+use crate::db::{
+    ChecksumMismatch, DuplicateNodeName, MissingPingTask, Node, NodePatch, PingTask, Traffic, TrafficPatch,
+};
 use crate::{agent_ws, App, Shared};
 
 /// Present only on requests carrying a valid session. Handlers taking it cannot
@@ -378,7 +380,18 @@ fn live_snapshot(app: &App, full: bool) -> Utf8Bytes {
     if (0..SNAPSHOT_TTL_MS).contains(&now.saturating_sub(cache[slot].0)) {
         return cache[slot].1.clone();
     }
-    let nodes = visible_nodes(app, full).unwrap_or_default();
+    let nodes = match visible_nodes(app, full) {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            tracing::warn!("building live snapshot failed: {e:#}");
+            // Keep serving the last good frame if present, rather than caching
+            // an empty list for the whole TTL.
+            if !cache[slot].1.is_empty() {
+                return cache[slot].1.clone();
+            }
+            return Utf8Bytes::from(json!({"nodes": [], "admin": full}).to_string());
+        }
+    };
     // `admin` is included so the panel's first fetch and its stream share one
     // cached frame.
     let payload = Utf8Bytes::from(json!({"nodes": nodes, "admin": full}).to_string());
@@ -575,7 +588,7 @@ fn provisioning_allowed(app: &App, headers: &HeaderMap) -> bool {
         debug!(
             "provisioning refused: Host {host:?} is not an https domain entry; a reverse proxy that does \
              not preserve Host sends its own upstream address here -- nginx needs \
-             `proxy_set_header Host $host`, Apache `ProxyPreserveHost On`"
+             `proxy_set_header Host $http_host`, Apache `ProxyPreserveHost On`"
         );
         return false;
     };
@@ -669,11 +682,55 @@ const FACTS_TTL_MS: i64 = 1_000;
 /// the time the operator looks, and `invalidate_snapshot` drops it at once
 /// where that is not soon enough. The lock is held through the read on purpose:
 /// a burst then costs one read, and the rest wait the few milliseconds it takes.
+fn node_fields_error(
+    currency: Option<&str>,
+    billing_cycle: Option<&str>,
+    traffic_mode: Option<&str>,
+    tag: Option<&str>,
+    group: Option<&str>,
+    remark: Option<&str>,
+) -> Option<&'static str> {
+    if currency.is_some_and(|c| c.is_empty() || c.len() > 8 || !c.bytes().all(|b| b.is_ascii_uppercase())) {
+        return Some("currency must be 1 to 8 uppercase ASCII letters (e.g. USD, CNY)");
+    }
+    if billing_cycle.is_some_and(|c| {
+        !matches!(c, "monthly" | "quarterly" | "semiannual" | "yearly" | "biennial" | "triennial" | "once")
+    }) {
+        return Some("unknown billing_cycle");
+    }
+    if traffic_mode.is_some_and(|m| !matches!(m, "sum" | "up" | "down" | "max")) {
+        return Some("traffic_mode must be sum, up, down or max");
+    }
+    if tag.is_some_and(|t| t.chars().count() > 256) {
+        return Some("tag must fit in 256 characters");
+    }
+    if group.is_some_and(|g| g.chars().count() > 64) {
+        return Some("group must fit in 64 characters");
+    }
+    if remark.is_some_and(|r| r.chars().count() > 2_000) {
+        return Some("remark must fit in 2000 characters");
+    }
+    None
+}
+
 fn site_facts(app: &App) -> Value {
     let now = Utc::now().timestamp_millis();
     let mut cache = app.facts.lock().unwrap_or_else(|e| e.into_inner());
     if !(0..FACTS_TTL_MS).contains(&(now.saturating_sub(cache.0))) {
-        let settings = app.db.all_settings().unwrap_or_default();
+        let settings = match app.db.all_settings() {
+            Ok(settings) => settings,
+            Err(e) => {
+                tracing::warn!("reading site settings failed: {e:#}");
+                if !cache.1.is_null() {
+                    return cache.1.clone();
+                }
+                return json!({
+                    "site_name": "Monitor",
+                    "site_description": "",
+                    "theme": theme_display(&std::collections::HashMap::new()),
+                });
+            }
+        };
         *cache = (
             now,
             json!({
@@ -744,13 +801,18 @@ pub async fn create_node(
     {
         return bad(message);
     }
-    if let Some(message) = expiry_error(node.expires_at.as_deref()) {
+    if let Some(message) = node_fields_error(
+        Some(&node.currency),
+        Some(&node.billing_cycle),
+        Some(&node.traffic_mode),
+        Some(&node.tag),
+        Some(&node.node_group),
+        Some(&node.remark),
+    ) {
         return bad(message);
     }
-    // Names identify a row the operator edits and reinstalls against; two rows
-    // sharing one read as one machine reporting inconsistently.
-    if name_taken(&app, &node.name, None) {
-        return bad("a server with this name already exists");
+    if let Some(message) = expiry_error(node.expires_at.as_deref()) {
+        return bad(message);
     }
     let token = random_token();
     match app.db.create_node(&node, &token) {
@@ -761,14 +823,9 @@ pub async fn create_node(
             invalidate_snapshot(&app);
             Json(json!({"id": id})).into_response()
         }
+        Err(e) if e.downcast_ref::<DuplicateNodeName>().is_some() => bad(&e.to_string()),
         Err(e) => fail(e),
     }
-}
-
-/// Whether some other node already carries `name`. `except` names the node
-/// being renamed, which is allowed to keep its own name.
-fn name_taken(app: &App, name: &str, except: Option<i64>) -> bool {
-    app.db.nodes().is_ok_and(|nodes| nodes.iter().any(|n| n.name == name && Some(n.id) != except))
 }
 
 /// Adds a freshly created server to every existing probe when the setting asks
@@ -863,26 +920,8 @@ pub async fn agent_register(
     // drops must come out empty, not as a blank.
     let name: String = crate::db::reported_text(name.trim(), 64).trim().to_owned();
     let name = if name.is_empty() { "unnamed".to_owned() } else { name };
-    // A batch of machines from one template often shares a hostname. The panel
-    // refuses a duplicate, so the suffix keeps the second machine of the batch
-    // registering rather than being told a name it never chose is taken.
-    let name = if name_taken(&app, &name, None) {
-        (2..100)
-            .map(|n| format!("{name}-{n}"))
-            .find(|candidate| !name_taken(&app, candidate, None))
-            .unwrap_or_else(|| format!("unnamed-{}", &random_token()[..8]))
-    } else {
-        name
-    };
-    // Field defaults live in `Node`'s serde attributes and nowhere else.
-    // `Node::default()` is a different set of values -- private, reset day 0 --
-    // and a node registered here must match one added through the panel.
-    let node = match serde_json::from_value::<Node>(json!({ "name": name })) {
-        Ok(node) => node,
-        Err(e) => return fail_public(e),
-    };
     let token = random_token();
-    match app.db.create_node(&node, &token) {
+    match app.db.register_node(&name, &token, &random_token()[..8]) {
         Ok(id) => {
             app.registrations.clear(ip);
             join_ping_queue(&app, id);
@@ -929,11 +968,18 @@ pub async fn update_node(
         if name.is_empty() {
             return bad("name is required");
         }
-        if name_taken(&app, name, Some(id)) {
-            return bad("a server with this name already exists");
-        }
     }
     if let Some(message) = node_limits(node.traffic_reset_day, node.price, node.traffic_limit) {
+        return bad(message);
+    }
+    if let Some(message) = node_fields_error(
+        node.currency.as_deref(),
+        node.billing_cycle.as_deref(),
+        node.traffic_mode.as_deref(),
+        node.tag.as_deref(),
+        node.node_group.as_deref(),
+        node.remark.as_deref(),
+    ) {
         return bad(message);
     }
     if let Some(message) = expiry_error(node.expires_at.as_ref().and_then(|v| v.as_deref())) {
@@ -954,6 +1000,7 @@ pub async fn update_node(
             Json(json!({"ok": true})).into_response()
         }
         Ok(false) => no_such_node(),
+        Err(e) if e.downcast_ref::<DuplicateNodeName>().is_some() => bad(&e.to_string()),
         Err(e) => fail(e),
     }
 }
@@ -1100,18 +1147,14 @@ pub async fn save_ping_task(_: Admin, State(app): State<Shared>, Json(mut task):
     if task.name.is_empty() || task.target.is_empty() {
         return bad("name and target are required");
     }
+    if task.name.chars().count() > 64 {
+        return bad("name must fit in 64 characters");
+    }
     // A TCP probe requires an explicit port; a bare host would silently never
     // connect.
     if !valid_target(&task.target) {
         return bad("target must be host:port, for example 1.1.1.1:443 or [2606:4700:4700::1111]:443");
     }
-    // Refused rather than clamped, for the reason `setting_error` gives for
-    // `retention_days`: the agent clamps this again on arrival, so an
-    // out-of-range value never fails but silently becomes a different number
-    // while the panel still displays what was entered. Below the floor that
-    // number is 5 seconds, the fastest probe available, run by every node the
-    // task is assigned to; the panel reaches 0 simply by having its interval
-    // field cleared.
     if !(5..=3_600).contains(&task.interval) {
         return bad("interval must be from 5 to 3600 seconds");
     }
@@ -1120,9 +1163,9 @@ pub async fn save_ping_task(_: Admin, State(app): State<Shared>, Json(mut task):
             agent_ws::push_ping_tasks(&app);
             Json(json!({"id": id})).into_response()
         }
-        // Every failure here originates with the caller: a node id that does not
-        // exist, or more probes on one node than the agent will run. The same
-        // reasoning as `reorder_nodes`.
+        Err(e) if e.downcast_ref::<MissingPingTask>().is_some() => {
+            (StatusCode::NOT_FOUND, e.to_string()).into_response()
+        }
         Err(e) => bad(&e.to_string()),
     }
 }
@@ -1455,17 +1498,17 @@ pub async fn db_restore(
             // mode, and a plain copy of a running hub's database is exactly
             // that. They are removed when the connection closes cleanly; these
             // three lines cover the case where it does not.
-            for leftover in [source.clone(), format!("{source}-wal"), format!("{source}-shm")] {
+            for leftover in [
+                source.clone(),
+                format!("{source}-wal"),
+                format!("{source}-shm"),
+                format!("{source}-journal"),
+            ] {
                 let _ = std::fs::remove_file(leftover);
             }
             if outcome.is_ok() {
-                // Agents authenticate at the handshake, and the tokens they hold
-                // may now belong to different nodes, or to none. Dropping the
-                // senders ends those loops; each reconnects against the restored
-                // database. Sessions die with the backup's own rows: a restore
-                // must not revive sessions the operator logged out of before the
-                // backup was taken.
                 app.agents.write().unwrap_or_else(|e| e.into_inner()).clear();
+                crate::geo::forget();
                 invalidate_snapshot(&app);
                 if let Err(e) = app.db.drop_all_sessions() {
                     tracing::warn!("dropping the restored sessions failed: {e:#}");
@@ -1827,17 +1870,14 @@ async fn update(app: &App, short: &str) -> Result<(bool, String), anyhow::Error>
     let direct = format!("https://github.com/{owner}/{repo}/releases/download/{tag}/{ARCHIVE}");
     let url = crate::proxied(app, direct.clone());
     let proxied = url != direct;
-    let response =
+    let mut response =
         app.http.get(url).timeout(std::time::Duration::from_secs(120)).send().await?.error_for_status()?;
-    // The transfer stops at Content-Length, so checking it checks the body: a
-    // header understating the archive cannot make more arrive. GitHub always
-    // sends one; a proxy that omits it is refused rather than read unbounded.
-    match response.content_length() {
-        Some(size) if size <= MAX_THEME => {}
-        Some(size) => bail!("主题包 {} MiB，超过 {} MiB 的上限", size / 1024 / 1024, MAX_THEME / 1024 / 1024),
-        None => bail!("下载没有给出大小，无法确认它在 {} MiB 以内", MAX_THEME / 1024 / 1024),
+    if let Some(size) = response.content_length() {
+        if size > MAX_THEME {
+            bail!("主题包 {} MiB，超过 {} MiB 的上限", size / 1024 / 1024, MAX_THEME / 1024 / 1024);
+        }
     }
-    let archive = response.bytes().await?;
+    let archive = crate::read_capped(&mut response, MAX_THEME).await?;
     hold_to_digest(digest.as_deref(), &archive, proxied)?;
 
     // The same unpacking, validation and atomic replace an upload undergoes,
@@ -1954,11 +1994,14 @@ pub async fn settings(_: Admin, State(app): State<Shared>) -> Json<Value> {
         out.insert("geoip_updated".into(), json!(updated));
         out.insert("geoip_size".into(), json!(size));
     }
-    // Read-only here. A window is opened and closed through its own route, so the
-    // key is always one the hub generated, and `save_settings` continues to refuse
-    // both names.
-    for key in ["register_key", "register_until"] {
-        out.insert(key.into(), json!(app.db.get(key).unwrap_or_default()));
+    // Do not expose an expired registration key in settings reads.
+    let until = app.db.get("register_until").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    if Utc::now().timestamp() < until {
+        out.insert("register_key".into(), json!(app.db.get("register_key").unwrap_or_default()));
+        out.insert("register_until".into(), json!(until.to_string()));
+    } else {
+        out.insert("register_key".into(), json!(""));
+        out.insert("register_until".into(), json!("0"));
     }
     crate::notify::settings(&app, &mut out);
     Json(Value::Object(out))
@@ -2044,6 +2087,7 @@ fn setting_error(app: &App, key: &str, value: &Value) -> Option<String> {
         "geoip_account_id" if !value.is_empty() && !value.bytes().all(|b| b.is_ascii_digit()) => {
             Some("geoip account id must be digits".into())
         }
+        "site_name" if value.chars().count() > 64 => Some("site name must fit in 64 characters".into()),
         "site_description" if value.chars().count() > 200 => {
             Some("site description must fit in 200 characters".into())
         }

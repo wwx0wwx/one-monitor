@@ -67,8 +67,16 @@ pub async fn serve(State(app): State<Shared>, headers: HeaderMap, uri: Uri) -> R
     }
 
     let theme = app.db.get("theme").unwrap_or_default();
-    if let Some(root) = external_theme(&app.themes, &theme) {
-        if let Some(response) = disk(&root, path, known) {
+    if !theme.is_empty() {
+        let themes_dir = app.themes.clone();
+        let req_path = path.to_owned();
+        let req_known = known.map(str::to_owned);
+        if let Ok(Some(response)) = tokio::task::spawn_blocking(move || {
+            let root = external_theme(&themes_dir, &theme)?;
+            disk(&root, &req_path, req_known.as_deref())
+        })
+        .await
+        {
             return response;
         }
     }
@@ -113,10 +121,13 @@ fn disk(root: &Path, requested: &str, known: Option<&str>) -> Option<Response> {
     if let Some(data) = read_inside(root, path) {
         return Some(asset(path, data, known));
     }
-    // None rather than a 404: an external theme lacking the file defers to the
-    // built-in one, which issues the refusal.
-    if is_asset(path) || names_a_file(path) {
-        return None;
+    // An active external theme that lacks a requested asset or file must 404
+    // rather than leaking files from the built-in default theme.
+    if is_asset(path) {
+        return Some((StatusCode::NOT_FOUND, format!("no such asset: /{path}")).into_response());
+    }
+    if names_a_file(path) {
+        return Some((StatusCode::NOT_FOUND, format!("no such file: /{path}")).into_response());
     }
     read_inside(root, "index.html").map(|data| asset("index.html", data, known))
 }
@@ -140,6 +151,21 @@ fn names_a_file(path: &str) -> bool {
 /// shell, which invites a timed `s-maxage` at the CDN and makes a theme switch
 /// take a minute to appear. With one, revalidation costs a 304 and the switch
 /// lands on the next request.
+/// RFC 9110 §8.8.3.2 weak ETag comparison across a comma-separated
+/// `If-None-Match` list (so proxies/CDNs that weaken ETags when compressing
+/// with gzip/zstd still revalidate with 304).
+fn etag_matches(header_value: &str, etag: &str) -> bool {
+    fn strip_weak(s: &str) -> &str {
+        let s = s.trim();
+        s.strip_prefix("W/").or_else(|| s.strip_prefix("w/")).unwrap_or(s)
+    }
+    let target = strip_weak(etag);
+    header_value.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*" || strip_weak(candidate) == target
+    })
+}
+
 fn asset(path: &str, data: Vec<u8>, known: Option<&str>) -> Response {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     if is_asset(path) {
@@ -147,15 +173,16 @@ fn asset(path: &str, data: Vec<u8>, known: Option<&str>) -> Response {
         return ([(header::CONTENT_TYPE, mime.as_ref()), (header::CACHE_CONTROL, cache)], data)
             .into_response();
     }
-    // Half a SHA-256 of the body, and therefore a strong validator: equal
-    // digests mean identical shells.
-    let etag = format!("\"{}\"", &hex::encode(Sha256::digest(&data))[..32]);
+    // Weak ETag: the CompressionLayer and reverse proxies/CDNs re-encode the
+    // shell (gzip/br/zstd), so a weak validator stays RFC-compliant and avoids
+    // proxies stripping strong ETags on compressed responses.
+    let etag = format!("W/\"{}\"", &hex::encode(Sha256::digest(&data))[..32]);
     let headers = [
         (header::CONTENT_TYPE, mime.as_ref()),
         (header::CACHE_CONTROL, "no-cache"),
         (header::ETAG, etag.as_str()),
     ];
-    if known == Some(etag.as_str()) {
+    if known.is_some_and(|h| etag_matches(h, &etag)) {
         return (StatusCode::NOT_MODIFIED, headers).into_response();
     }
     (headers, data).into_response()
@@ -610,6 +637,17 @@ mod tests {
         // The same shell, and the browser states which it holds: nothing to send.
         let again = asset("index.html", b"<html>default</html>".to_vec(), Some(&tag));
         assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+        // Strong spelling and multi-tag lists match under RFC 9110 weak comparison.
+        let strong = tag.strip_prefix("W/").unwrap_or(&tag);
+        assert_eq!(
+            asset("index.html", b"<html>default</html>".to_vec(), Some(strong)).status(),
+            StatusCode::NOT_MODIFIED
+        );
+        let list = format!("\"other\", {tag}");
+        assert_eq!(
+            asset("index.html", b"<html>default</html>".to_vec(), Some(&list)).status(),
+            StatusCode::NOT_MODIFIED
+        );
 
         // A switched theme: same URL, same request header, different bytes, so
         // the tag moved with them and the response is the new shell.

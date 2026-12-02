@@ -381,6 +381,28 @@ impl std::fmt::Display for ChecksumMismatch {
 
 impl std::error::Error for ChecksumMismatch {}
 
+#[derive(Debug)]
+pub struct MissingPingTask;
+
+impl std::fmt::Display for MissingPingTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no such ping task")
+    }
+}
+
+impl std::error::Error for MissingPingTask {}
+
+#[derive(Debug)]
+pub struct DuplicateNodeName;
+
+impl std::fmt::Display for DuplicateNodeName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a server with this name already exists")
+    }
+}
+
+impl std::error::Error for DuplicateNodeName {}
+
 /// sha256 of every row of every table but [`CHECKSUM_KEY`] itself, each value
 /// tagged by its type and length and followed by a separator, so that no two
 /// different contents feed the hash the same bytes.
@@ -873,9 +895,28 @@ impl Db {
     ///
     /// Both rows or neither: `accumulate` reads the `traffic` row on every
     /// report, so a node lacking one cannot report.
+    fn name_exists(tx: &rusqlite::Transaction<'_>, name: &str, exclude: Option<i64>) -> Result<bool> {
+        let taken: i64 = match exclude {
+            Some(id) => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM node WHERE lower(name)=lower(?1) AND id!=?2)",
+                params![name, id],
+                |r| r.get(0),
+            )?,
+            None => {
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM node WHERE lower(name)=lower(?1))", [name], |r| {
+                    r.get(0)
+                })?
+            }
+        };
+        Ok(taken != 0)
+    }
+
     pub fn create_node(&self, n: &Node, token: &str) -> Result<i64> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        if Self::name_exists(&tx, &n.name, None)? {
+            anyhow::bail!(DuplicateNodeName);
+        }
         // Named rather than rowid-assigned: a fresh id must not be one a deleted
         // node wore, since in-memory state is keyed by it.
         let id = Self::next_id(&tx, "node")?;
@@ -911,6 +952,57 @@ impl Db {
         Ok(id)
     }
 
+    /// Registers a node atomically under one write transaction, appending `-2`..`-99`
+    /// (or a random suffix) if `base_name` is already taken so concurrent batch
+    /// installs never race into duplicate names.
+    pub fn register_node(&self, base_name: &str, token: &str, fallback_suffix: &str) -> Result<i64> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let chosen = if !Self::name_exists(&tx, base_name, None)? {
+            base_name.to_owned()
+        } else {
+            let mut picked = None;
+            for n in 2..100 {
+                let cand = format!("{base_name}-{n}");
+                if !Self::name_exists(&tx, &cand, None)? {
+                    picked = Some(cand);
+                    break;
+                }
+            }
+            picked.unwrap_or_else(|| format!("unnamed-{fallback_suffix}"))
+        };
+        let node: Node = serde_json::from_value(serde_json::json!({ "name": chosen }))?;
+        let id = Self::next_id(&tx, "node")?;
+        tx.execute(
+            "INSERT INTO node (id, name, token, sort, public, price, currency, billing_cycle,
+                               expires_at, remark, traffic_limit, traffic_mode, traffic_reset_day,
+                               tag, node_group, notify, auto_renew, created_at)
+             VALUES (?1,?2,?3,(SELECT COALESCE(MAX(sort),-1)+1 FROM node),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![
+                id,
+                node.name,
+                token,
+                node.public,
+                node.price,
+                node.currency,
+                node.billing_cycle,
+                node.expires_at,
+                node.remark,
+                node.traffic_limit,
+                node.traffic_mode,
+                node.traffic_reset_day,
+                node.tag,
+                node.node_group,
+                node.notify,
+                node.auto_renew,
+                Utc::now().timestamp()
+            ],
+        )?;
+        tx.execute("INSERT INTO traffic (node_id) VALUES (?1)", [id])?;
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// How many nodes were created at or after `ts`. Bounds what one registration
     /// window can add; see `api::REGISTER_LIMIT`.
     pub fn nodes_created_since(&self, ts: i64) -> Result<i64> {
@@ -926,7 +1018,14 @@ impl Db {
 
     /// False when no node has this id.
     pub fn update_node(&self, id: i64, n: &NodePatch) -> Result<bool> {
-        let found = self.conn().execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if let Some(name) = &n.name {
+            if Self::name_exists(&tx, name, Some(id))? {
+                anyhow::bail!(DuplicateNodeName);
+            }
+        }
+        let found = tx.execute(
             "UPDATE node SET name=COALESCE(?2,name), sort=COALESCE(?3,sort), public=COALESCE(?4,public),
                              price=COALESCE(?5,price), currency=COALESCE(?6,currency),
                              billing_cycle=COALESCE(?7,billing_cycle),
@@ -958,6 +1057,7 @@ impl Db {
                 n.auto_renew
             ],
         )?;
+        tx.commit()?;
         Ok(found > 0)
     }
 
@@ -1432,10 +1532,13 @@ impl Db {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let id = if t.id > 0 {
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE ping_task SET name=?2, target=?3, interval=?4 WHERE id=?1",
                 params![t.id, t.name, t.target, t.interval],
             )?;
+            if changed == 0 {
+                anyhow::bail!(MissingPingTask);
+            }
             t.id
         } else {
             // Same reasoning as a node: a probe's id carries in-memory state, and
@@ -1448,7 +1551,11 @@ impl Db {
             id
         };
         tx.execute("DELETE FROM ping_node WHERE task_id=?1", [id])?;
-        for node in &t.nodes {
+        let mut seen = std::collections::HashSet::with_capacity(t.nodes.len());
+        for &node in &t.nodes {
+            if !seen.insert(node) {
+                continue;
+            }
             // The foreign key is the check; naming the node turns SQLite's
             // "FOREIGN KEY constraint failed" into something the panel can show.
             tx.execute("INSERT INTO ping_node (task_id, node_id) VALUES (?1,?2)", params![id, node])
@@ -1928,8 +2035,9 @@ impl Db {
         // and the operator free to try again onto a database already replaced.
         let bookkeeping = || -> Result<()> {
             for (table, mark) in current {
-                let kept = Self::issued(&conn, table)?.max(mark);
-                if kept != mark {
+                let restored = Self::issued(&conn, table)?;
+                let kept = restored.max(mark);
+                if kept != restored {
                     conn.execute(
                         "INSERT INTO setting (key, value) VALUES (?1, ?2)
                          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -2028,7 +2136,11 @@ fn close_bucket(out: &mut Vec<serde_json::Value>, open: &mut Vec<(i64, Vec<i64>,
             // saturating rather than plain addition: two near-i64::MAX latencies
             // from a lying agent would wrap in release builds, which have overflow
             // checks off, and name a middle that is lower than both ends.
-            n => Some(answered[n / 2 - 1].saturating_add(answered[n / 2]) / 2),
+            n => {
+                let a = answered[n / 2 - 1];
+                let b = answered[n / 2];
+                Some(a + (b - a) / 2)
+            }
         };
         let mut row = serde_json::json!({"task_id": task, "ts": ts, "latency": middle});
         // Only when the bucket actually varied. At the hour and six-hour windows a
@@ -2471,8 +2583,11 @@ mod tests {
 
     fn node(db: &Db, reset_day: u32) -> i64 {
         let token = format!("token-{}", rand::random::<u32>());
-        db.create_node(&Node { name: "n".into(), traffic_reset_day: reset_day, ..Default::default() }, &token)
-            .unwrap()
+        db.create_node(
+            &Node { name: format!("n-{token}"), traffic_reset_day: reset_day, ..Default::default() },
+            &token,
+        )
+        .unwrap()
     }
 
     /// The country is derived from the address, so it must be dropped the moment
@@ -3221,5 +3336,56 @@ mod tests {
             direct.update(value);
             assert_eq!(buffered.finalize(), direct.finalize(), "a value of {} bytes", value.len());
         }
+    }
+
+    #[test]
+    fn restore_preserves_higher_id_watermark_from_live_db() {
+        let scratch = Scratch::new();
+        let db = Db::open(&scratch.0).unwrap();
+        let make = |name: &str| serde_json::from_value::<Node>(serde_json::json!({ "name": name })).unwrap();
+        let id1 = db.create_node(&make("a"), "t1").unwrap();
+        let copy = format!("{}.bak", scratch.0);
+        db.backup_into(&copy).unwrap();
+        let id2 = db.create_node(&make("b"), "t2").unwrap();
+        let id3 = db.create_node(&make("c"), "t3").unwrap();
+        assert_eq!((id1, id2, id3), (1, 2, 3));
+
+        db.restore_from(&copy).unwrap();
+        let _ = std::fs::remove_file(&copy);
+        let id4 = db.create_node(&make("after"), "t4").unwrap();
+        assert_eq!(id4, 4, "restoring an older backup must not reuse previously issued node IDs");
+    }
+
+    #[test]
+    fn save_ping_task_rejects_missing_id_and_deduplicates_nodes() {
+        let db = Db::open(":memory:").unwrap();
+        let make = |name: &str| serde_json::from_value::<Node>(serde_json::json!({ "name": name })).unwrap();
+        let n1 = db.create_node(&make("a"), "t1").unwrap();
+        let missing = db.save_ping_task(&PingTask {
+            id: 9999,
+            name: "ghost".into(),
+            target: "1.1.1.1:80".into(),
+            interval: 60,
+            nodes: vec![],
+        });
+        assert!(missing.unwrap_err().downcast_ref::<MissingPingTask>().is_some());
+
+        let tid = db
+            .save_ping_task(&PingTask {
+                id: 0,
+                name: "dup".into(),
+                target: "1.1.1.1:80".into(),
+                interval: 60,
+                nodes: vec![n1, n1],
+            })
+            .unwrap();
+        let tasks = db.ping_tasks().unwrap();
+        assert_eq!(tasks.iter().find(|t| t.id == tid).unwrap().nodes, vec![n1]);
+
+        // Overflow-safe midpoint on large latency values.
+        let mut out = Vec::new();
+        let mut open = vec![(1, vec![i64::MAX - 2, i64::MAX], 0)];
+        close_bucket(&mut out, &mut open, 100);
+        assert_eq!(out[0]["latency"].as_i64(), Some(i64::MAX - 1));
     }
 }

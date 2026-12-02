@@ -596,6 +596,10 @@ pub fn expiry_digest(app: &App, now: DateTime<Local>) -> Result<Option<Note>> {
         .nodes()?
         .into_iter()
         .filter_map(|n| {
+            // One-time purchases do not expire or renew.
+            if n.billing_cycle == "once" {
+                return None;
+            }
             let date = n.expires_at.as_deref()?.parse::<NaiveDate>().ok()?;
             (0..=days).contains(&(date - today).num_days()).then_some((date, n.name))
         })
@@ -620,11 +624,11 @@ pub fn expiry_digest(app: &App, now: DateTime<Local>) -> Result<Option<Note>> {
 fn batch(event: &'static str, mark: &str, what: &str, items: Vec<(&str, String)>) -> Option<Note> {
     let (title, message) = match items.as_slice() {
         [] => return None,
-        [(name, detail)] => (format!("{mark} {name} {what}"), truncate_chars(detail, MESSAGE_BYTES)),
+        [(name, detail)] => (format!("{mark} {name} {what}"), truncate_bytes(detail, MESSAGE_BYTES)),
         _ => {
-            // Both ceilings: the item count bounds the work, and the byte
-            // budget the rendered length -- names come from the operator, and
-            // twenty long ones cross the limit twenty short ones sit far from.
+            // Both ceilings: the item count bounds the work, and the UTF-8 byte
+            // budget bounds the rendered length for byte-limited endpoints
+            // (WeCom 2048 B, Telegram 4096 B).
             let mut lines: Vec<String> = Vec::new();
             let mut spent = 0usize;
             let mut listed = 0usize;
@@ -635,6 +639,10 @@ fn batch(event: &'static str, mark: &str, what: &str, items: Vec<(&str, String)>
                 let line = format!("{name} · {detail}");
                 // Plus one for the newline that joins it to the rest.
                 if spent + line.len() + 1 > MESSAGE_BYTES {
+                    if lines.is_empty() {
+                        lines.push(truncate_bytes(&line, MESSAGE_BYTES));
+                        listed = 1;
+                    }
                     break;
                 }
                 spent += line.len() + 1;
@@ -650,6 +658,25 @@ fn batch(event: &'static str, mark: &str, what: &str, items: Vec<(&str, String)>
     let node = items.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ");
     let node = truncate_chars(&node, NODE_CHARS);
     Some(Note { event, node, title, message, ..Default::default() })
+}
+
+/// Cuts `text` to at most `max_bytes` UTF-8 bytes on a character boundary,
+/// appending `'…'` (3 bytes) whenever truncated.
+fn truncate_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let budget = max_bytes.saturating_sub('…'.len_utf8());
+    let mut end = 0;
+    for (idx, ch) in text.char_indices() {
+        if idx + ch.len_utf8() > budget {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    let mut out = text[..end].to_owned();
+    out.push('…');
+    out
 }
 
 /// `text` cut to at most `max` characters, on a character boundary, with an
@@ -1184,6 +1211,18 @@ mod tests {
             let id = node(&app, name, false, 0);
             app.db.set_expiry(id, date).unwrap();
         }
+        // A one-time node with an expiry date must be excluded from expiry alerts.
+        let once_id = node(&app, "oneoff", false, 0);
+        app.db
+            .update_node(
+                once_id,
+                &NodePatch {
+                    billing_cycle: Some("once".into()),
+                    expires_at: Some(Some("2026-09-15".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert!(expiry_digest(&app, at(8)).unwrap().is_none(), "not before nine");
         assert!(expiry_digest(&app, at(9)).unwrap().is_none(), "no channel, and the day is not spent");
         with_channel(&app);
@@ -1191,5 +1230,16 @@ mod tests {
         assert_eq!(note.title, "⏳ 2 台节点即将到期");
         assert_eq!(note.message, "today · 2026-09-15 今天到期\nsoon · 2026-09-20 还剩 5 天");
         assert!(expiry_digest(&app, at(10)).unwrap().is_none(), "once per day");
+
+        // UTF-8 byte budget keeps multi-byte CJK messages strictly within MESSAGE_BYTES.
+        let long_cjk = "测".repeat(1200);
+        let cut = truncate_bytes(&long_cjk, MESSAGE_BYTES);
+        assert!(cut.len() <= MESSAGE_BYTES && cut.ends_with('…'));
+        let single =
+            batch("expiry", "⏳", "即将到期", vec![("a", long_cjk.clone()), ("b", "x".into())]).unwrap();
+        assert!(
+            !single.message.starts_with("……另外"),
+            "oversized first line is truncated rather than dropped"
+        );
     }
 }
