@@ -21,11 +21,11 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use collect::Collector;
 
 /// The generation this build belongs to, named for deep-space probes in launch
-/// order -- pio (Pioneer), voy (Voyager), cas (Cassini), new (New Horizons) --
-/// each flown farther than the last. Reported to the hub in every hello and
+/// order -- pio (Pioneer), voy (Voyager), cas (Cassini), new (New Horizons), jun (Juno).
+/// Reported to the hub in every hello and
 /// shown to the operator, never compared programmatically; the Cargo package
 /// version stays numeric because the toolchain requires semver.
-pub const CODENAME: &str = "new";
+pub const CODENAME: &str = "jun";
 
 struct Args {
     server: String,
@@ -426,13 +426,20 @@ fn respawn_ping_tasks(
         }
         keep
     });
-    for task in wanted {
+    // Spread the first round across at most one second. Incremental pushes
+    // retain running timers, so the DNS queue still has to handle coincidences.
+    let count = wanted.len();
+    for (index, task) in wanted.into_iter().enumerate() {
         if running.iter().any(|(t, _)| t.id == task.id) {
             continue;
         }
         let (tx, spawned) = (tx.clone(), task.clone());
         let handle = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(spawned.interval.clamp(5, 3600)));
+            let offset = Duration::from_millis((1000 * index / count) as u64);
+            let mut ticker = tokio::time::interval_at(
+                Instant::now() + offset,
+                Duration::from_secs(spawned.interval.clamp(5, 3600)),
+            );
             // As with the report ticker, missed ticks must not fire back to
             // back: the default burst behaviour would turn one stalled
             // resolution into a rapid series of connects.
@@ -451,6 +458,11 @@ fn respawn_ping_tasks(
                             spawned.target,
                             HANDSHAKE_DEADLINE.as_millis()
                         );
+                    }
+                    let missed =
+                        notify("ping.result", serde_json::json!({"task_id":spawned.id,"skipped":true}));
+                    if tx.send(missed).await.is_err() {
+                        return;
                     }
                     continue;
                 };
@@ -496,19 +508,15 @@ const MAX_PING_ADDRS: usize = 3;
 /// The name is resolved before the clock starts: `TcpStream::connect` on a
 /// hostname resolves first and connects second, which would fold resolver
 /// latency into every sample. glibc caches nothing, so this happens each round.
-///
-/// ponytail: the `None` arm has no runtime reproduction; forcing it would
-/// require either a genuinely overrunning resolver or a test-only deadline
-/// parameter. The assertions below spell `Some(-1)`, so collapsing the two
-/// answers back into one `i32` fails to compile.
-/// Bounds concurrent `getaddrinfo` threads under a wedged resolver so dropped
-/// `lookup_host` futures cannot grow the blocking pool past `MemoryMax=64M`.
-static DNS_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
-
 async fn tcp_ping(target: &str) -> Option<i32> {
-    let Ok(permit) = DNS_GATE.try_acquire() else {
-        return None;
-    };
+    if let Ok(addr) = target.parse::<std::net::SocketAddr>() {
+        return Some(handshake(std::iter::once(addr)).await);
+    }
+    // Waiting in the FIFO queue and resolving share one deadline. A slow
+    // resolver retains its permit until the blocking job actually terminates.
+    static DNS_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+    let deadline = Instant::now() + HANDSHAKE_DEADLINE;
+    let permit = tokio::time::timeout_at(deadline, DNS_GATE.acquire()).await.ok()?.ok()?;
     // Keep the permit attached to the lookup task so a timed-out `getaddrinfo`
     // continues holding its slot until the kernel actually returns.
     let target = target.to_owned();
@@ -516,7 +524,7 @@ async fn tcp_ping(target: &str) -> Option<i32> {
         let _permit = permit;
         tokio::net::lookup_host(target).await
     });
-    let Ok(Ok(resolved)) = tokio::time::timeout(HANDSHAKE_DEADLINE, lookup).await else {
+    let Ok(Ok(resolved)) = tokio::time::timeout_at(deadline, lookup).await else {
         return None;
     };
     // A resolution error is an unreachable target, which is what -1 reports.
@@ -783,6 +791,31 @@ mod tests {
                 HUB_SILENCE.max(last_frame.elapsed()),
                 "{spent}s in, the budget must not push the deadline out"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_round_records_all_64_results() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tasks =
+            (0..64).map(|id| PingTask { id, interval: 5, target: format!("127.0.0.1:{port}") }).collect();
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut running = Vec::new();
+        respawn_ping_tasks(&mut running, tasks, &tx);
+        let mut seen = std::collections::HashSet::new();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while seen.len() < 64 {
+                let msg = rx.recv().await.unwrap();
+                let v: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                assert!(v["params"]["latency_ms"].as_i64().unwrap() >= 0);
+                assert!(seen.insert(v["params"]["task_id"].as_i64().unwrap()));
+            }
+        })
+        .await
+        .unwrap();
+        for (_, task) in running {
+            task.abort();
         }
     }
 

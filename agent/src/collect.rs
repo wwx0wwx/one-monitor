@@ -130,8 +130,10 @@ pub struct Metrics {
     pub disk_used: u64,
     /// Kernel lifetime byte counters. The hub accumulates these; the agent
     /// stores nothing and does not attempt to survive a reboot.
-    pub net_rx_total: u64,
-    pub net_tx_total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_rx_total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_tx_total: Option<u64>,
     pub net_rx: u64,
     pub net_tx: u64,
     pub tcp: u32,
@@ -268,8 +270,9 @@ impl Collector {
         let (mem_total, mem_used) = mem_used(&mem);
         let (swap_total, swap_used) = swap_used(&mem);
         let (disk_total, disk_used) = self.disk.figures(real_mount_points()).await;
-        let (rx_total, tx_total) = net_totals();
-        let (rx, tx) = self.net_rate(rx_total, tx_total, Instant::now());
+        let totals = parse_net_dev(&read_text("/proc/net/dev"));
+        let (rx, tx) = self.sample_rate(totals, Instant::now());
+        let (rx_total, tx_total) = totals.unzip();
         let (tcp, udp) = conn_counts();
 
         Metrics {
@@ -302,6 +305,10 @@ impl Collector {
         let pct = self.prev_cpu.map_or(0.0, |prev| busy_percent(prev, now));
         self.prev_cpu = Some(now);
         pct
+    }
+
+    fn sample_rate(&mut self, totals: Option<(u64, u64)>, now: Instant) -> (u64, u64) {
+        totals.map_or((0, 0), |(rx, tx)| self.net_rate(rx, tx, now))
     }
 
     fn net_rate(&mut self, rx: u64, tx: u64, now: Instant) -> (u64, u64) {
@@ -501,32 +508,23 @@ fn addresses() -> (String, String) {
 }
 
 /// Sums the kernel's lifetime byte counters, one count per byte on the wire.
-fn net_totals() -> (u64, u64) {
-    parse_net_dev(&read_text("/proc/net/dev"))
-}
-
-fn parse_net_dev(text: &str) -> (u64, u64) {
-    let mut rx = 0u64;
-    let mut tx = 0u64;
-    for line in text.lines().skip(2) {
-        let Some((name, rest)) = line.split_once(':') else { continue };
-        let name = name.trim();
-        if skip_iface(name) || is_stacked(name) {
+/// A partial reading must not reset either the local or the hub baseline.
+fn parse_net_dev(text: &str) -> Option<(u64, u64)> {
+    let mut totals = None;
+    for line in text.lines().skip(2).filter(|l| !l.trim().is_empty()) {
+        let (name, rest) = line.split_once(':')?;
+        if skip_iface(name.trim()) || is_stacked(name.trim()) {
             continue;
         }
-        // As in `parse_cpu_jiffies`: a field that fails to parse fails the
-        // line, rather than shifting rx bytes and tx bytes into each other's
-        // columns.
-        let Some(f) = rest.split_whitespace().map(|v| v.parse::<u64>().ok()).collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
-        if f.len() >= 9 {
-            rx = rx.saturating_add(f[0]);
-            tx = tx.saturating_add(f[8]);
+        let f = rest.split_whitespace().map(|v| v.parse::<u64>().ok()).collect::<Option<Vec<_>>>()?;
+        if f.len() < 16 {
+            return None;
         }
+        let (rx, tx) = totals.get_or_insert((0u64, 0u64));
+        *rx = rx.saturating_add(f[0]);
+        *tx = tx.saturating_add(f[8]);
     }
-    (rx, tx)
+    totals
 }
 
 fn skip_iface(name: &str) -> bool {
@@ -886,13 +884,21 @@ mod tests {
                 vmbr0: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n\
              eth0.100: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n\
               vlan100: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n";
-        assert_eq!(parse_net_dev(dev), (1000, 2000));
+        assert_eq!(parse_net_dev(dev), Some((1000, 2000)));
     }
 
-    /// A malformed field skips its own interface rather than shifting every
-    /// later column one place left -- with the shift, tx would read the value
-    /// of the errs column beside it and the lifetime total would climb by
-    /// numbers that belong to no counter.
+    #[test]
+    fn a_read_failure_does_not_change_the_baseline() {
+        let mut c = Collector::new();
+        let t = Instant::now();
+        let base = 100u64 << 30;
+        c.sample_rate(Some((base, base)), t);
+        assert_eq!(c.sample_rate(parse_net_dev(""), t + Duration::from_secs(1)), (0, 0));
+        assert_eq!(c.sample_rate(Some((base + 2, base + 4)), t + Duration::from_secs(2)), (1, 2));
+        let msg = serde_json::to_value(Metrics::default()).unwrap();
+        assert!(msg.get("net_rx_total").is_none() && msg.get("net_tx_total").is_none());
+    }
+
     #[test]
     fn a_malformed_net_dev_line_counts_nothing_rather_than_the_wrong_columns() {
         let head = "Inter-|   Receive\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n";
@@ -900,8 +906,8 @@ mod tests {
         let bad = "  eth1: 1000 x 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n";
         assert_eq!(
             parse_net_dev(&format!("{head}{good}{bad}")),
-            (1000, 2000),
-            "only the well-formed line counts"
+            None,
+            "a partial total would double count the recovered interface"
         );
     }
 
@@ -1043,11 +1049,11 @@ mod tests {
         let file = Scratch::new(&net);
         assert_eq!(
             parse_net_dev(&fs::read_to_string(&file.0).unwrap_or_default()),
-            (0, 0),
+            None,
             "read strictly, there is no text"
         );
         // The oddly named one is an interface like the others: its bytes count.
-        assert_eq!(parse_net_dev(&file.text()), (10_300, 11_400));
+        assert_eq!(parse_net_dev(&file.text()), Some((10_300, 11_400)));
 
         let mut mounts = b"/dev/vda1 / ext4 rw 0 0\n".to_vec();
         mounts.extend_from_slice(b"/dev/vdb1 /mnt/data\xff xfs rw 0 0\n");
@@ -1160,7 +1166,7 @@ mod crosscheck {
         println!("mem  used={:.2}G total={:.2}G", gib(m.mem_used), gib(m.mem_total));
         println!("disk used={:.2}G total={:.2}G", gib(m.disk_used), gib(m.disk_total));
         println!("swap used={:.2}G total={:.2}G", gib(m.swap_used), gib(m.swap_total));
-        println!("net  rx_total={} tx_total={}", m.net_rx_total, m.net_tx_total);
+        println!("net  rx_total={:?} tx_total={:?}", m.net_rx_total, m.net_tx_total);
 
         const TOLERANCE: u64 = 64 * 1024 * 1024;
         let close = |ours: u64, theirs: u64, what: &str| {

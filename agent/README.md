@@ -59,6 +59,14 @@ monitor-agent --server https://your-hub --token <token>
 
 协议说明见 [hub 源码](https://github.com/wwx0wwx/one-monitor/tree/main/hub)。
 
+## 延迟检测与缺测
+
+后台为每台服务器最多分配 64 个任务，间隔 5–3600 秒。目标填写域名或数字地址和端口，例如 `127.0.0.1:443`、`[::1]:443`。探测从安装 agent 的机器发起，测量 TCP 建连耗时，不包括 DNS。只填写获准监控的服务。
+
+从 `jun` 起，首次探测在一秒内错开。数字地址不占 DNS 解析队列，域名解析并发上限 16。排队和解析合计超过 900 毫秒时单独报告未执行。解析明确失败或最多三个候选地址均无法连接算失败，每个候选最多等待 900 毫秒。hub v1.7.0 将未执行次数单列，失败率只以实测次数为分母。离线期间没有上报的轮次不在统计内。
+
+网卡计数器不可读或不完整时，本轮省略两个累计值，保留上次基线。下一次成功时按实际经过时间计算速率。此时其他资源仍正常上报，瞬时网速暂显示零。
+
 ## 构建
 
 需要 Rust stable。
@@ -69,7 +77,7 @@ cargo test
 cargo clippy --all-targets
 ```
 
-发布产物为 x86_64 与 aarch64 的 musl 静态链接二进制。agent 按代号发布（`pio` → `voy` → `cas` → `new`）：
+发布产物为 x86_64 与 aarch64 的 musl 静态链接二进制。agent 按代号发布（`pio` → `voy` → `cas` → `new` → `jun`）：
 推送对应代号的 tag，由 `.github/workflows/release-agent.yml` 构建并发布，hub 侧再把 `AGENT_TAG` 与
 `hub/agent.pin` 指向新代号。详见仓库根目录 README 的「tag 纪律」。
 

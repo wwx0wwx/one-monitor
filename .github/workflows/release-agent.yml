@@ -1,13 +1,13 @@
 name: release-agent
 
 # The codename series the agent versions by -- pio (Pioneer), voy (Voyager),
-# cas (Cassini), new (New Horizons) -- is this workflow's lane in the
+# cas (Cassini), new (New Horizons), jun (Juno) -- is this workflow's lane in the
 # repository's release list; numbered v* tags belong to the hub. One codename
 # per release, issued in launch order; AGENT_TAG in hub/src/main.rs moves in
 # the same change that cuts one.
 on:
   push:
-    tags: ["pio", "voy", "cas", "new"]
+    tags: ["pio", "voy", "cas", "new", "jun"]
   workflow_dispatch:
 
 permissions:
