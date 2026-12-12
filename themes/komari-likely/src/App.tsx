@@ -9,6 +9,7 @@ import { BackgroundLayer, ThemeSettingsButton } from "@/components/ThemeSettings
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { api, useNodes, type Node } from "@/lib/api"
+import { CONTINENT_ORDER, continentOf, type ContinentKey } from "@/lib/continents"
 import { DisplayContext, parseThemeSettings } from "@/lib/display"
 import { appliedFilter } from "@/lib/filter"
 import { daysUntil } from "@/lib/format"
@@ -232,16 +233,17 @@ export default function App() {
   })
   // Red once any machine has slipped past: the worse fact wins the colour.
   const expired = expiring.some((n) => (daysUntil(n.expires_at) ?? 0) < 0)
-  // Regions file themselves: every country code on the page becomes a filter of
-  // its own, deduped against the operator's own groups; unlocated nodes get an
-  // explicit 「未定位」 entry so region counts always sum to the fleet total.
-  const knownRegions = [...new Set(sorted.map((n) => n.country).filter(Boolean))]
-    .filter((r) => !groups.includes(r))
-    .sort()
+  // Continents file themselves: every country on the page folds into one of
+  // the seven, deduped against the operator's own groups; unlocated nodes get
+  // an explicit 「未定位」 entry so continent counts always sum to the fleet
+  // total.
+  const knownRegions = [...new Set(sorted.map((n) => continentOf(n.country)))]
+    .filter((r): r is ContinentKey => r !== "" && !groups.includes(r))
+    .sort((a, b) => CONTINENT_ORDER.indexOf(a) - CONTINENT_ORDER.indexOf(b))
   const hasUnknownRegion = sorted.some((n) => !n.country)
   const regions = hasUnknownRegion ? [...knownRegions, UNKNOWN_REGION] : knownRegions
   const matchesRegion = (n: Node, region: string) =>
-    region === UNKNOWN_REGION ? !n.country : n.country === region
+    region === UNKNOWN_REGION ? !n.country : continentOf(n.country) === region
   const count = (name: string) =>
     sorted.filter((n) =>
       name === EXPIRING

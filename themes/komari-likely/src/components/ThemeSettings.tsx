@@ -427,7 +427,7 @@ export function ThemeSettingsButton({ settings, raw, onSave }: {
                 onChange={(on) => save({ expiring_group: on ? "on" : "off" })}
               />
               <Toggle
-                label="区域分组"
+                label="洲分组"
                 checked={display.region}
                 onChange={(on) => save({ region_group: on ? "on" : "off" })}
               />

@@ -82,7 +82,7 @@ agent 装在节点的 `/opt/monitor/monitor-agent`，token 写在 0600 的 `/opt
 （以 [Releases](https://github.com/wwx0wwx/one-monitor/releases) 里 `theme-komari-likely-v*` 的最新 tag 为准）：
 
 ```text
-https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.2.10/theme.tar.gz
+https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.2.14/theme.tar.gz
 ```
 
 也可以纯命令行（CI / AI 助手场景），依次执行；最后两条是收尾，`cj` 里是一段有效的登录会话，等同于一枚密码：
@@ -91,7 +91,7 @@ https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.
 curl -s -c cj -H 'content-type: application/json' \
   -d '{"password":"<管理员密码>"}' https://hub.example.com/api/auth/login
 curl -fSL -o theme.tar.gz \
-  https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.2.10/theme.tar.gz
+  https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.2.14/theme.tar.gz
 size=$(stat -c%s theme.tar.gz)
 curl -s -b cj -X POST --data-binary @theme.tar.gz \
   "https://hub.example.com/api/themes?offset=0&total=$size"
