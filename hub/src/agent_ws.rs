@@ -52,11 +52,8 @@ pub struct Agent {
     /// Wall-clock minute this session has already accounted for. A history row
     /// is written when a report arrives past it.
     pub last_minute: i64,
-    /// `(monotonic instant, total_rx, total_tx)` as of the last history row, so
-    /// the next one carries the average rate over the interval. Without it a row
-    /// would hold a single instantaneous reading -- a 1-in-60 sample of the
-    /// minute it describes. See [`report`].
-    ///
+    /// Start of this sampling interval and the actual bytes observed since
+    /// then. Corrections to the billing totals never enter these counters.
     /// An `Instant` rather than the wall clock the stamp comes from, because this
     /// is a duration. NTP stepping the clock backwards -- a fresh boot correcting
     /// itself, a restored snapshot -- makes a wall-clock difference negative, and
@@ -173,6 +170,25 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ").filter(|t| !t.is_empty())
 }
 
+struct OnlineSession<'a> {
+    app: &'a App,
+    node_id: i64,
+    session: u64,
+}
+
+impl Drop for OnlineSession<'_> {
+    fn drop(&mut self) {
+        if release(self.app, self.node_id, self.session) {
+            info!("node {} went offline", self.node_id);
+        }
+    }
+}
+
+async fn write(socket: &mut WebSocket, message: Message) -> Result<()> {
+    tokio::time::timeout(HEARTBEAT, socket.send(message)).await??;
+    Ok(())
+}
+
 async fn serve(app: Shared, node_id: i64, ip: String, mut socket: WebSocket) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<String>(16);
     let session = SESSION.fetch_add(1, Ordering::Relaxed);
@@ -180,19 +196,20 @@ async fn serve(app: Shared, node_id: i64, ip: String, mut socket: WebSocket) -> 
     // otherwise for a whole interval would describe the hub's bookkeeping rather
     // than the machine.
     app.agents.write().unwrap_or_else(|e| e.into_inner()).insert(node_id, Agent::new(session, tx));
+    let _online = OnlineSession { app: &app, node_id, session };
     info!("node {node_id} connected from {ip}");
 
     // Send the probe list before the first report arrives.
-    let _ = socket.send(Message::Text(ping_tasks_message(&app, node_id).into())).await;
+    write(&mut socket, Message::Text(ping_tasks_message(&app, node_id).into())).await?;
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     heartbeat.tick().await; // The first tick completes immediately.
     let mut last_frame = Instant::now();
 
-    let outcome = loop {
+    loop {
         tokio::select! {
             outbound = rx.recv() => match outbound {
-                Some(text) => socket.send(Message::Text(text.into())).await?,
+                Some(text) => write(&mut socket, Message::Text(text.into())).await?,
                 None => break Ok(()),
             },
             // A machine that leaves the network without closing its socket would
@@ -205,7 +222,7 @@ async fn serve(app: Shared, node_id: i64, ip: String, mut socket: WebSocket) -> 
                 if quiet > SILENCE {
                     break Err(anyhow::anyhow!("silent for {}s", quiet.as_secs()));
                 }
-                socket.send(Message::Ping(Vec::new().into())).await?;
+                write(&mut socket, Message::Ping(Vec::new().into())).await?;
             }
             inbound = socket.recv() => {
                 last_frame = Instant::now();
@@ -227,12 +244,7 @@ async fn serve(app: Shared, node_id: i64, ip: String, mut socket: WebSocket) -> 
                 }
             }
         }
-    };
-
-    if release(&app, node_id, session) {
-        info!("node {node_id} went offline");
     }
-    outcome
 }
 
 /// Drops a node's connection state, but only while `session` is still the one
@@ -282,7 +294,11 @@ fn dispatch(app: &App, node_id: i64, session: u64, ip: &str, text: &str) -> Resu
             // every negative latency as a lost packet, so defaulting here would
             // render a malformed frame as an outage. The accumulator follows the
             // same rule for a counter it cannot read.
-            let latency = rpc.params.get("latency_ms").and_then(|v| v.as_i64());
+            let latency = if rpc.params.get("skipped").and_then(|v| v.as_bool()) == Some(true) {
+                Some(crate::db::SKIPPED_PROBE)
+            } else {
+                rpc.params.get("latency_ms").and_then(|v| v.as_i64()).map(|ms| ms.max(-1))
+            };
             if let (true, Some(latency)) = (task_id > 0, latency) {
                 app.db.insert_ping(node_id, task_id, Utc::now().timestamp(), latency)?;
             }
@@ -464,6 +480,13 @@ fn report(app: &App, node_id: i64, session: u64, mut metrics: serde_json::Value)
     entry.metrics = metrics.clone();
     entry.last_seen = now;
     entry.minute.add(&metrics);
+    if let Some((_, rx, tx)) = &mut entry.mark {
+        *rx = rx.saturating_add(traffic.observed.0);
+        *tx = tx.saturating_add(traffic.observed.1);
+    } else {
+        // The first delta can include time spent disconnected.
+        entry.mark = Some((tick, 0, 0));
+    }
 
     // The stored row summarises the interval since the previous row rather than
     // the instant it is stamped with: the network rate from the totals this hub
@@ -473,20 +496,16 @@ fn report(app: &App, node_id: i64, session: u64, mut metrics: serde_json::Value)
     let row = store.then(|| {
         let mut row = metrics.clone();
         entry.minute.write_into(&mut row);
-        if let (Some((since, rx0, tx0)), Some(obj)) = (entry.mark, row.as_object_mut()) {
+        if let (Some((since, rx, tx)), Some(obj)) = (entry.mark, row.as_object_mut()) {
             let elapsed = tick.saturating_duration_since(since).as_secs().max(1) as i64;
-            obj.insert("net_rx".into(), json!((traffic.total_rx - rx0).max(0) / elapsed));
-            obj.insert("net_tx".into(), json!((traffic.total_tx - tx0).max(0) / elapsed));
+            obj.insert("net_rx".into(), json!(rx / elapsed));
+            obj.insert("net_tx".into(), json!(tx / elapsed));
         }
         entry.last_minute = minute;
-        entry.mark = Some((tick, traffic.total_rx, traffic.total_tx));
+        entry.mark = Some((tick, 0, 0));
         entry.minute = Minute::default();
         row
     });
-    // A session that has just started measures the next row's rate from its own
-    // first report; without a mark the row would carry the agent's instantaneous
-    // reading rather than the average over the interval.
-    entry.mark.get_or_insert((tick, traffic.total_rx, traffic.total_tx));
     drop(agents);
 
     if let Some(row) = &row {
@@ -548,6 +567,42 @@ mod tests {
         let (tx, rx) = mpsc::channel(4);
         app.agents.write().unwrap().insert(id, Agent::new(1, tx));
         (id, rx)
+    }
+
+    #[test]
+    fn session_guard_cleans_up_errors_but_preserves_a_replacement() {
+        let app = app();
+        let (id, _held) = connect(&app);
+        let fail = |session| -> Result<()> {
+            let _guard = OnlineSession { app: &app, node_id: id, session };
+            anyhow::bail!("simulated write failure")
+        };
+        assert!(fail(0).is_err());
+        assert!(current(&app, id, 1));
+        assert!(fail(1).is_err());
+        assert!(!current(&app, id, 1));
+    }
+
+    #[test]
+    fn history_ignores_manual_corrections_in_both_directions() {
+        let app = app();
+        let (id, _held) = connect(&app);
+        let sample = |rx| dispatch(&app, id, 1, "ip", &report_json("b", rx, 0)).unwrap();
+        sample(1000);
+        for (i, amount) in [60i64 << 30, 0].into_iter().enumerate() {
+            sample(1000 + 120 * i as i64 + 60);
+            app.db
+                .set_traffic(id, &crate::db::TrafficPatch { total_rx: Some(amount), ..Default::default() })
+                .unwrap();
+            {
+                let mut agents = app.agents.write().unwrap();
+                let entry = agents.get_mut(&id).unwrap();
+                entry.last_minute -= 1;
+                entry.mark.as_mut().unwrap().0 = Instant::now() - Duration::from_secs(60);
+            }
+            sample(1000 + 120 * (i as i64 + 1));
+            assert_eq!(app.db.metrics(id, 0, 60).unwrap().last().unwrap()["net_rx"], 2);
+        }
     }
 
     fn report_json(boot: &str, rx: i64, tx: i64) -> String {

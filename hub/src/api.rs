@@ -295,9 +295,9 @@ pub async fn metrics(
         // only one that can be accurate, since the denominators it divides by are
         // gone by the time the rows are built. Additive, so a theme unaware of it
         // continues to work.
-        let (ping, loss) =
-            if want_ping { app.db.ping_records(id, since, step)? } else { (vec![], json!({})) };
-        anyhow::Ok(json!({"metrics": metrics, "ping": ping, "probes": probes, "loss": loss}))
+        let (ping, loss, stats) =
+            if want_ping { app.db.ping_records(id, since, step)? } else { (vec![], json!({}), Default::default()) };
+        anyhow::Ok(json!({"metrics": metrics, "ping": ping, "probes": probes, "loss": loss, "stats":stats,"step":step}))
     })
     .await;
     match built.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r) {
@@ -2727,7 +2727,7 @@ mod tests {
             let step = sample_step(hours, None);
             let since = now - hours * 3_600;
             let metrics = app.db.metrics(id, since, step).unwrap();
-            let (ping, _) = app.db.ping_records(id, since, step).unwrap();
+            let (ping, _, _) = app.db.ping_records(id, since, step).unwrap();
             // Against the budget itself rather than whatever the step produced:
             // derived from the step, this would only demonstrate that division
             // works. One bucket of slack, as the window rarely divides evenly.
@@ -2800,7 +2800,7 @@ mod tests {
 
         // Keyed by task rather than index: the rows share a timestamp, so
         // `ORDER BY ts` leaves their order to SQLite.
-        let (rows, window_loss) = app.db.ping_records(id, base, 120).unwrap();
+        let (rows, window_loss, _) = app.db.ping_records(id, base, 120).unwrap();
         let probe = |task: i64| {
             rows.iter().find(|r| r["task_id"] == task).unwrap_or_else(|| panic!("no probe {task}"))
         };
@@ -2828,7 +2828,7 @@ mod tests {
         for i in 0..180 {
             app.db.insert_ping(wide, wide_probe, wide_base + i, if i == 0 { -1 } else { 20 }).unwrap();
         }
-        let (rows, _) = app.db.ping_records(wide, wide_base, 180).unwrap();
+        let (rows, _, _) = app.db.ping_records(wide, wide_base, 180).unwrap();
         assert_eq!(rows.len(), 1, "the fixture has to be one bucket for this to mean anything");
         let row = &rows[0];
         assert_eq!(row["loss"], 1, "a bucket that lost one of 180 has not lost none");
@@ -2877,7 +2877,7 @@ mod tests {
         }
         app.db.insert_ping(id, probe, base + 60, -1).unwrap();
 
-        let (rows, loss) = app.db.ping_records(id, base, 60).unwrap();
+        let (rows, loss, _) = app.db.ping_records(id, base, 60).unwrap();
         let per_bucket: Vec<i64> = rows.iter().map(|r| r["loss"].as_i64().unwrap_or(0)).collect();
         assert_eq!(per_bucket, vec![0, 100], "the buckets are right about themselves");
 

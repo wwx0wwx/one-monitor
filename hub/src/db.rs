@@ -138,7 +138,9 @@ CREATE TABLE IF NOT EXISTS ping_task (
   id       INTEGER PRIMARY KEY,
   name     TEXT    NOT NULL,
   target   TEXT    NOT NULL,
-  interval INTEGER NOT NULL DEFAULT 60
+  interval INTEGER NOT NULL DEFAULT 60,
+  retired_at INTEGER NOT NULL DEFAULT 0,
+  successor INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS ping_node (
@@ -170,7 +172,7 @@ CREATE TABLE IF NOT EXISTS session (
 /// Schema revision this build expects, stamped into `PRAGMA user_version`.
 /// Increment it and add a `migrate_to_N` when the schema changes under a
 /// database already in service.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// The earlier of two timestamps, either of which may stand for no row at all.
 fn earliest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
@@ -321,6 +323,10 @@ fn migrate(conn: &Connection, from: i64) -> Result<()> {
     }
     if from < 7 {
         migrate_to_7(conn)?;
+    }
+    if from < 8 {
+        add_column(conn, "ping_task", "retired_at INTEGER NOT NULL DEFAULT 0")?;
+        add_column(conn, "ping_task", "successor INTEGER NOT NULL DEFAULT 0")?;
     }
     conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     Ok(())
@@ -642,6 +648,8 @@ fn one() -> u32 {
 
 #[derive(Serialize, Debug, Clone, Default)]
 pub struct Traffic {
+    #[serde(skip)]
+    pub observed: (i64, i64),
     pub total_rx: i64,
     pub total_tx: i64,
     pub month_rx: i64,
@@ -662,6 +670,20 @@ pub struct PingTask {
     #[serde(default)]
     pub nodes: Vec<i64>,
 }
+
+/// A scheduled but unmeasured round, separate from an attempted connection.
+pub const SKIPPED_PROBE: i64 = -2;
+
+#[derive(Default, Serialize)]
+pub struct ProbeStats {
+    pub planned: i64,
+    pub measured: i64,
+    pub failed: i64,
+    pub skipped: i64,
+    pub sum_ms: f64,
+}
+
+type PingHistory = (Vec<serde_json::Value>, serde_json::Value, HashMap<i64, ProbeStats>);
 
 /// Restricts the database to its owner.
 ///
@@ -754,10 +776,10 @@ impl Db {
         let fresh = conn
             .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table'", [], |r| r.get::<_, i64>(0))?
             == 0;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        anyhow::ensure!(version <= SCHEMA_VERSION, "database schema {version} is newer than this hub");
         conn.execute_batch(SCHEMA)?;
         restrict(path);
-
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         migrate(&conn, if fresh { SCHEMA_VERSION } else { version })?;
         // The retention window was one setting until it split in two. Both
         // halves start from the old value so an upgrade keeps the window the
@@ -1205,6 +1227,7 @@ impl Db {
             Ok((
                 r.get::<_, i64>(0)?,
                 Traffic {
+                    observed: (0, 0),
                     total_rx: r.get(1)?,
                     total_tx: r.get(2)?,
                     month_rx,
@@ -1333,7 +1356,16 @@ impl Db {
                 today
             ])?;
         }
-        Ok(Traffic { total_rx, total_tx, month_rx, month_tx, month_start: period, day_rx, day_tx })
+        Ok(Traffic {
+            observed: (d_rx, d_tx),
+            total_rx,
+            total_tx,
+            month_rx,
+            month_tx,
+            month_start: period,
+            day_rx,
+            day_tx,
+        })
     }
 
     /// Allows the panel to correct a total, for example after moving a node to
@@ -1482,6 +1514,7 @@ impl Db {
             removed += metric.execute(params![id, cut_metrics])?;
             removed += ping.execute(params![id, cut_ping])?;
         }
+        conn.execute("DELETE FROM ping_task WHERE retired_at>0 AND retired_at<?1", [cut_ping])?;
         Ok(removed)
     }
 
@@ -1489,7 +1522,8 @@ impl Db {
 
     pub fn ping_tasks(&self) -> Result<Vec<PingTask>> {
         let conn = self.read();
-        let mut stmt = conn.prepare("SELECT id, name, target, interval FROM ping_task ORDER BY id")?;
+        let mut stmt =
+            conn.prepare("SELECT id, name, target, interval FROM ping_task WHERE retired_at=0 ORDER BY id")?;
         let tasks: Vec<PingTask> = stmt
             .query_map([], |r| {
                 Ok(PingTask {
@@ -1531,23 +1565,40 @@ impl Db {
     pub fn save_ping_task(&self, t: &PingTask) -> Result<i64> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let id = if t.id > 0 {
-            let changed = tx.execute(
-                "UPDATE ping_task SET name=?2, target=?3, interval=?4 WHERE id=?1",
-                params![t.id, t.name, t.target, t.interval],
+        let retarget = if t.id > 0 {
+            let before: Option<String> = tx
+                .query_row("SELECT target FROM ping_task WHERE id=?1 AND retired_at=0", [t.id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            before.ok_or(MissingPingTask)? != t.target
+        } else {
+            false
+        };
+        let id = if t.id > 0 && !retarget {
+            tx.execute(
+                "UPDATE ping_task SET name=?2, interval=?3 WHERE id=?1",
+                params![t.id, t.name, t.interval],
             )?;
-            if changed == 0 {
-                anyhow::bail!(MissingPingTask);
-            }
             t.id
         } else {
-            // Same reasoning as a node: a probe's id carries in-memory state, and
-            // must not be one a deleted probe wore.
             let id = Self::next_id(&tx, "ping_task")?;
             tx.execute(
                 "INSERT INTO ping_task (id, name, target, interval) VALUES (?1,?2,?3,?4)",
                 params![id, t.name, t.target, t.interval],
             )?;
+            if retarget {
+                // Old samples and late reports keep their original identity.
+                // Every previous generation points directly at the current one.
+                tx.execute(
+                    "UPDATE ping_task SET retired_at=?1 WHERE id=?2",
+                    params![Utc::now().timestamp(), t.id],
+                )?;
+                tx.execute(
+                    "UPDATE ping_task SET successor=?1 WHERE id=?2 OR successor=?2",
+                    params![id, t.id],
+                )?;
+            }
             id
         };
         tx.execute("DELETE FROM ping_node WHERE task_id=?1", [id])?;
@@ -1561,6 +1612,12 @@ impl Db {
             tx.execute("INSERT INTO ping_node (task_id, node_id) VALUES (?1,?2)", params![id, node])
                 .with_context(|| format!("服务器 {node} 不存在"))?;
         }
+        // Removing a node also withdraws its historical labels and series.
+        tx.execute(
+            "DELETE FROM ping_node WHERE task_id IN (SELECT id FROM ping_task WHERE successor=?1)
+            AND node_id NOT IN (SELECT node_id FROM ping_node WHERE task_id=?1)",
+            [id],
+        )?;
         // Queried from the table after the rows are in rather than counted from
         // the request: an update replaces this task's own assignments, so
         // arithmetic on the way in would have to subtract them again. The
@@ -1568,7 +1625,7 @@ impl Db {
         // back.
         let crowded: Option<i64> = tx
             .query_row(
-                "SELECT node_id FROM ping_node GROUP BY node_id HAVING COUNT(*) > ?1 LIMIT 1",
+                "SELECT node_id FROM ping_node JOIN ping_task ON id=task_id WHERE retired_at=0 GROUP BY node_id HAVING COUNT(*) > ?1 LIMIT 1",
                 [Self::MAX_PROBES_PER_NODE],
                 |r| r.get(0),
             )
@@ -1592,7 +1649,8 @@ impl Db {
     /// the new list to the agents.
     pub fn assign_node_to_all_ping_tasks(&self, node_id: i64) -> Result<()> {
         let conn = self.conn();
-        let tasks: i64 = conn.query_row("SELECT COUNT(*) FROM ping_task", [], |r| r.get(0))?;
+        let tasks: i64 =
+            conn.query_row("SELECT COUNT(*) FROM ping_task WHERE retired_at=0", [], |r| r.get(0))?;
         if tasks > Self::MAX_PROBES_PER_NODE {
             anyhow::bail!(
                 "已有 {tasks} 个探测任务，超过 agent 单服务器上限 {}，新服务器未自动加入",
@@ -1600,7 +1658,7 @@ impl Db {
             );
         }
         conn.execute(
-            "INSERT OR IGNORE INTO ping_node (task_id, node_id) SELECT id, ?1 FROM ping_task",
+            "INSERT OR IGNORE INTO ping_node (task_id, node_id) SELECT id, ?1 FROM ping_task WHERE retired_at=0",
             [node_id],
         )?;
         Ok(())
@@ -1610,17 +1668,18 @@ impl Db {
     ///
     /// `ping_record` carries no foreign key -- it is WITHOUT ROWID and keyed for
     /// the chart query -- so it is cleared explicitly, as in `delete_node`.
-    /// SQLite reassigns a deleted probe's id to the next one created, and the
-    /// chart selects on `task_id IN (assignments for this node)`: without this
-    /// the new probe would draw the removed one's latency under its own name,
-    /// with its timeouts folded into the loss figure.
-    ///
+    /// Retargeted generations are removed with their active task.
     /// The delete is a scan -- the key begins at `node_id` -- comparable in cost
     /// to `prune`, for an action taken manually a few times a year.
     pub fn delete_ping_task(&self, id: i64) -> Result<()> {
-        let conn = self.conn();
-        conn.execute("DELETE FROM ping_record WHERE task_id = ?1", [id])?;
-        conn.execute("DELETE FROM ping_task WHERE id=?1", [id])?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM ping_record WHERE task_id IN (SELECT id FROM ping_task WHERE id=?1 OR successor=?1)",
+            [id],
+        )?;
+        tx.execute("DELETE FROM ping_task WHERE id=?1 OR successor=?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1636,7 +1695,7 @@ impl Db {
         let conn = self.read();
         let mut stmt = conn.prepare(
             "SELECT t.id, t.target, t.interval FROM ping_task t
-             JOIN ping_node n ON n.task_id = t.id WHERE n.node_id = ?1 ORDER BY t.id",
+             JOIN ping_node n ON n.task_id = t.id WHERE n.node_id = ?1 AND t.retired_at=0 ORDER BY t.id",
         )?;
         let rows = stmt.query_map([node_id], |r| {
             Ok(serde_json::json!({
@@ -1657,7 +1716,7 @@ impl Db {
     pub fn ping_task_names(&self, node_id: i64) -> Result<serde_json::Value> {
         let conn = self.read();
         let mut stmt = conn.prepare(
-            "SELECT id, name FROM ping_task WHERE id IN (SELECT task_id FROM ping_node WHERE node_id=?1)",
+            "SELECT id, CASE WHEN retired_at>0 THEN name || '（旧线路，' || datetime(retired_at,'unixepoch') || ' UTC 切换）' ELSE name END FROM ping_task WHERE id IN (SELECT task_id FROM ping_node WHERE node_id=?1)",
         )?;
         let rows = stmt.query_map([node_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         let mut names = serde_json::Map::new();
@@ -1688,7 +1747,7 @@ impl Db {
         self.conn().execute(
             "INSERT OR REPLACE INTO ping_record (node_id, task_id, ts, latency)
              SELECT ?1, ?2, ?3, ?4
-             WHERE EXISTS (SELECT 1 FROM ping_node WHERE task_id = ?2 AND node_id = ?1)",
+             WHERE EXISTS (SELECT 1 FROM ping_node JOIN ping_task ON id=task_id WHERE task_id = ?2 AND node_id = ?1 AND retired_at=0)",
             params![node_id, task_id, ts, latency],
         )?;
         Ok(())
@@ -1715,12 +1774,7 @@ impl Db {
     /// starts, stops, loses its node or skips a round produces more. The
     /// denominators are available only here, in the pass that already reads every
     /// row. Probes that lost nothing are omitted, as `loss` is per bucket.
-    pub fn ping_records(
-        &self,
-        node_id: i64,
-        since: i64,
-        step: i64,
-    ) -> Result<(Vec<serde_json::Value>, serde_json::Value)> {
+    pub fn ping_records(&self, node_id: i64, since: i64, step: i64) -> Result<PingHistory> {
         let conn = self.read();
         let mut stmt = conn.prepare_cached(PING_ROWS)?;
         let mut rows = stmt.query(params![node_id, since, step])?;
@@ -1731,7 +1785,7 @@ impl Db {
         // Per probe across the whole window: how many were lost, out of how many.
         // Folded in the same pass rather than queried from SQLite a second time,
         // for the same reason the bucket fold itself is in Rust.
-        let mut totals: HashMap<i64, (i64, i64)> = HashMap::new();
+        let mut totals: HashMap<i64, ProbeStats> = HashMap::new();
         let mut bucket = 0;
         while let Some(row) = rows.next()? {
             let (b, task, latency) = (row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?);
@@ -1739,8 +1793,13 @@ impl Db {
                 close_bucket(&mut out, &mut open, bucket * step);
                 bucket = b;
             }
-            let seen = totals.entry(task).or_insert((0, 0));
-            seen.1 += 1;
+            let seen = totals.entry(task).or_default();
+            seen.planned += 1;
+            if latency == SKIPPED_PROBE {
+                seen.skipped += 1;
+                continue;
+            }
+            seen.measured += 1;
             let probe = match open.iter().position(|(id, ..)| *id == task) {
                 Some(at) => &mut open[at],
                 None => {
@@ -1752,8 +1811,9 @@ impl Db {
             // instead.
             if latency < 0 {
                 probe.2 += 1;
-                seen.0 += 1;
+                seen.failed += 1;
             } else {
+                seen.sum_ms += latency as f64;
                 probe.1.push(latency);
             }
         }
@@ -1761,13 +1821,13 @@ impl Db {
         // Unrounded: the caller decides how to render it, and rounding here would
         // turn 0.14% into the 0% that denotes no loss at all.
         let loss: serde_json::Map<String, serde_json::Value> = totals
-            .into_iter()
-            .filter(|(_, (lost, _))| *lost > 0)
-            .map(|(task, (lost, samples))| {
-                (task.to_string(), serde_json::json!(100.0 * lost as f64 / samples as f64))
+            .iter()
+            .filter(|(_, stats)| stats.failed > 0)
+            .map(|(task, stats)| {
+                (task.to_string(), serde_json::json!(100.0 * stats.failed as f64 / stats.measured as f64))
             })
             .collect();
-        Ok((out, serde_json::Value::Object(loss)))
+        Ok((out, serde_json::Value::Object(loss), totals))
     }
 
     // ---- the database file itself ----
@@ -2488,6 +2548,12 @@ mod tests {
     fn the_checksum_of_one_database_is_the_same_on_every_build() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(&SCHEMA.replace("PRAGMA journal_mode = WAL;", "")).unwrap();
+        // The legacy digest covers exactly the pre-v8 columns. Restore
+        // verifies it before migrations add the two generation columns.
+        db.execute_batch(
+            "ALTER TABLE ping_task DROP COLUMN successor; ALTER TABLE ping_task DROP COLUMN retired_at;",
+        )
+        .unwrap();
         db.execute_batch(
             "INSERT INTO setting (key, value) VALUES ('a', ''), ('b', 'plain'), ('c', x'00ff10'), \
                                   ('backup_checksum', 'whatever a previous backup left here');
@@ -3387,5 +3453,65 @@ mod tests {
         let mut open = vec![(1, vec![i64::MAX - 2, i64::MAX], 0)];
         close_bucket(&mut out, &mut open, 100);
         assert_eq!(out[0]["latency"].as_i64(), Some(i64::MAX - 1));
+    }
+    #[test]
+    fn retarget_keeps_old_samples_separate_and_rejects_late_frames() {
+        let db = db();
+        let n = node(&db, 1);
+        let mut t = PingTask {
+            id: 0,
+            name: "first".into(),
+            target: "127.0.0.1:80".into(),
+            interval: 5,
+            nodes: vec![n],
+        };
+        let old = db.save_ping_task(&t).unwrap();
+        db.insert_ping(n, old, 120, 80).unwrap();
+        t.id = old;
+        t.name = "renamed".into();
+        assert_eq!(db.save_ping_task(&t).unwrap(), old);
+        t.target = "127.0.0.1:81".into();
+        t.name = "second".into();
+        let new = db.save_ping_task(&t).unwrap();
+        assert_ne!(old, new);
+        db.insert_ping(n, old, 125, 40).unwrap();
+        db.insert_ping(n, new, 130, 22).unwrap();
+        let names = db.ping_task_names(n).unwrap();
+        assert!(names[old.to_string()].as_str().unwrap().contains("renamed（旧线路"));
+        assert_eq!(names[new.to_string()], "second");
+        assert_eq!(db.ping_tasks_for(n).unwrap().len(), 1);
+        let stats = db.ping_records(n, 0, 60).unwrap().2;
+        assert_eq!(stats[&old].sum_ms, 80.);
+        assert_eq!(stats[&new].sum_ms, 22.);
+        db.delete_ping_task(new).unwrap();
+        assert!(db.ping_records(n, 0, 60).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn full_window_numbers_are_independent_of_chart_resolution() {
+        let db = db();
+        let n = node(&db, 1);
+        let id = db
+            .save_ping_task(&PingTask {
+                id: 0,
+                name: "tcp".into(),
+                target: "127.0.0.1:80".into(),
+                interval: 5,
+                nodes: vec![n],
+            })
+            .unwrap();
+        for i in 0..12 {
+            db.insert_ping(n, id, 120 + 5 * i, 10).unwrap();
+        }
+        db.insert_ping(n, id, 180, 400).unwrap();
+        db.insert_ping(n, id, 185, -1).unwrap();
+        db.insert_ping(n, id, 190, SKIPPED_PROBE).unwrap();
+        for step in [60, 120, 600] {
+            let (_, loss, stats) = db.ping_records(n, 0, step).unwrap();
+            let r = &stats[&id];
+            assert_eq!((r.planned, r.measured, r.failed, r.skipped), (15, 14, 1, 1));
+            assert_eq!(r.sum_ms / (r.measured - r.failed) as f64, 40.);
+            assert_eq!(loss[id.to_string()], 100. / 14.);
+        }
     }
 }
