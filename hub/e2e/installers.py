@@ -1,0 +1,107 @@
+"""Run private copies with a closed command path and fake service managers."""
+import hashlib
+import os
+import pathlib
+import secrets
+import shutil
+import subprocess
+import tempfile
+
+base = pathlib.Path(__file__).resolve().parents[1]
+
+
+def scenario(kind, fault):
+    hub = kind == "hub"
+    with tempfile.TemporaryDirectory() as work:
+        root = pathlib.Path(work)
+        tools = root / "commands"
+        tools.mkdir()
+        # No machine service, account, network or package tools on PATH.
+        for cmd in "cat sed printf tr cut awk sha256sum du mktemp cp mkdir rm chmod head uname grep dirname".split():
+            (tools / cmd).symlink_to(shutil.which(cmd))
+
+        def stub(name, script):
+            f = tools / name
+            f.write_text("#!/bin/sh\n" + script + "\n")
+            f.chmod(0o755)
+
+        stub("id", "echo 0")
+        stub("sleep", ":")
+        stub("install", """
+if [ "$1" = -d ]; then for target do :; done; mkdir -p "$target"; exit; fi
+if [ "$FAULT" = write ]; then exit 1; fi
+cp "$3" "$4"
+""")
+        stub("curl", """
+case "$*" in
+  *api/me*) [ "$FAULT" != health ] || grep -q OLD "$BIN"; exit ;;
+esac
+echo download >> calls
+while [ "$1" != -o ]; do shift; done
+case "$2" in
+  */sums) printf '%s  monitor-hub-%s-unknown-linux-musl\\n' "$SHA" "$(uname -m)" >"$2" ;;
+  *) printf NEW >"$2" ;;
+esac
+""")
+        service = """
+echo "$*" >> calls
+case "$*" in
+  *restart*) [ "$FAULT" != both ] || exit 1
+    [ "$FAULT" != restart ] || grep -q OLD "$BIN" || exit 1 ;;
+  *is-active* | *status*) [ "$FAULT" != health ] || grep -q OLD "$BIN" || exit 1 ;;
+  *daemon-reload*) [ "$FAULT" != reload ] || grep -q OLD "$BIN" || exit 1 ;;
+esac
+exit 0
+"""
+        if kind == "openrc":
+            stub("rc-service", service)
+            stub("rc-update", service)
+        else:
+            stub("systemctl", service)
+
+        name = "monitor-hub" if hub else "monitor-agent"
+        binary = root / "opt/monitor" / name
+        unit = root / ("etc/init.d/monitor-agent" if kind == "openrc" else "etc/systemd/system/" + name + ".service")
+        env = binary.parent / "agent.env"
+        old = "bad?site" if fault == "carried" else "old.example.org"
+        files = {binary: "OLD", unit: "ExecStart=OLD --listen 127.0.0.1:29080 --site https://" + old + "\n"}
+        if not hub:
+            files[env] = "OLD ENV"
+        for file, content in files.items():
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(content)
+            file.chmod(0o600 if file == env else 0o755)
+        script = (base / ("install-hub.sh" if hub else "install.sh")).read_text()
+        script = script.replace("/opt/monitor", str(binary.parent)).replace("/etc/", work + "/etc/")
+        script = script.replace("PATH=/usr/sbin:/usr/bin:/sbin:/bin", "PATH=" + str(tools))
+        assert "PATH=/" + "usr" not in script and 'ROOT="' + str(binary.parent) + '"' in script
+        args = ["--version", "v-test", "--port", "29111"] if hub else [
+            "--server", "https://new.example.org", "--token", secrets.token_hex(32), "--interval", "5"]
+        if hub and fault != "carried":
+            args += ["--site", "https://invalid.example.org?a" if fault == "invalid" else "https://new.example.org"]
+        proc = subprocess.run(["/bin/sh", "-s", "--", *args], input=script, text=True, cwd=root,
+                              capture_output=True, timeout=10, env={"FAULT": fault, "TMPDIR": work,
+                              "PATH": str(tools), "BIN": str(binary), "SHA": hashlib.sha256(b"NEW").hexdigest()})
+        result = proc.stdout + proc.stderr
+        if fault == "success":
+            assert proc.returncode == 0 and binary.read_text() == "NEW" and "OLD" not in unit.read_text(), result
+        else:
+            assert proc.returncode != 0 and all(p.read_text() == v for p, v in files.items()), result
+            if fault in ("invalid", "carried"):
+                assert not (root / "calls").exists(), result
+            elif fault == "both":
+                assert ("恢复失败" if hub else "recovery failed") in result, result
+            else:
+                assert ("原服务已通过" if hub else "Previous service is running") in result, result
+        if not hub:
+            assert env.stat().st_mode & 0o777 == 0o600
+        print(kind, fault, "ok")
+
+
+for manager in ("hub", "systemd", "openrc"):
+    for case in ("write", "restart", "health", "both", "success"):
+        scenario(manager, case)
+    if manager != "openrc":
+        scenario(manager, "reload")
+for case in ("invalid", "carried"):
+    scenario("hub", case)

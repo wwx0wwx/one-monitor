@@ -132,6 +132,69 @@ old_port() {
 	esac
 }
 
+# Check the effective value, including one inherited from a previous unit.
+validate_site() {
+	[ -n "$SITE" ] || return 0
+	SITE="${SITE%/}"
+	case "$SITE" in
+	https://*) ;;
+	*) die "--site 必须以 https:// 开头" ;;
+	esac
+	authority="${SITE#https://}"
+	case "$authority" in
+	"" | *[!A-Za-z0-9.:-]*) die "--site 只接受 HTTPS 域名和可选端口" ;;
+	*:*) check_port "${authority#*:}" ;;
+	esac
+	host=$(printf '%s' "${authority%%:*}" | tr 'A-Z' 'a-z')
+	case "$host" in
+	"" | localhost | *.localhost | .* | *. | *..* | -* | *- | *.-* | *-.*) die "--site 必须是有效域名" ;;
+	*.*) ;;
+	*) die "--site 必须是完整域名" ;;
+	esac
+	case "${host##*.}" in *[a-z]*) ;; *) die "--site 不接受 IP 地址" ;; esac
+	printf '%s\n' "$host" | awk -F. 'length>253{exit 1} {for(i=1;i<=NF;i++)if(length($i)>63)exit 1}' ||
+		die "--site 域名过长"
+}
+
+hub_ready() {
+	systemctl is-active --quiet "$SERVICE" &&
+		curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$1/api/me" -o /dev/null
+}
+
+finish_hub() {
+	code=$?
+	trap - EXIT HUP INT TERM
+	set +e
+	if [ "$pending" = yes ]; then
+		code=1
+		files=yes
+		systemctl stop "$SERVICE" >/dev/null 2>&1
+		if [ "$enabled" = no ]; then systemctl disable "$SERVICE" >/dev/null 2>&1; fi
+		for target in "$BIN" "$UNIT"; do
+			saved="$rollback/${target##*/}"
+			if [ -f "$saved" ]; then cp -p "$saved" "$target" || files=no
+			else rm -f "$target" || files=no
+			fi
+		done
+		systemctl daemon-reload || files=no
+		if [ "$enabled" = yes ]; then systemctl enable "$SERVICE" >/dev/null 2>&1 || files=no; fi
+		if [ "$files" = yes ]; then
+			warn "安装失败，文件已恢复。数据库未回退。"
+			if [ "$running" = yes ]; then
+				if systemctl restart "$SERVICE" && sleep 3 && hub_ready "$previous_port"; then
+					warn "原服务已通过本地 HTTP 检查"
+				else
+					warn "原服务恢复失败，请检查日志及数据库版本。保留 $rollback"
+					files=no
+				fi
+			else warn "原服务未运行，未启动"; fi
+		else warn "文件或服务配置恢复未完成，请检查 $rollback"; fi
+		if [ "$files" = yes ]; then rm -rf "$rollback"; fi
+	elif [ "$owned" = yes ]; then rm -rf "$rollback"; fi
+	rm -rf "$tmp"
+	exit "$code"
+}
+
 # ---- install ----
 install_hub() {
 	case "$(uname -m)" in
@@ -162,10 +225,11 @@ install_hub() {
 	if [ -z "$SITE_SET" ]; then
 		carried="$(old_exec)"
 		case "$carried" in
-		*--site\ *) SITE="${carried##*--site }"; SITE="${SITE%% *}" ;;
+		*--site\ *) SITE="${carried##*--site }" ;;
 		esac
 	fi
 	check_port "$PORT"
+	validate_site
 
 	# Before anything is stopped, replaced or downloaded: a port conflict must
 	# leave the running hub untouched. The hub's own socket is never a conflict,
@@ -240,37 +304,26 @@ install_hub() {
 		ok "校验" "sha256 一致"
 	fi
 
-	# Keep the old binary until the new one has proved it starts: a failed upgrade
-	# must leave a running hub rather than a dead service.
-	backup=""
-	if [ -f "$BIN" ]; then
-		backup="$BIN.old"
-		# Never over an existing backup. A run that died between the install below
-		# and the health check left $BIN holding a binary that never proved it
-		# starts; copying that over the good backup would make the rollback restore
-		# the same broken binary while reporting success.
-		[ -f "$backup" ] || cp -f "$BIN" "$backup"
-	fi
-	# Stopped first so the copy does not land beneath a live process.
-	systemctl stop "$SERVICE" 2>/dev/null || true
+	rollback="$ROOT/.hub-rollback"
+	pending=no
+	owned=no
+	trap finish_hub EXIT
+	trap 'exit 1' HUP INT TERM
+	mkdir -m 700 "$rollback" || die "存在未完成的安装，请先检查 $rollback"
+	owned=yes
+	for target in "$BIN" "$UNIT"; do
+		[ ! -L "$target" ] || die "请先检查符号链接 $target"
+		if [ -f "$target" ]; then cp -p "$target" "$rollback/"; fi
+	done
+	previous_port=$(old_port)
+	previous_port=${previous_port:-28080}
+	running=no
+	enabled=no
+	if systemctl is-active --quiet "$SERVICE"; then running=yes; fi
+	if systemctl is-enabled --quiet "$SERVICE"; then enabled=yes; fi
+	pending=yes
+	if [ "$running" = yes ] || [ -f "$UNIT" ]; then systemctl stop "$SERVICE"; fi
 	install -m 0755 "$tmp/$asset" "$BIN"
-	# The download is complete. Cleared here as well as on EXIT because the menu
-	# calls this more than once per run and each call replaces the trap, leaving
-	# the previous directory and its binary uncollected.
-	rm -rf "$tmp"
-	trap - EXIT
-
-	# Loopback only: the panel and the agent tokens never traverse a network in
-	# the clear, and there is no port to firewall. Reaching it is the reverse
-	# proxy's responsibility, and 127.0.0.1 rather than [::1] because that is
-	# every proxy's default upstream; the hub binds one address, not both.
-	if [ -n "$SITE" ]; then
-		case "$SITE" in
-		*[!A-Za-z0-9._:/\[\]-]*)
-			die "--site 包含非法字符（不允许空白、引号或 systemd % 说明符）"
-			;;
-		esac
-	fi
 	args="--listen 127.0.0.1:$PORT --db $DATA/monitor.db"
 	[ -z "$SITE" ] || args="$args --site $SITE"
 	cat >"$UNIT" <<UNIT
@@ -303,25 +356,13 @@ WantedBy=multi-user.target
 UNIT
 
 	systemctl daemon-reload
-	systemctl enable "$SERVICE" >/dev/null 2>&1 || true
-	# Not left to set -e: a binary that cannot exec fails the job itself, which is
-	# precisely the case the rollback below exists for. Unguarded, the script
-	# would exit here with a raw systemd error and leave the hub down on the
-	# binary that just failed.
-	systemctl restart "$SERVICE" || true
-	# is-active answers before a unit that exits immediately has done so, and the
-	# first run also computes an argon2 hash. Wait, then query.
+	systemctl enable "$SERVICE" >/dev/null
+	systemctl restart "$SERVICE"
 	sleep 3
-	if ! systemctl is-active --quiet "$SERVICE"; then
-		if [ -n "$backup" ]; then
-			install -m 0755 "$backup" "$BIN"
-			rm -f "$backup"
-			systemctl restart "$SERVICE" 2>/dev/null || true
-			die "新版本没能启动，已回滚到上一版。日志：journalctl -u $SERVICE -n 50"
-		fi
-		die "服务启动失败。日志：journalctl -u $SERVICE -n 50"
-	fi
-	rm -f "$BIN.old"
+	hub_ready "$PORT" || die "服务健康检查失败，日志见 journalctl -u $SERVICE -n 50"
+	pending=no
+	trap - EXIT HUP INT TERM
+	rm -rf "$tmp" "$rollback"
 	ok "服务" "已启动并开机自启"
 
 	if [ -n "$first" ]; then done_title="安装完成"; else done_title="升级完成"; fi
@@ -337,7 +378,7 @@ UNIT
 		if [ -f "$DATA/initial-password" ]; then
 			pw="$(sed -n '1s/[[:space:]]*$//p' "$DATA/initial-password")"
 			field "密码" "$pw"
-			field "    " "${D}只显示这一次；首次登录后该文件自动删除，请随即在「安全」里改掉${N}"
+			field "    " "${D}首次登录只删除明文文件；初始密码在改密前持续有效，请立即在「安全」里修改${N}"
 		else
 			field "密码" "$DATA/initial-password（已被首次登录删除）"
 		fi
@@ -527,36 +568,6 @@ while [ $# -gt 0 ]; do
 done
 
 check_port "$PORT"
-# The same form `api::https_domain` measures --site against on the hub, checked
-# here because this is where the value is entered. A hub started with a value it
-# refuses starts normally and then declines to add or install any node, while the
-# message the panel prints names the browser and the reverse proxy, neither of
-# which is at fault.
-SITE="${SITE%/}"
-if [ -n "$SITE" ]; then
-	case "$SITE" in
-	https://*) ;;
-	*) die "--site 必须以 https:// 开头：$SITE" ;;
-	esac
-	rest="${SITE#https://}"
-	case "$rest" in
-	*/*) die "--site 后面不能带路径，只要 https://域名[:端口]：$SITE" ;;
-	*@*) die "--site 里不能带用户名：$SITE" ;;
-	"["*) die "--site 必须是域名，不能是 IP 地址：$SITE" ;;
-	esac
-	# The value is written into the unit's ExecStart by heredoc: whitespace in
-	# it would become extra arguments there, and a newline a new unit line.
-	case "$SITE" in
-	*[[:space:]]*) die "--site 不能包含空白字符：$SITE" ;;
-	esac
-	# A port is permitted; what precedes it must be a name rather than an
-	# address.
-	case "${rest%%:*}" in
-	"" | localhost | *.localhost) die "--site 必须是一个域名：$SITE" ;;
-	*[!0-9.]*) ;;
-	*) die "--site 必须是域名而不是 IP 地址：$SITE" ;;
-	esac
-fi
 [ "$(id -u)" = 0 ] || die "需要 root：sudo sh $0"
 command -v curl >/dev/null 2>&1 || die "需要 curl"
 command -v sha256sum >/dev/null 2>&1 || die "需要 sha256sum（装 coreutils）"

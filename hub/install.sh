@@ -63,6 +63,18 @@ case "$GIVEN" in
 http | https) ;;
 *) echo "server URL must begin with http:// or https://" >&2; exit 2 ;;
 esac
+REST="${REST%/}"
+case "$REST" in
+"" | */* | :*) echo "server must be a host and optional port" >&2; exit 2 ;;
+esac
+case "$REST" in
+"["*"]") ;;
+"["*"]:"* | *:*)
+	port="${REST##*:}"
+	case "$port" in "" | *[!0-9]*) echo "invalid port" >&2; exit 2 ;; esac
+	[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { echo "invalid port" >&2; exit 2; }
+	;;
+esac
 SERVER="$GIVEN://$REST"
 # The agent already refuses plaintext ws:// to a remote hub, since the token
 # would travel in the clear. The same address fetches the binary about to run as
@@ -223,30 +235,87 @@ case "$TOKEN" in
 	;;
 esac
 
-# The old binary is kept aside until the new one has proved it starts, in the
-# same shape as install-hub.sh: an upgrade that fails on a remote node must
-# leave it reporting, not crash-looping until someone SSHes in. Never over an
-# existing backup -- a run that died between the install and the check below
-# left $BIN holding a binary that never proved itself, and copying that over
-# the good backup would make the rollback restore the same broken binary while
-# reporting success.
-backup=""
-if [ -f "$BIN" ]; then
-	backup="$BIN.old"
-	[ -f "$backup" ] || cp -f "$BIN" "$backup"
-fi
-# Stop an agent already running here before replacing its binary. The service
-# name is fixed, so a reinstall could never start a second copy, but without this
-# the new binary lands beneath a live process and only the restart at the end
-# picks it up. Stopping first also means the copy does not depend on `install`
-# unlinking rather than failing with ETXTBSY. Placed after the download, so a
-# node that cannot fetch the binary keeps running.
-if [ "$INIT" = openrc ]; then
-	rc-service monitor-agent stop 2>/dev/null || true
-else
-	systemctl stop monitor-agent 2>/dev/null || true
-fi
+agent_service() {
+	if [ "$INIT" = openrc ]; then rc-service monitor-agent "$1"
+	else systemctl "$1" monitor-agent
+	fi
+}
+agent_active() {
+	if [ "$INIT" = openrc ]; then rc-service monitor-agent status >/dev/null 2>&1
+	else systemctl is-active --quiet monitor-agent
+	fi
+}
+agent_enable() {
+	if [ "$INIT" = openrc ]; then rc-update add monitor-agent default >/dev/null
+	else systemctl enable monitor-agent >/dev/null
+	fi
+}
+finish_agent() {
+	code=$?
+	trap - EXIT HUP INT TERM
+	set +e
+	rm -f "$TMP"
+	if [ "$pending" = yes ]; then
+		code=1
+		files=yes
+		agent_service stop >/dev/null 2>&1
+		if [ "$enabled" = no ]; then
+			if [ "$INIT" = openrc ]; then rc-update del monitor-agent default >/dev/null 2>&1
+			else systemctl disable monitor-agent >/dev/null 2>&1
+			fi
+		fi
+		for target in "$BIN" "$ENV_FILE" "$UNIT"; do
+			saved="$rollback/${target##*/}"
+			case "$target" in "$UNIT") saved="$rollback/unit" ;; esac
+			if [ -f "$saved" ]; then cp -p "$saved" "$target" || files=no
+			else rm -f "$target" || files=no
+			fi
+		done
+		if [ "$INIT" = systemd ]; then systemctl daemon-reload || files=no; fi
+		if [ "$enabled" = yes ]; then agent_enable || files=no; fi
+		if [ "$files" = yes ]; then
+			echo "Installation failed. Previous files restored." >&2
+			if [ "$running" = yes ]; then
+				if agent_service restart && sleep 3 && agent_active; then
+					echo "Previous service is running. Verify reports at the hub." >&2
+				else
+					echo "Previous service recovery failed. Check $rollback" >&2
+					files=no
+				fi
+			else echo "Previous service was inactive." >&2; fi
+		else echo "File or service configuration recovery incomplete. Check $rollback" >&2; fi
+		if [ "$files" = yes ]; then rm -rf "$rollback"; fi
+	elif [ "$owned" = yes ]; then rm -rf "$rollback"; fi
+	exit "$code"
+}
 install -d -m 0755 "$ROOT"
+rollback="$ROOT/.agent-rollback"
+pending=no
+owned=no
+trap finish_agent EXIT
+trap 'exit 1' HUP INT TERM
+mkdir -m 700 "$rollback" || { echo "Check previous installation at $rollback" >&2; exit 1; }
+owned=yes
+enabled=no
+running=no
+if [ "$INIT" = openrc ]; then
+	UNIT=/etc/init.d/monitor-agent
+	if [ -e /etc/runlevels/default/monitor-agent ]; then enabled=yes; fi
+else
+	UNIT=/etc/systemd/system/monitor-agent.service
+	if systemctl is-enabled --quiet monitor-agent; then enabled=yes; fi
+fi
+for target in "$BIN" "$ENV_FILE" "$UNIT"; do
+	[ ! -L "$target" ] || { echo "Check symlink $target" >&2; exit 1; }
+	if [ -f "$target" ]; then
+		if [ "$target" = "$UNIT" ]; then cp -p "$target" "$rollback/unit"
+		else cp -p "$target" "$rollback/"
+		fi
+	fi
+done
+if agent_active; then running=yes; fi
+pending=yes
+if [ "$running" = yes ]; then agent_service stop; fi
 install -m 0755 "$TMP" "$BIN"
 
 # The token lives in a root-only environment file rather than the unit, keeping
@@ -264,7 +333,7 @@ ENV
 )
 
 if [ "$INIT" = openrc ]; then
-	cat >/etc/init.d/monitor-agent <<RC
+	cat >"$UNIT" <<RC
 #!/sbin/openrc-run
 description="monitor agent"
 command="$BIN"
@@ -290,14 +359,14 @@ start_pre() {
 	set +a
 }
 RC
-	chmod 0755 /etc/init.d/monitor-agent
+	chmod 0755 "$UNIT"
 	rc-update add monitor-agent default >/dev/null
 	# Not left to set -e: a service that cannot start is what the check below
 	# exists to catch and roll back, not a reason to abandon the script midway
 	# with the node down.
-	rc-service monitor-agent restart || true
+	rc-service monitor-agent restart
 else
-	cat >/etc/systemd/system/monitor-agent.service <<UNIT
+	cat >"$UNIT" <<UNIT
 [Unit]
 Description=monitor agent
 After=network-online.target
@@ -338,7 +407,7 @@ UNIT
 	# untouched, so reinstalling over a live agent would keep the old binary
 	# running. Unguarded, a unit that cannot start would exit the script here
 	# with a raw systemd error -- exactly the case the check below rolls back.
-	systemctl restart monitor-agent || true
+	systemctl restart monitor-agent
 fi
 
 # The service's own word for whether it is running, asked once it has had a
@@ -346,38 +415,9 @@ fi
 # opens no port an outer probe could ask instead. rc-service status answers 0
 # for a started service whatever supervises it.
 sleep 3
-alive=""
-if [ "$INIT" = openrc ]; then
-	rc-service monitor-agent status >/dev/null 2>&1 || alive=1
-else
-	systemctl is-active --quiet monitor-agent || alive=1
-fi
-if [ -n "$alive" ]; then
-	if [ "$INIT" = openrc ]; then
-		rc-service monitor-agent stop >/dev/null 2>&1 || true
-	else
-		systemctl stop monitor-agent >/dev/null 2>&1 || true
-	fi
-	if [ -n "$backup" ]; then
-		install -m 0755 "$backup" "$BIN"
-		rm -f "$backup"
-		if [ "$INIT" = openrc ]; then
-			rc-service monitor-agent restart >/dev/null 2>&1 || true
-		else
-			systemctl restart monitor-agent >/dev/null 2>&1 || true
-		fi
-		echo "the new agent did not start; rolled back to the previous binary" >&2
-	else
-		echo "the agent did not start" >&2
-	fi
-	if [ "$INIT" = openrc ]; then
-		echo "logs: tail -50 /var/log/monitor-agent.log" >&2
-	else
-		echo "logs: journalctl -u monitor-agent -n 50" >&2
-	fi
-	exit 1
-fi
-rm -f "$BIN.old"
+agent_active || { echo "Agent startup failed" >&2; exit 1; }
+pending=no
+echo "Service is running. Confirm the first report on the hub."
 if [ "$INIT" = openrc ]; then
 	echo "monitor-agent installed; follow it with: tail -f /var/log/monitor-agent.log"
 else
