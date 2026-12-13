@@ -1,5 +1,7 @@
 import { expect, test } from "vitest"
-import { cnyPer, summarizeCost } from "./fx.ts"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import { cnyPer, summarizeCost, useCnyRate } from "./fx.ts"
 
 const table = { fetchedAt: Date.now(), date: "2026-01-01", usd: { cny: 7.0, eur: 0.9, usd: 1.0 } }
 
@@ -36,4 +38,13 @@ test("summarizeCost excludes already-expired and one-time nodes from daily burn"
   )
   expect(active.daily).toBeCloseTo(1, 5)
   expect(active.value).toBeCloseTo(15, 0)
+})
+
+test("hidden billing omits the currency even with a cached exchange table", () => {
+  expect(cnyPer(undefined, table)).toBeNull()
+  function Rate() {
+    const { rate } = useCnyRate(undefined)
+    return rate === null ? "hidden" : "unexpected"
+  }
+  expect(renderToStaticMarkup(createElement(Rate))).toBe("hidden")
 })

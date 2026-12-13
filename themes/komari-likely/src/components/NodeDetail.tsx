@@ -172,7 +172,7 @@ function remainingValue(node: Node, fx: number | null | undefined): string {
 }
 
 export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void }) {
-  const fx = useCnyRate(node.currency)
+  const fx = useCnyRate(node.billing_hidden ? undefined : node.currency)
   const [tab, setTab] = useState<(typeof TABS)[number]["key"]>("resources")
   // Each tab keeps its own range: a 7-day trend and a 1-hour trace answer
   // different questions.

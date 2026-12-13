@@ -239,6 +239,23 @@ try {
     await guest.goto(ORIGIN + "/?visitor=1", {waitUntil:"networkidle"})
     await guest.getByText("已过期 1", {exact:true}).waitFor()
     check("expired and upcoming counts are separate", (await guest.innerText("body")).includes("7 天内到期 0"))
+
+    // The public API omits these fields when billing is hidden. A cached FX
+    // table used to crash detail during render even with no external network.
+    const hidden = { ...common, billing_hidden: true }
+    for (const key of ["currency", "price", "billing_cycle", "expires_at"]) delete hidden[key]
+    await guest.route("**/api/nodes", route => route.fulfill({json: {admin: false, nodes: [hidden]}}))
+    const me = await guest.evaluate(async () => (await fetch("/api/me", {credentials: "omit"})).json())
+    me.theme.fx_api = "on"
+    await guest.route("**/api/me", route => route.fulfill({json: me}))
+    await guest.evaluate(() => localStorage.setItem("fx", JSON.stringify({
+      fetchedAt: Date.now(), date: "2026-01-01", usd: { cny: 7, usd: 1 },
+    })))
+    guest.on("pageerror", e => pageErrors.push(String(e)))
+    await guest.goto(ORIGIN + "/node/" + hidden.id + "?visitor=1", {waitUntil:"networkidle"})
+    await guest.getByRole("tab", {name: "网络延迟"}).waitFor({timeout: 10000})
+    check("guest detail with cached FX and hidden billing", !(await guest.innerText("body")).includes("剩余价值"))
+    await guest.evaluate(() => localStorage.removeItem("fx"))
   }
   await guest.close()
   await page.setViewportSize({ width: 1366, height: 900 })

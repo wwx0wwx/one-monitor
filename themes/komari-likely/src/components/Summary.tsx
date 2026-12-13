@@ -102,7 +102,7 @@ export function Summary({ offset, nodes, showCost, showBusiest = true }: {
   // cycles spread over their own days and converted at the day's table, plus
   // remaining value. Already-expired and one-time servers contribute zero daily
   // cost so the two numbers stay consistent.
-  const table = useCnyTable()
+  const table = useCnyTable(showCost && nodes.some((n) => !n.billing_hidden && n.price > 0 && n.currency !== "CNY"))
   const rates = table ?? { date: "", fetchedAt: 0, usd: {} }
   const cost = summarizeCost(nodes, rates)
   const omitted = [...new Set(nodes.filter((n) => n.price > 0 && n.billing_cycle !== "once"

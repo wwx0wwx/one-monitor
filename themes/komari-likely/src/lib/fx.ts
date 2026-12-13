@@ -92,13 +92,13 @@ async function load(): Promise<Table | null> {
  * The whole table as a hook, for callers with more than one currency to
  * convert. Same three states as [`useCnyRate`].
  */
-export function useCnyTable(): Table | null | undefined {
+export function useCnyTable(enabled = true): Table | null | undefined {
   const [table, setTable] = useState<Table | null | undefined>(readCache)
   // With the table switched off nothing is asked and nothing is quoted: null
   // throughout, the answer that stands for "no source answered".
   const { fx } = useContext(DisplayContext)
   useEffect(() => {
-    if (!fx || table !== undefined) return
+    if (!enabled || !fx || table !== undefined) return
     let active = true
     load().then((fresh) => {
       if (active) setTable(fresh)
@@ -106,14 +106,15 @@ export function useCnyTable(): Table | null | undefined {
     return () => {
       active = false
     }
-  }, [table, fx])
-  return fx ? table : null
+  }, [table, fx, enabled])
+  return enabled && fx ? table : null
 }
 
 /** CNY per one unit of `code` from a loaded table; null when the table does
  *  not list the currency. */
-export function cnyPer(code: string, table: NonNullable<Table>): number | null {
+export function cnyPer(code: string | undefined, table: NonNullable<Table>): number | null {
   if (code === "CNY") return 1
+  if (!code) return null
   const key = code.toLowerCase()
   // Own-property check guards against prototype keys like "constructor" or "toString".
   if (!table.usd || !Object.hasOwn(table.usd, key)) return null
@@ -129,8 +130,9 @@ export function cnyPer(code: string, table: NonNullable<Table>): number | null {
  * answered or the table does not list the currency, `1` for CNY itself without
  * touching the network.
  */
-export function useCnyRate(code: string): { rate: number | null | undefined; date?: string } {
-  const table = useCnyTable()
+export function useCnyRate(code: string | undefined): { rate: number | null | undefined; date?: string } {
+  const table = useCnyTable(!!code && code !== "CNY")
+  if (!code) return { rate: null }
   if (code === "CNY") return { rate: 1 }
   if (!table) return { rate: table === undefined ? undefined : null }
   return { rate: cnyPer(code, table), date: table.date }
