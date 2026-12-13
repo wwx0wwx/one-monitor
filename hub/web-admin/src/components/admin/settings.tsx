@@ -165,6 +165,10 @@ export function SettingsTab() {
           <span id="public-page-label">开放公开状态页，关闭后所有页面需登录</span>
         </div>
         <div className="flex items-center gap-2 text-sm">
+          <Switch aria-labelledby="billing-label" checked={s.billing_public === "on"} onCheckedChange={(v) => set("billing_public", v ? "on" : "off")} />
+          <span id="billing-label">公开账单数据（价格、币种、周期、到期日）。开启后访客可通过接口读取，即使主题隐藏价格。</span>
+        </div>
+        <div className="flex items-center gap-2 text-sm">
           <Switch
             aria-labelledby="auto-ping-label"
             checked={s.auto_join_ping === "on"}
@@ -210,6 +214,7 @@ export function SettingsTab() {
                 site_name: String(s.site_name ?? ""),
                 site_description: String(s.site_description ?? ""),
                 github_proxy: String(s.github_proxy ?? ""),
+                billing_public: s.billing_public === "on" ? "on" : "off",
                 public_page: s.public_page === "off" ? "off" : "on",
                 auto_join_ping: s.auto_join_ping === "on" ? "on" : "off",
                 cf_connecting_ip: s.cf_connecting_ip === "on" ? "on" : "off",

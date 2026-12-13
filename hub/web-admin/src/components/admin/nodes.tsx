@@ -1,6 +1,6 @@
 // The server list: drag and keyboard ordering, the row actions.
 import { useRef, useState } from "react"
-import { CalendarClock, ChevronDown, ChevronUp, Download, GripVertical, Pencil, Plus, Server, Trash2, X } from "lucide-react"
+import { ChevronDown, ChevronUp, GripVertical, Plus, Server, Trash2, X } from "lucide-react"
 import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
@@ -27,7 +27,7 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
   const [creating, setCreating] = useState(false)
   const [editing, setEditing] = useState<Node | null>(null)
   const [billing, setBilling] = useState<Node | null>(null)
-  const [installing, setInstalling] = useState<Node | null>(null)
+  const [installing, setInstalling] = useState<Pick<Node,"id"|"name"> | null>(null)
   const [registering, setRegistering] = useState(false)
   // Single settings read shared by both the 2FA nudge banner and the register
   // window indicator, avoiding duplicate `/api/settings` calls on mount.
@@ -52,7 +52,7 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
   // derived here rather than the ids cleared at some picked moment:
   const [manualOrder, setManualOrder] = useState<{ ids: number[]; appliesTo: string[] } | null>(null)
   const [query, setQuery] = useState("")
-  const [group, setGroup] = useState("")
+  const [selection, setGroup] = useState("")
   const [dragging, setDragging] = useState<number | null>(null)
   const orderBeforeDrag = useRef<number[]>([])
   const byId = new Map(nodes.map((node) => [node.id, node]))
@@ -72,6 +72,7 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
     manualOrder && (manualOrder.appliesTo.includes(streamIds) || manualOrder.ids.join() === streamIds)
       ? manualOrder.ids
       : []
+  if (manualOrder && !dragging && (manualOrder.ids.join() === streamIds || !preview.length)) setManualOrder(null)
   const orderedIds = new Set(preview)
   const order = [
     ...preview.map((id) => byId.get(id)).filter((node): node is Node => Boolean(node)),
@@ -79,6 +80,8 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
   ]
   // Groups exist only as they are used; the filter offers what the fleet has.
   const groups = [...new Set(nodes.map((n) => n.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"))
+  const group = groups.includes(selection) ? selection : ""
+  if (selection !== group) setGroup(group)
   // Name and address, the two things a row is looked up by. `order` itself stays
   // whole, because the order sent on drop is the order of every node.
   const needle = query.trim().toLowerCase()
@@ -129,16 +132,24 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
     animate(() => setManualOrder(rollback.length ? { ids: rollback, appliesTo: [streamIds] } : null))
   }
 
+  const writes = useRef(Promise.resolve())
+  const generation = useRef(0)
   function save(ids: number[]) {
     setDragging(null)
     const rollback = orderBeforeDrag.current
     if (!rollback.length || ids.join() === rollback.join()) return
     orderBeforeDrag.current = ids
-    api("/nodes/order", { method: "PUT", body: JSON.stringify({ ids }) }).then(refresh, (e: Error) => {
-      // The stream still holds the pre-save order (the save failed), so the
-      // rollback previews against exactly that.
-      animate(() => setManualOrder({ ids: rollback, appliesTo: [streamIds] }))
-      toast.error(e.message)
+    const ticket = generation.current
+    writes.current = writes.current.then(async () => {
+      if (ticket !== generation.current) return
+      try {
+        await api("/nodes/order", { method: "PUT", body: JSON.stringify({ ids, expected: rollback }) })
+      } catch (e) {
+        generation.current++
+        setManualOrder(null)
+        toast.error((e as Error).message)
+      }
+      refresh()
     })
   }
 
@@ -231,7 +242,7 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
         </Button>
       </div>
 
-      <p className="text-xs text-muted-foreground md:hidden">表格支持左右滑动，可查看状态、流量、价格与操作</p>
+      <p className="text-xs text-muted-foreground md:hidden">名称下方可直接操作，左右滑动查看完整数据</p>
       <Card className="overflow-x-auto p-0">
         <Table>
           <TableHeader>
@@ -239,13 +250,12 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
               {/* Pinned to the left edge: on a phone the table is twice the
                   screen, and the name is what tells a row from its neighbour
                   while the rest scrolls. */}
-              <TableHead className="sticky left-0 z-20 w-[18%] bg-background">名称</TableHead>
+              <TableHead className="sticky left-0 z-20 w-[214px] bg-background">名称与操作</TableHead>
               <TableHead className="w-[19%]">IP</TableHead>
               <TableHead className="w-[11%]">状态</TableHead>
               <TableHead className="w-[15%]">流量</TableHead>
               <TableHead className="w-[12%]">价格</TableHead>
               <TableHead className="w-[10%]">到期</TableHead>
-              <TableHead className="text-right">操作</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -294,12 +304,50 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
                     >
                       <GripVertical className="size-4" />
                     </button>
-                    <div className="min-w-0 font-medium">{n.name}</div>
+                    <div className="max-w-32 truncate font-medium">{n.name}</div>
                     {n.country && (
                       <Badge variant="outline" className="shrink-0 font-normal text-muted-foreground">
                         {n.country}
                       </Badge>
                     )}
+                  </div>
+                  <div className="mt-1 flex items-center">
+                  {/* Reordering without a drag: touch screens have no reliable
+                      one (long-press fights the system gestures) and the
+                      keyboard arrows need the focus on the grip first. Same
+                      move+save path, disabled at the visible ends. */}
+                  <Button
+                    variant="ghost"
+                    size="icon" className="size-6"
+                    title="上移"
+                    aria-label={`上移 ${n.name}`}
+                    disabled={!visibleNeighbour(order, visible, n.id, -1)}
+                    onClick={() => shift(n, -1)}
+                  >
+                    <ChevronUp />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon" className="size-6"
+                    title="下移"
+                    aria-label={`下移 ${n.name}`}
+                    disabled={!visibleNeighbour(order, visible, n.id, 1)}
+                    onClick={() => shift(n, 1)}
+                  >
+                    <ChevronDown />
+                  </Button>
+                  <Button variant="ghost" size="xs" className="px-1" disabled={!canProvision} onClick={() => setInstalling(n)} title="安装 Agent" aria-label="安装 Agent">
+                    安装
+                  </Button>
+                  <Button variant="ghost" size="xs" className="px-1" onClick={() => setEditing(n)} title="编辑服务器" aria-label="编辑服务器">
+                    编辑
+                  </Button>
+                  <Button variant="ghost" size="xs" className="px-1" onClick={() => setBilling(n)} title="续费设置" aria-label="续费设置">
+                    续费
+                  </Button>
+                  <Button variant="ghost" size="icon" className="size-6" onClick={() => setDeleting(n)} title="删除服务器" aria-label="删除服务器">
+                    <Trash2 className="text-destructive" />
+                  </Button>
                   </div>
                 </TableCell>
                 {/* Addresses live only here, never on the public page. */}
@@ -335,56 +383,18 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
                   {n.price > 0 ? `${money(n.price, n.currency)} / ${CYCLES[n.billing_cycle] ?? n.billing_cycle}` : "免费"}
                 </TableCell>
                 <TableCell className="text-sm whitespace-nowrap">{n.expires_at || FOREVER}</TableCell>
-                <TableCell className="text-right whitespace-nowrap">
-                  {/* Reordering without a drag: touch screens have no reliable
-                      one (long-press fights the system gestures) and the
-                      keyboard arrows need the focus on the grip first. Same
-                      move+save path, disabled at the visible ends. */}
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    title="上移"
-                    aria-label={`上移 ${n.name}`}
-                    disabled={!visibleNeighbour(order, visible, n.id, -1)}
-                    onClick={() => shift(n, -1)}
-                  >
-                    <ChevronUp />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    title="下移"
-                    aria-label={`下移 ${n.name}`}
-                    disabled={!visibleNeighbour(order, visible, n.id, 1)}
-                    onClick={() => shift(n, 1)}
-                  >
-                    <ChevronDown />
-                  </Button>
-                  <Button variant="ghost" size="xs" disabled={!canProvision} onClick={() => setInstalling(n)} title="安装 Agent" aria-label="安装 Agent">
-                    <Download /> 安装
-                  </Button>
-                  <Button variant="ghost" size="xs" onClick={() => setEditing(n)} title="编辑服务器" aria-label="编辑服务器">
-                    <Pencil /> 编辑
-                  </Button>
-                  <Button variant="ghost" size="xs" onClick={() => setBilling(n)} title="续费设置" aria-label="续费设置">
-                    <CalendarClock /> 续费
-                  </Button>
-                  <Button variant="ghost" size="icon" onClick={() => setDeleting(n)} title="删除服务器" aria-label="删除服务器">
-                    <Trash2 className="text-destructive" />
-                  </Button>
-                </TableCell>
               </TableRow>
             ))}
             {nodes.length === 0 && (
               <TableRow>
-                <TableCell colSpan={7} className="py-10 text-center text-sm text-muted-foreground">
+                <TableCell colSpan={6} className="py-10 text-center text-sm text-muted-foreground">
                   还没有服务器，右上角添加
                 </TableCell>
               </TableRow>
             )}
             {needle && nodes.length > 0 && !visible.length && (
               <TableRow>
-                <TableCell colSpan={7} className="py-10 text-center text-sm text-muted-foreground">
+                <TableCell colSpan={6} className="py-10 text-center text-sm text-muted-foreground">
                   没有匹配的服务器
                 </TableCell>
               </TableRow>
@@ -396,19 +406,16 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
       {creating && (
         <CreateNode
           onClose={() => setCreating(false)}
-          onSaved={refresh}
+          onSaved={(node) => { refresh(); setInstalling(node) }}
         />
       )}
       {editing && (
         <NodeForm
+          active={!billing}
           node={editing}
           onClose={() => setEditing(null)}
           onSaved={refresh}
-          onOpenBilling={() => {
-            const target = editing
-            setEditing(null)
-            setBilling(target)
-          }}
+          onOpenBilling={() => setBilling(byId.get(editing.id) ?? editing)}
         />
       )}
       {billing && (
@@ -418,7 +425,7 @@ export function Nodes({ nodes, refresh, site, canProvision, go }: {
 
       {installing && (
         <InstallDialog
-          node={installing}
+          node={byId.get(installing.id) ?? installing}
           site={site}
           onClose={() => setInstalling(null)}
           onRotated={refresh}

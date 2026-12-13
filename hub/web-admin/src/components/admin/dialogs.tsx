@@ -17,23 +17,25 @@ import type { Settings } from "./settings"
 
 export function CreateNode({ onClose, onSaved }: {
   onClose: () => void
-  onSaved: () => void
+  onSaved: (node: Pick<Node, "id" | "name">) => void
 }) {
+  const [publish, setPublish] = useState(false)
   const [name, setName] = useState("")
   const [saving, setSaving] = useState(false)
 
   async function save(e: React.FormEvent) {
     e.preventDefault()
+    if ([...name.trim()].length > 64) return toast.error("名称最多 64 个字符")
     if (!name.trim()) return toast.error("请填写服务器名称")
     setSaving(true)
     try {
-      await api("/nodes", {
+      const { id } = await api<{ id: number }>("/nodes", {
         method: "POST",
-        body: JSON.stringify({ name: name.trim() }),
+        body: JSON.stringify({ name: name.trim(), public: publish }),
       })
       toast.success("服务器已添加")
       onClose()
-      onSaved()
+      onSaved({ id, name: name.trim() })
     } catch (e) {
       toast.error((e as Error).message)
     } finally {
@@ -48,9 +50,12 @@ export function CreateNode({ onClose, onSaved }: {
           <DialogTitle>添加服务器</DialogTitle>
         </DialogHeader>
         <form className="space-y-4" onSubmit={save}>
-          <Field label="名称">
+          <Field label="名称" hint="最多 64 个字符。默认仅管理员可见。">
             <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="香港 · 甲商家" />
           </Field>
+          <label className="flex items-center gap-2 text-sm">
+            <Switch checked={publish} onCheckedChange={setPublish} /> 向访客展示名称、标签和运行数据
+          </label>
           <DialogFooter className="border-t pt-4">
             <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
             <Button type="submit" disabled={saving}>添加</Button>
@@ -61,7 +66,8 @@ export function CreateNode({ onClose, onSaved }: {
   )
 }
 
-export function NodeForm({ node, onClose, onSaved, onOpenBilling }: {
+export function NodeForm({ active, node, onClose, onSaved, onOpenBilling }: {
+  active: boolean
   node: Node
   onClose: () => void
   onSaved: () => void
@@ -69,6 +75,7 @@ export function NodeForm({ node, onClose, onSaved, onOpenBilling }: {
 }) {
   const [form, setForm] = useState(node)
   const [limitGib, setLimitGib] = useState(String(node.traffic_limit / GIB || ""))
+  const [carry, setCarry] = useState(true)
   const [resetDay, setResetDay] = useState(String(node.traffic_reset_day || 1))
   const [saving, setSaving] = useState(false)
   const gib = (bytes: number) => String(Number((bytes / GIB).toFixed(3)))
@@ -100,15 +107,11 @@ export function NodeForm({ node, onClose, onSaved, onOpenBilling }: {
     }
     setSaving(true)
     try {
-      // The correction belongs to the new reset period, so its day is saved
-      // first.
-      if (Object.keys(patch).length) {
-        await api(`/nodes/${node.id}`, { method: "PUT", body: JSON.stringify(patch) })
-      }
-      if (Object.keys(correction).length) {
-        await api(`/nodes/${node.id}/traffic`, {
+      const corrected = Object.keys(correction).length > 0
+      if (Object.keys(patch).length || corrected) {
+        await api(`/nodes/${node.id}`, {
           method: "PUT",
-          body: JSON.stringify(correction),
+          body: JSON.stringify({ ...patch, carry_month: carry, traffic: corrected ? correction : undefined }),
         })
       }
       toast.success("服务器设置已保存")
@@ -122,7 +125,7 @@ export function NodeForm({ node, onClose, onSaved, onOpenBilling }: {
   }
 
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
+    <Dialog open={active} onOpenChange={(open) => !open && onClose()}>
       <DialogContent onOpenAutoFocus={(e) => e.preventDefault()} className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>{node.name}</DialogTitle>
@@ -147,7 +150,7 @@ export function NodeForm({ node, onClose, onSaved, onOpenBilling }: {
             </Field>
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="每月重置日" hint="1–31。修改重置日会清零当前周期已累计流量（总流量不变），如需保留请展开下方「流量校正」填回">
+            <Field label="每月重置日" hint="1–31。修改后默认保留当前周期已用量，总流量不变。">
               <Input type="number" min={1} max={31} value={resetDay} onChange={(e) => setResetDay(e.target.value)} />
             </Field>
             <Field label="备注" hint="仅管理员可见">
@@ -162,6 +165,11 @@ export function NodeForm({ node, onClose, onSaved, onOpenBilling }: {
               <Input value={form.group ?? ""} onChange={(e) => set("group", e.target.value)} placeholder="香港" list="node-groups" />
             </Field>
           </div>
+          {Number(resetDay) !== node.traffic_reset_day && (
+            <label className="flex items-center gap-2 text-sm"><Switch checked={carry} onCheckedChange={setCarry} />
+              保留当前用量（关闭后切换周期会清零，手动校正优先）
+            </label>
+          )}
           <details className="rounded-lg border bg-muted/30 px-3 py-2.5">
             <summary className="cursor-pointer text-sm font-medium">流量校正</summary>
             <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
@@ -213,6 +221,7 @@ export function BillingForm({ node, onClose, onSaved }: {
   const [form, setForm] = useState(node)
   // Text rather than a number: a numeric state cannot represent an empty field,
   // so clearing it would snap back to 0 mid-entry. Empty means free.
+  const once = form.billing_cycle === "once"
   const [price, setPrice] = useState(node.price > 0 ? String(node.price) : "")
   const [saving, setSaving] = useState(false)
   const set = <K extends keyof Node>(k: K, v: Node[K]) => setForm((f) => ({ ...f, [k]: v }))
@@ -226,8 +235,8 @@ export function BillingForm({ node, onClose, onSaved }: {
           price: Math.max(0, Number(price) || 0),
           currency: form.currency,
           billing_cycle: form.billing_cycle,
-          expires_at: form.expires_at || null,
-          auto_renew: form.auto_renew,
+          expires_at: once ? null : form.expires_at || null,
+          auto_renew: !once && form.auto_renew,
         })),
       })
       toast.success("续费设置已保存")
@@ -280,8 +289,8 @@ export function BillingForm({ node, onClose, onSaved }: {
                 </SelectContent>
               </Select>
             </Field>
-            <Field label="到期时间">
-              <Input type="date" value={form.expires_at ?? ""} onChange={(e) => set("expires_at", e.target.value)} />
+            <Field label="到期时间" hint={once ? "保存一次性付款将清除日期并关闭自动续期" : undefined}>
+              <Input type="date" disabled={once} value={once ? "" : form.expires_at ?? ""} onChange={(e) => set("expires_at", e.target.value)} />
             </Field>
           </div>
           {/* Renewal is per node and off by default: a machine still up past its
@@ -293,7 +302,7 @@ export function BillingForm({ node, onClose, onSaved }: {
                 过期后服务器仍在线时，到期日按付款周期整周期顺延，并推送提醒
               </span>
             </span>
-            <Switch checked={form.auto_renew} onCheckedChange={(v) => set("auto_renew", v)} />
+            <Switch disabled={once} checked={!once && form.auto_renew} onCheckedChange={(v) => set("auto_renew", v)} />
           </label>
         </div>
         <DialogFooter>
@@ -405,7 +414,7 @@ export function RegisterDialog({ site, reg, onClose }: {
         <div className="space-y-4">
           <p className="text-sm text-muted-foreground">
             开一个一小时的注册窗口。期间这条命令在任意机器上跑一次，那台机器就会自己出现在
-            列表里，名字取自它的 hostname。命令里没有任何一台机器的凭证，可以直接进循环。
+            列表里，名称取自主机名，新节点默认私有。命令含临时注册密钥，请勿公开或转发。
           </p>
           {command ? (
             <div className="space-y-2">
@@ -454,7 +463,7 @@ export function RegisterDialog({ site, reg, onClose }: {
 }
 
 export function InstallDialog({ node, site, onClose, onRotated }: {
-  node: Node
+  node: Pick<Node, "id" | "name"> & Partial<Pick<Node, "online" | "last_seen">>
   site: string
   onClose: () => void
   onRotated: () => void
@@ -463,6 +472,8 @@ export function InstallDialog({ node, site, onClose, onRotated }: {
   // command's credential is read when the dialog opens. A read, not the
   // reissue: displaying the command must not retire what the running agent
   // holds; the button below does that, deliberately.
+  const [readFailed, setReadFailed] = useState(false)
+  const [attempt, retry] = useState(0)
   const [token, setToken] = useState("")
   // Text rather than a number, and named for it: a bare `setInterval` shadows
   // the global the rest of this file's countdowns reach for.
@@ -475,9 +486,13 @@ export function InstallDialog({ node, site, onClose, onRotated }: {
   const [proxy, setProxy] = useState<string | null>(null)
   const [proxyOn, setProxyOn] = useState(false)
   useEffect(() => {
+    let current = true
     api<{ token: string }>(`/nodes/${node.id}/token`)
-      .then((t) => setToken(t.token))
-      .catch(() => setToken(""))
+      .then((t) => { if (current) { setToken(t.token); setReadFailed(!t.token) } })
+      .catch(() => { if (current) setReadFailed(true) })
+    return () => { current = false }
+  }, [node.id, attempt])
+  useEffect(() => {
     api<Settings>("/settings")
       .then((s) => {
         const stored = String(s.github_proxy ?? "")
@@ -513,6 +528,7 @@ export function InstallDialog({ node, site, onClose, onRotated }: {
     setRotating(true)
     try {
       const fresh = await api<{ token: string }>(`/nodes/${node.id}/token`, { method: "POST" })
+      setReadFailed(false)
       setToken(fresh.token)
       setConfirmRotate(false)
       toast.success("凭证已换发，需用新命令重装")
@@ -558,12 +574,14 @@ export function InstallDialog({ node, site, onClose, onRotated }: {
           </div>
           <div className="space-y-2">
             <Label className="text-sm font-medium">安装命令</Label>
-            <p className="text-sm text-muted-foreground">在目标服务器上以 root 执行（Linux）：</p>
+            <p className="text-sm text-muted-foreground">在目标 Linux 服务器以 root 执行。命令含凭据，请勿公开或转发。</p>
             <pre className="h-28 overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-muted/40 p-3 text-xs leading-relaxed select-all">
               {/* The token read failed, or the dialog is still reading it;
                   reissuing is the operator's explicit choice below. */}
-              {command || "凭证读取中，或不可读取——可换发后显示"}
+              {command || (readFailed ? "凭证暂时无法读取，请先重试。重试不会使旧凭证失效。" : "凭证读取中…")}
             </pre>
+            {readFailed && <Button disabled={rotating} onClick={() => { setReadFailed(false); retry((n) => n + 1) }}>重试读取</Button>}
+            <p role="status" className="text-sm">{node.online ? "已接入，当前在线" : node.last_seen ? "已接入，当前离线" : "第二步 · 安装后等待首次上报。可关闭窗口，在列表查看状态。"}</p>
           </div>
           <div className="flex items-center justify-between gap-4 rounded-lg border bg-muted/30 px-3 py-2.5 text-sm">
             <span>
@@ -572,7 +590,7 @@ export function InstallDialog({ node, site, onClose, onRotated }: {
                 旧凭证立即作废，agent 掉线，需用新命令重装
               </span>
             </span>
-            <Button variant="outline" size="sm" disabled={rotating} onClick={() => setConfirmRotate(true)}>
+            <Button variant="outline" size="sm" disabled={rotating || (!token && !readFailed)} onClick={() => setConfirmRotate(true)}>
               换发
             </Button>
           </div>

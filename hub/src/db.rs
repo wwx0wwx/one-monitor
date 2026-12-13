@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS node (
   -- command whenever it is asked, so it has to be able to read it back.
   token         TEXT    NOT NULL UNIQUE,
   sort          INTEGER NOT NULL DEFAULT 0,
-  public        INTEGER NOT NULL DEFAULT 1,
+  public        INTEGER NOT NULL DEFAULT 0,
   price         REAL    NOT NULL DEFAULT 0,
   currency      TEXT    NOT NULL DEFAULT 'USD',
   billing_cycle TEXT    NOT NULL DEFAULT 'monthly',
@@ -403,7 +403,7 @@ pub struct DuplicateNodeName;
 
 impl std::fmt::Display for DuplicateNodeName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "a server with this name already exists")
+        write!(f, "服务器名称已存在，请换一个名称")
     }
 }
 
@@ -512,7 +512,7 @@ pub struct Node {
     #[serde(default)]
     pub id: i64,
     pub name: String,
-    #[serde(default = "yes")]
+    #[serde(default)]
     pub public: bool,
     #[serde(default)]
     pub sort: i64,
@@ -596,13 +596,12 @@ pub struct Node {
     pub node_group: String,
 }
 
-fn yes() -> bool {
-    true
-}
-
 /// Omitted settings stay unchanged. An explicit null clears the expiry date.
 #[derive(Deserialize, Default)]
 pub struct NodePatch {
+    #[serde(default)]
+    pub carry_month: bool,
+    pub traffic: Option<TrafficPatch>,
     pub name: Option<String>,
     pub sort: Option<i64>,
     pub public: Option<bool>,
@@ -1032,7 +1031,8 @@ impl Db {
         } else {
             let mut picked = None;
             for n in 2..100 {
-                let cand = format!("{base_name}-{n}");
+                let suffix = format!("-{n}");
+                let cand = base_name.chars().take(64 - suffix.len()).collect::<String>() + &suffix;
                 if !Self::name_exists(&tx, &cand, None)? {
                     picked = Some(cand);
                     break;
@@ -1094,17 +1094,29 @@ impl Db {
                 anyhow::bail!(DuplicateNodeName);
             }
         }
+        let today = Local::now().date_naive();
+        if let Some(day) = n.traffic_reset_day.filter(|_| n.carry_month) {
+            if let Some(old) = tx
+                .query_row("SELECT traffic_reset_day FROM node WHERE id=?1", [id], |r| r.get::<_, u32>(0))
+                .optional()?
+            {
+                tx.execute(
+                    "UPDATE traffic SET month_start=?2 WHERE node_id=?1 AND month_start=?3",
+                    params![id, period_start(today, day).to_string(), period_start(today, old).to_string()],
+                )?;
+            }
+        }
         let found = tx.execute(
             "UPDATE node SET name=COALESCE(?2,name), sort=COALESCE(?3,sort), public=COALESCE(?4,public),
                              price=COALESCE(?5,price), currency=COALESCE(?6,currency),
                              billing_cycle=COALESCE(?7,billing_cycle),
-                             expires_at=CASE WHEN ?8 THEN ?9 ELSE expires_at END,
+                             expires_at=CASE WHEN COALESCE(?7,billing_cycle)='once' THEN NULL WHEN ?8 THEN ?9 ELSE expires_at END,
                              remark=COALESCE(?10,remark), traffic_limit=COALESCE(?11,traffic_limit),
                              traffic_mode=COALESCE(?12,traffic_mode),
                              traffic_reset_day=COALESCE(?13,traffic_reset_day),
                              notify=COALESCE(?14,notify), tag=COALESCE(?15,tag),
                              node_group=COALESCE(?16,node_group),
-                             auto_renew=COALESCE(?17,auto_renew)
+                             auto_renew=CASE WHEN COALESCE(?7,billing_cycle)='once' THEN 0 ELSE COALESCE(?17,auto_renew) END
              WHERE id=?1",
             params![
                 id,
@@ -1126,6 +1138,9 @@ impl Db {
                 n.auto_renew
             ],
         )?;
+        if let Some(patch) = &n.traffic {
+            Self::apply_traffic(&tx, id, patch, today)?;
+        }
         tx.commit()?;
         Ok(found > 0)
     }
@@ -1140,13 +1155,19 @@ impl Db {
         Ok(())
     }
 
-    pub fn reorder_nodes(&self, ids: &[i64]) -> Result<()> {
+    pub fn reorder_nodes(&self, ids: &[i64], expected: Option<&[i64]>) -> Result<()> {
         let unique: HashSet<_> = ids.iter().collect();
         if unique.len() != ids.len() {
             anyhow::bail!("node order contains duplicates");
         }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        if let Some(expected) = expected {
+            let mut query = tx.prepare("SELECT id FROM node ORDER BY sort,id")?;
+            let current =
+                query.query_map([], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            anyhow::ensure!(current == expected, "节点顺序已变更，请刷新后重试");
+        }
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM node", [], |r| r.get(0))?;
         if count as usize != ids.len() {
             anyhow::bail!("node order must include every node");
@@ -1425,14 +1446,22 @@ impl Db {
     ///
     /// False when no node has this id.
     pub fn set_traffic(&self, node_id: i64, p: &TrafficPatch) -> Result<bool> {
-        let conn = self.conn();
+        Self::apply_traffic(&self.conn(), node_id, p, Local::now().date_naive())
+    }
+
+    fn apply_traffic(
+        conn: &Connection,
+        node_id: i64,
+        p: &TrafficPatch,
+        today: chrono::NaiveDate,
+    ) -> Result<bool> {
         let Some(reset_day): Option<u32> = conn
             .query_row("SELECT traffic_reset_day FROM node WHERE id=?1", [node_id], |r| r.get(0))
             .optional()?
         else {
             return Ok(false);
         };
-        let period = period_start(Local::now().date_naive(), reset_day).to_string();
+        let period = period_start(today, reset_day).to_string();
         conn.execute(
             "UPDATE traffic SET total_rx=COALESCE(?2,total_rx), total_tx=COALESCE(?3,total_tx),
                  month_rx=COALESCE(?4,CASE WHEN month_start=?6 THEN month_rx ELSE 0 END),
@@ -2603,9 +2632,9 @@ mod tests {
             "INSERT INTO setting (key, value) VALUES ('a', ''), ('b', 'plain'), ('c', x'00ff10'), \
                                   ('backup_checksum', 'whatever a previous backup left here');
              INSERT INTO setting (key, value) VALUES ('z', '中文 \"quotes\" and a newline\nin the middle');
-             INSERT INTO node (id, name, token, created_at, price, remark, expires_at) \
-                                  VALUES (1, 'n', 'tok', 1, 2.5, '', NULL);
-             INSERT INTO node (id, name, token, created_at, price, sort) VALUES (2, 'n2', 'tok2', -5, -0.125, -9);
+             INSERT INTO node (id, name, token, created_at, price, remark, expires_at, public) \
+                                  VALUES (1, 'n', 'tok', 1, 2.5, '', NULL, 1);
+             INSERT INTO node (id, name, token, created_at, price, sort, public) VALUES (2, 'n2', 'tok2', -5, -0.125, -9, 1);
              INSERT INTO traffic (node_id, boot_id, total_rx) VALUES (1, 'boot', 9007199254740993), (2, '', -1);
              INSERT INTO metric VALUES (1, 60, 0.0, 0, 0, 0, 0, 0, 0, 0, 0);
              INSERT INTO ping_task (id, name, target, interval) VALUES (3, 'p', '1.1.1.1:443', 60);
@@ -3009,6 +3038,19 @@ mod tests {
     }
 
     #[test]
+    fn edit_preserves_exact_live_bytes_and_applies_corrections_together() {
+        let db = db();
+        let id = node(&db, 1);
+        db.set_traffic(id, &TrafficPatch { month_tx: Some(5_000_000_001), ..Default::default() }).unwrap();
+        let patch = serde_json::from_value(serde_json::json!({"traffic_reset_day":15,"carry_month":true,"traffic":{"month_rx":123},"billing_cycle":"once","auto_renew":true,"expires_at":"2030-01-02"})).unwrap();
+        db.update_node(id, &patch).unwrap();
+        let traffic = db.all_traffic();
+        assert_eq!((traffic[&id].month_tx, traffic[&id].month_rx), (5_000_000_001, 123));
+        let n = db.node(id).unwrap().unwrap();
+        assert!(!n.auto_renew && n.expires_at.is_none());
+    }
+
+    #[test]
     fn partial_edits_keep_other_settings_and_live_counters() {
         let db = db();
         let id = node(&db, 1);
@@ -3068,15 +3110,16 @@ mod tests {
         let db = db();
         let (a, b, c) = (node(&db, 1), node(&db, 1), node(&db, 1));
         let order = || db.nodes().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
-        db.reorder_nodes(&[c, a, b]).unwrap();
+        db.reorder_nodes(&[c, a, b], Some(&[a, b, c])).unwrap();
+        assert!(db.reorder_nodes(&[b, a, c], Some(&[a, b, c])).is_err());
         assert_eq!(order(), vec![c, a, b]);
 
         // Every rejected input leaves the existing order intact. The partial list
         // matters most: a stale tab would otherwise renumber around a node it never
         // saw.
-        assert!(db.reorder_nodes(&[a, a, c]).is_err(), "duplicates");
-        assert!(db.reorder_nodes(&[a, b]).is_err(), "a node left out");
-        assert!(db.reorder_nodes(&[a, b, 9999]).is_err(), "an id that is not a node");
+        assert!(db.reorder_nodes(&[a, a, c], None).is_err(), "duplicates");
+        assert!(db.reorder_nodes(&[a, b], None).is_err(), "a node left out");
+        assert!(db.reorder_nodes(&[a, b, 9999], None).is_err(), "an id that is not a node");
         assert_eq!(order(), vec![c, a, b]);
         // A node added afterwards goes to the end rather than wherever sort 0
         // places it.

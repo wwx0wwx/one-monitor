@@ -145,14 +145,12 @@ try {
   // 4. A node through the panel; the install dialog reads its token on demand.
   await page.getByRole("button", { name: "添加服务器" }).click()
   await page.locator("[role=dialog] input").first().fill("e2e-main")
-  await page.locator("[role=dialog] button", { hasText: "添加" }).last().click()
-  await page.waitForTimeout(1200)
   const tokenReply = page.waitForResponse((r) => /\/api\/nodes\/\d+\/token$/.test(r.url()))
-  await page.locator('button[aria-label="安装 Agent"]').first().click()
+  await page.locator("[role=dialog] button", { hasText: "添加" }).last().click()
   const token = (await (await tokenReply).json()).token
   check("panel: install dialog reads the token", /^[0-9a-f]{64}$/.test(token))
   await page.keyboard.press("Escape").catch(() => {})
-  await page.locator("[role=dialog] button", { hasText: "关闭" }).click().catch(() => {})
+  await page.getByRole("dialog").waitFor({state:"hidden"})
 
   // 5. An agent: the real protocol over a real socket, reporting 42% CPU.
   const agent = new WebSocket(`ws://127.0.0.1:${HUB_PORT}/api/agent/ws`, {
@@ -189,7 +187,9 @@ try {
     await page.getByRole("button", { name: "添加服务器" }).click()
     await page.locator("[role=dialog] input").first().fill(name)
     await page.locator("[role=dialog] button", { hasText: "添加" }).last().click()
-    await page.waitForTimeout(1000)
+    await page.getByText(/第二步/).waitFor()
+    await page.keyboard.press("Escape")
+    await page.getByRole("dialog").waitFor({state:"hidden"})
   }
   async function setGroup(name, group) {
     const row = page.locator("table tbody tr", { hasText: name }).first()

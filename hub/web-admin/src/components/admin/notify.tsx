@@ -1,5 +1,5 @@
 // Notifications: channels, templates, the offline-nodes picker.
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { ChevronRight, Eye, EyeOff, Send } from "lucide-react"
 import { toast } from "sonner"
 
@@ -80,18 +80,16 @@ export function OfflineNodes({ nodes, refresh }: { nodes: Node[]; refresh: () =>
   // tallest thing on the notification page.
   const [open, setOpen] = useState(false)
 
-  async function apply(targets: Node[], on: boolean) {
+  const [retry, setRetry] = useState<{ failed: Node[]; on: boolean } | null>(null)
+  async function apply(targets: Node[], on: boolean, again = false) {
     setBusy(true)
+    const changed = targets.filter((n) => again || !!n.notify !== on)
     try {
-      // Awaited in turn, the requests would cost one round trip per server, and
-      // the two-second stream would render each one as it lands.
-      await Promise.all(
-        targets
-          .filter((n) => !!n.notify !== on)
-          .map((n) => api(`/nodes/${n.id}`, { method: "PUT", body: JSON.stringify({ notify: on }) })),
-      )
-    } catch (e) {
-      toast.error((e as Error).message)
+      const results = await Promise.allSettled(changed.map((n) =>
+        api(`/nodes/${n.id}`, { method: "PUT", body: JSON.stringify({ notify: on }) })))
+      const failed = changed.filter((_, i) => results[i].status === "rejected")
+      setRetry(failed.length ? { failed, on } : null)
+      if (!failed.length) toast.success(`成功更新 ${changed.length} 台`)
     } finally {
       refresh()
       setBusy(false)
@@ -102,11 +100,11 @@ export function OfflineNodes({ nodes, refresh }: { nodes: Node[]; refresh: () =>
   return (
     <Card className="gap-4 p-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 basis-full sm:flex-1">
           <h3 className="text-sm font-medium">离线通知</h3>
-          <p className="mt-1 text-xs text-muted-foreground">按服务器打开，默认关。已打开 {enabled} / {nodes.length} 台</p>
+          <p className="mt-1 text-xs text-muted-foreground">默认关闭。关闭后，已发出的离线告警仍会有恢复提醒。已打开 {enabled} / {nodes.length} 台</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="ghost" onClick={() => setOpen((v) => !v)}>
             {open ? "收起列表" : "展开列表"}
           </Button>
@@ -114,6 +112,10 @@ export function OfflineNodes({ nodes, refresh }: { nodes: Node[]; refresh: () =>
           <Button size="sm" variant="ghost" disabled={busy || enabled === 0} onClick={() => apply(nodes, false)}>全部关闭</Button>
         </div>
       </div>
+      {retry && <div role="alert" className="break-all text-sm">
+        未能{retry.on ? "打开" : "关闭"} {retry.failed.length} 台（其余已完成）· {retry.failed.map(n => n.name).join("、")}
+        <Button size="sm" disabled={busy} onClick={() => apply(retry.failed, retry.on, true)}>仅重试失败项</Button>
+      </div>}
       {open && nodes.length > 0 && (
         <div className="grid max-h-64 gap-x-6 gap-y-2 overflow-y-auto sm:grid-cols-2">
           {nodes.map((node) => (
@@ -126,6 +128,30 @@ export function OfflineNodes({ nodes, refresh }: { nodes: Node[]; refresh: () =>
       )}
     </Card>
   )
+}
+
+type Stamp = [string, number] | null
+type Delivery = {
+  success: number; failed: number; dropped: number
+  last_success: Stamp; last_failure: Stamp; pending: [string, boolean, number][]
+}
+function DeliveryStatus() {
+  const [state, set] = useState<Delivery | null>()
+  useEffect(() => {
+    const load = () => api<Delivery>("/notify/status").then(set, () => set(null))
+    void load()
+    const timer = setInterval(load, 15000)
+    return () => clearInterval(timer)
+  }, [])
+  const stamp = (value: Stamp) => value ? value[0] + " " + new Date(value[1] * 1000).toLocaleString() : "无"
+  if (!state) return <p className="text-xs">{state === null ? "投递状态暂不可用" : "正在读取投递状态…"}</p>
+  return <Card className="gap-2 p-5 text-sm">
+    <h3 className="font-medium">本次启动后的投递（含测试，按渠道计）</h3>
+    <p>成功 {state.success} · 最近成功 {stamp(state.last_success)}</p>
+    <p>失败 {state.failed} · 最近失败 {stamp(state.last_failure)} · 未投递丢弃 {state.dropped}</p>
+    <p className="text-xs text-muted-foreground">超过宽限期后恢复，1 小时内再次离线将防抖 30 分钟。每 30 秒检查一次，最终失败或丢弃后不会自动补发。</p>
+    {state.pending.map(([name, flap, time]) => <p key={name}>{name} · {flap ? "防抖中" : "宽限期内"} · 预计 {new Date(time * 1000).toLocaleString()} 提醒</p>)}
+  </Card>
 }
 
 export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void }) {
@@ -159,7 +185,7 @@ export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void 
     <div className="space-y-4">
       <Card className="gap-4 p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 basis-full sm:flex-1">
             <h3 className="text-sm font-medium">通知渠道</h3>
             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
               Telegram 和 Webhook 配了哪个就发哪个，也可以同时用。服务器掉线通知在下方按服务器打开；流量和到期提醒对填了额度、到期日的服务器生效。
@@ -272,6 +298,7 @@ export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void 
         </div>
       </ChannelCard>
 
+      <DeliveryStatus />
       <OfflineNodes nodes={nodes} refresh={refresh} />
 
       <Card className="gap-4 p-5">
@@ -283,7 +310,7 @@ export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void 
           <Field label="流量提醒（%）" hint="本期用量达到该比例和 100% 时各提醒一次，0 关闭">
             <Input type="number" min={0} max={100} value={text("notify_traffic")} onChange={(e) => set("notify_traffic", e.target.value)} />
           </Field>
-          <Field label="到期提醒（天）" hint="每天 09:00（按 Hub 服务器时区）汇总这么多天内到期的服务器，自动续期时也提醒，0 关闭">
+          <Field label="到期提醒（天）" hint="每天 09:00 起按 Hub 时区汇总，稍后新增或日期变化会补充提醒，自动续期时也提醒，0 关闭">
             <Input type="number" min={0} max={365} value={text("notify_expiry")} onChange={(e) => set("notify_expiry", e.target.value)} />
           </Field>
         </div>

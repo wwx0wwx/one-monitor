@@ -74,6 +74,7 @@ pub struct App {
     /// `themes` so tests point it at a tempdir instead of the working tree.
     pub secrets: PathBuf,
     /// Alerts on their way out; see `notify::send`.
+    pub delivery: Mutex<notify::Status>,
     pub notes: tokio::sync::mpsc::Sender<notify::Note>,
     /// Caps concurrent Argon2 verification per hub instance (avoids OOM floods
     /// in production without cross-test contention in parallel unit tests).
@@ -105,6 +106,7 @@ impl App {
             themes,
             secrets,
             notes,
+            delivery: Default::default(),
             confirmations: Default::default(),
             password_gate: auth::password_gate(),
         }
@@ -869,6 +871,7 @@ async fn main() -> Result<()> {
         .route("/api/sessions", get(api::sessions))
         .route("/api/sessions/{id}", delete(api::delete_session))
         .route("/api/settings", get(api::settings).put(api::save_settings))
+        .route("/api/notify/status", get(notify::status))
         .route("/api/notify/test", post(notify::test))
         .route("/api/themes", get(api::themes))
         .route("/api/themes/{short}", delete(api::delete_theme))
@@ -1158,12 +1161,6 @@ async fn housekeeping(app: Shared) {
         }
         if let Err(e) = renew_online_nodes(&app) {
             warn!("rolling expiry dates failed: {e:#}");
-        }
-        // After the roll-over, so the digest lists dates as they now stand.
-        match notify::expiry_digest(&app, Local::now()) {
-            Ok(Some(note)) => notify::send(&app, note),
-            Ok(None) => {}
-            Err(e) => warn!("expiry digest failed: {e:#}"),
         }
     }
 }

@@ -482,10 +482,40 @@ fn retry_wait(body: &str) -> Option<Duration> {
 
 /// Queues an alert without waiting, so that sign-in and housekeeping never
 /// stall behind a slow channel.
+#[derive(Default, serde::Serialize)]
+pub struct Status {
+    dropped: u64,
+    success: u64,
+    failed: u64,
+    last_success: Option<(String, i64)>,
+    last_failure: Option<(String, i64)>,
+    pending: Vec<(String, bool, i64)>,
+}
+fn tracking(app: &App) -> std::sync::MutexGuard<'_, Status> {
+    app.delivery.lock().unwrap_or_else(|e| e.into_inner())
+}
+pub async fn status(_: Admin, State(app): State<Shared>) -> Json<Value> {
+    Json(json!(*tracking(&app)))
+}
+
+fn result(app: &App, channel: &Channel, ok: bool) {
+    let mut status = tracking(app);
+    let stamp = Some((channel.name().into(), Utc::now().timestamp()));
+    if ok {
+        status.success += 1;
+        status.last_success = stamp;
+    } else {
+        status.failed += 1;
+        status.last_failure = stamp;
+    }
+}
+
 pub fn send(app: &App, mut note: Note) {
     note.time = Utc::now().timestamp();
-    if let Err(mpsc::error::TrySendError::Full(note)) = app.notes.try_send(note) {
-        warn!("notification queue is full; dropped {:?}", note.title);
+    if let Err(e) = app.notes.try_send(note) {
+        let note = e.into_inner();
+        tracking(app).dropped += 1;
+        warn!("notification queue unavailable; dropped {:?}", note.title);
     }
 }
 
@@ -509,10 +539,15 @@ pub async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
                 tokio::spawn(async move { deliver_through(&app, channel, &note).await })
             })
             .collect();
+        if deliveries.is_empty() {
+            tracking(&app).dropped += 1;
+        }
         for delivery in deliveries {
             // Nothing to observe: the task logs its own outcome, and a join
             // error is itself a panic this loop must not inherit.
-            let _ = delivery.await;
+            if delivery.await.is_err() {
+                tracking(&app).dropped += 1;
+            }
         }
     }
 }
@@ -521,8 +556,9 @@ pub async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
 async fn deliver_through(app: &App, channel: Channel, note: &Note) {
     for attempt in 1..=ATTEMPTS {
         match post(app, &channel, note).await {
-            Ok(()) => return,
+            Ok(()) => return result(app, &channel, true),
             Err(f) if !f.retry || attempt == ATTEMPTS => {
+                result(app, &channel, false);
                 warn!("{} alert {:?} not delivered: {}", channel.name(), note.title, f.reason);
                 return;
             }
@@ -550,7 +586,9 @@ pub async fn test(_: Admin, State(app): State<Shared>) -> Response {
     };
     let mut failed = Vec::new();
     for channel in &channels {
-        if let Err(f) = post(&app, channel, &note).await {
+        let posted = post(&app, channel, &note).await;
+        result(&app, channel, posted.is_ok());
+        if let Err(f) = posted {
             failed.push(format!("{}: {}", channel.name(), f.reason));
         }
     }
@@ -584,13 +622,16 @@ pub fn renewed(app: &App, items: Vec<(&str, String)>) {
 pub fn expiry_digest(app: &App, now: DateTime<Local>) -> Result<Option<Note>> {
     let days = number(app, "notify_expiry");
     let today = now.date_naive();
-    if days == 0
-        || now.hour() < 9
-        || app.db.get("notify_expiry_sent") == Some(today.to_string())
-        || channels(app).is_empty()
-    {
+    if days == 0 || now.hour() < 9 || channels(app).is_empty() {
         return Ok(None);
     }
+    let mut sent = app
+        .db
+        .checked_setting("notify_expiry_nodes")?
+        .and_then(|data| serde_json::from_str::<(NaiveDate, HashSet<(i64, NaiveDate)>)>(&data).ok())
+        .filter(|(day, _)| *day == today)
+        .map(|(_, set)| set)
+        .unwrap_or_default();
     let mut soon: Vec<(NaiveDate, String)> = app
         .db
         .nodes()?
@@ -601,11 +642,15 @@ pub fn expiry_digest(app: &App, now: DateTime<Local>) -> Result<Option<Note>> {
                 return None;
             }
             let date = n.expires_at.as_deref()?.parse::<NaiveDate>().ok()?;
-            (0..=days).contains(&(date - today).num_days()).then_some((date, n.name))
+            ((0..=days).contains(&(date - today).num_days()) && sent.insert((n.id, date)))
+                .then_some((date, n.name))
         })
         .collect();
+    if soon.is_empty() {
+        return Ok(None);
+    }
     soon.sort();
-    app.db.set("notify_expiry_sent", &today.to_string())?;
+    app.db.set("notify_expiry_nodes", &serde_json::to_string(&(today, sent))?)?;
     let items = soon
         .iter()
         .map(|(date, name)| {
@@ -718,6 +763,11 @@ pub async fn watch(app: Shared) {
     let mut ticker = tokio::time::interval(SWEEP);
     loop {
         ticker.tick().await;
+        match tokio::task::block_in_place(|| expiry_digest(&app, Local::now())) {
+            Ok(Some(note)) => send(&app, note),
+            Ok(None) => {}
+            Err(e) => warn!("expiry digest failed: {e:#}"),
+        }
         // Synchronous database work, kept off the runtime threads like a report.
         match tokio::task::block_in_place(|| sweep(&app, &mut watch, Utc::now().timestamp())) {
             Ok(notes) => notes.into_iter().for_each(|note| send(&app, note)),
@@ -741,11 +791,8 @@ pub async fn watch(app: Shared) {
 fn sweep(app: &App, watch: &mut Watch, now: i64) -> Result<Vec<Note>> {
     let online: HashSet<i64> = app.agents.read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
     let nodes = app.db.nodes()?;
-    // Node ids are rowids, which SQLite hands to the next node created once the
-    // newest is deleted; state kept under a deleted id would pass that node's
-    // absence, return and traffic step to the new one.
-    // ponytail: a delete and a create within one SWEEP still inherit; key by
-    // creation time if that ever matters.
+    // Drop state for deleted nodes. New ids come from the durable sequence.
+    let mut pending = Vec::new();
     let ids: HashSet<i64> = nodes.iter().map(|n| n.id).collect();
     watch.absent.retain(|id, _| ids.contains(id));
     watch.returned.retain(|id, _| ids.contains(id));
@@ -772,11 +819,15 @@ fn sweep(app: &App, watch: &mut Watch, now: i64) -> Result<Vec<Note>> {
         let since = *watch.absent.entry(node.id).or_insert(now);
         let flapping = watch.returned.get(&node.id).is_some_and(|back| since - back < FLAP_WINDOW);
         let wait = if flapping { FLAP_GRACE } else { grace };
+        if armed && node.notify && node.down_since == 0 && now - since < wait {
+            pending.push((node.name.clone(), flapping, since + wait));
+        }
         if armed && node.notify && node.down_since == 0 && now - since >= wait {
             app.db.set_down_since(node.id, node.last_seen)?;
             down.push((node.name.as_str(), format!("最后上报 {}", clock(node.last_seen))));
         }
     }
+    tracking(app).pending = pending;
     let mut notes: Vec<Note> = [batch("offline", "🔴", "离线", down), batch("online", "🟢", "恢复在线", up)]
         .into_iter()
         .flatten()
@@ -1230,6 +1281,11 @@ mod tests {
         assert_eq!(note.title, "⏳ 2 台节点即将到期");
         assert_eq!(note.message, "today · 2026-09-15 今天到期\nsoon · 2026-09-20 还剩 5 天");
         assert!(expiry_digest(&app, at(10)).unwrap().is_none(), "once per day");
+
+        let id = node(&app, "added", false, 0);
+        app.db.set_expiry(id, "2026-09-15").unwrap();
+        assert!(expiry_digest(&app, at(11)).unwrap().unwrap().title.contains("added"));
+        assert!(expiry_digest(&app, at(11)).unwrap().is_none());
 
         // UTF-8 byte budget keeps multi-byte CJK messages strictly within MESSAGE_BYTES.
         let long_cjk = "测".repeat(1200);

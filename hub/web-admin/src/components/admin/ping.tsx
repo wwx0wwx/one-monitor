@@ -52,7 +52,7 @@ export function Ping({ nodes }: { nodes: Node[] }) {
     setSaving(true)
     try {
       await api("/ping-tasks", { method: "POST", body: JSON.stringify({ ...editing, interval: parsedInterval }) })
-      toast.success("已保存，正在下发")
+      toast.success(editing.nodes?.length ? "已保存，正在下发" : "已存为草稿，尚未运行")
       setEditing(null)
       load()
     } catch (e) {
@@ -109,7 +109,7 @@ export function Ping({ nodes }: { nodes: Node[] }) {
                 <TableCell className="sticky left-0 z-10 bg-background font-medium group-hover:bg-muted/50">{t.name}</TableCell>
                 <TableCell className="tnum text-sm">{t.target}</TableCell>
                 <TableCell className="tnum text-sm">{t.interval}s</TableCell>
-                <TableCell className="text-sm text-muted-foreground">{t.nodes.length} 台</TableCell>
+                <TableCell className="text-sm text-muted-foreground">{t.nodes.length ? t.nodes.length + " 台" : "草稿 · 尚未运行"}</TableCell>
                 <TableCell className="text-right whitespace-nowrap">
                   <Button variant="ghost" size="icon" onClick={() => openEditor(t)} title="编辑监控" aria-label="编辑监控"><Pencil /></Button>
                   <Button variant="ghost" size="icon" onClick={() => setDeleting(t)} title="删除监控" aria-label="删除监控">
@@ -165,7 +165,7 @@ export function Ping({ nodes }: { nodes: Node[] }) {
                   <Input type="number" min="5" max="3600" value={intervalText} onChange={(e) => setIntervalText(e.target.value)} />
                 </Field>
               </div>
-              <Field label="目标地址" hint="host:port">
+              <Field label="目标地址" hint="由选中的服务器发起 TCP 连接，例如 example.com:443，不填网址。更换目标会另建历史，旧记录保留至过期。">
                 <Input value={editing.target ?? ""} onChange={(e) => setEditing({ ...editing, target: e.target.value })} placeholder="112.13.210.86:443" />
               </Field>
               <div className="space-y-2">

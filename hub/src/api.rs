@@ -180,13 +180,25 @@ fn visible_nodes(app: &App, full: bool) -> Result<Vec<Value>, anyhow::Error> {
     // One traffic query and one lock for the whole list, since this is what every
     // visitor to the public page loads.
     let nodes = app.db.nodes()?;
+    let billing = full || app.db.checked_setting("billing_public")?.as_deref() == Some("on");
     let traffic = app.db.all_traffic();
     let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
     let none = Traffic::default();
     Ok(nodes
         .iter()
         .filter(|n| full || n.public)
-        .map(|n| node_view(n, agents.get(&n.id), traffic.get(&n.id).unwrap_or(&none), full))
+        .map(|n| {
+            let mut view = node_view(n, agents.get(&n.id), traffic.get(&n.id).unwrap_or(&none), full);
+            if !billing {
+                if let Some(object) = view.as_object_mut() {
+                    for key in ["price", "currency", "billing_cycle", "expires_at"] {
+                        object.remove(key);
+                    }
+                    object.insert("billing_hidden".into(), json!(true));
+                }
+            }
+            view
+        })
         .collect())
 }
 
@@ -792,6 +804,13 @@ pub async fn create_node(
     // The same filter a machine registering itself passes: a theme that renders
     // names as HTML would otherwise run the operator's own markup in the hub's
     // origin, beside the administrator's session.
+    if node.name.trim().chars().count() > 64 {
+        return bad("服务器名称最多 64 个字符");
+    }
+    if node.billing_cycle == "once" {
+        node.auto_renew = false;
+        node.expires_at = None;
+    }
     node.name = crate::db::reported_text(node.name.trim(), 64).trim().to_owned();
     if node.name.is_empty() {
         return bad("name is required");
@@ -964,6 +983,9 @@ pub async fn update_node(
     if let Some(name) = &mut node.name {
         // As in `create_node`: the panel's own input gets the filter a
         // registering machine's does, and may not take a name already in use.
+        if name.trim().chars().count() > 64 {
+            return bad("服务器名称最多 64 个字符");
+        }
         *name = crate::db::reported_text(name.trim(), 64).trim().to_owned();
         if name.is_empty() {
             return bad("name is required");
@@ -984,6 +1006,11 @@ pub async fn update_node(
     }
     if let Some(message) = expiry_error(node.expires_at.as_ref().and_then(|v| v.as_deref())) {
         return bad(message);
+    }
+    if node.traffic.as_ref().is_some_and(|p| {
+        [p.total_rx, p.total_tx, p.month_rx, p.month_tx].into_iter().flatten().any(|v| v < 0)
+    }) {
+        return bad("流量不能为负数");
     }
     match app.db.update_node(id, &node) {
         Ok(true) => {
@@ -1007,6 +1034,7 @@ pub async fn update_node(
 
 #[derive(Deserialize)]
 pub struct NodeOrder {
+    expected: Option<Vec<i64>>,
     ids: Vec<i64>,
 }
 
@@ -1014,7 +1042,7 @@ pub struct NodeOrder {
 /// that renumbers rather than here: re-reading the node list first would only
 /// race the write it guards.
 pub async fn reorder_nodes(_: Admin, State(app): State<Shared>, Json(order): Json<NodeOrder>) -> Response {
-    match app.db.reorder_nodes(&order.ids) {
+    match app.db.reorder_nodes(&order.ids, order.expected.as_deref()) {
         Ok(()) => {
             invalidate_snapshot(&app);
             Json(json!({"ok": true})).into_response()
@@ -1186,6 +1214,7 @@ const READABLE_SETTINGS: &[&str] = &[
     "site_name",
     "site_description",
     "public_page",
+    "billing_public",
     "auto_join_ping",
     "geoip_provider",
     "geoip_account_id",
@@ -1851,6 +1880,10 @@ pub async fn settings(_: Admin, State(app): State<Shared>) -> Json<Value> {
     // entire settings form, naming a field that was never edited. The readers
     // already hold the defaults `prune` and the data page use, so they answer
     // here as well.
+    out.insert(
+        "billing_public".into(),
+        json!(if app.db.get("billing_public").as_deref() == Some("on") { "on" } else { "off" }),
+    );
     out.insert("public_page".into(), json!(if app.public_page() { "on" } else { "off" }));
     out.insert("retention_metrics_days".into(), json!(app.db.retention_metrics_days().to_string()));
     out.insert("retention_ping_days".into(), json!(app.db.retention_ping_days().to_string()));
@@ -1952,6 +1985,7 @@ fn setting_error(app: &App, key: &str, value: &Value) -> Option<String> {
         // Read as on unless it is exactly "off", so a value that is neither
         // would be stored, read back as a setting that was made, and leave the
         // status page public for whoever meant to close it.
+        "billing_public" if !matches!(value, "on" | "off") => Some("请选择是否公开账单".into()),
         "public_page" if !matches!(value, "on" | "off") => Some("public_page must be on or off".into()),
         "auto_join_ping" if !matches!(value, "on" | "off") => Some("auto join must be on or off".into()),
         "cf_connecting_ip" if !matches!(value, "on" | "off") => {
@@ -2799,7 +2833,9 @@ mod tests {
         assert_eq!(public.len(), 1, "a node marked private must not be listed");
         assert_eq!(public[0]["name"], "open");
         // Disclosing the token would let any visitor impersonate the node.
-        for hidden in ["ip", "remark", "hostname", "token"] {
+        for hidden in
+            ["ip", "remark", "hostname", "token", "price", "currency", "billing_cycle", "expires_at"]
+        {
             assert!(public[0].get(hidden).is_none(), "{hidden} must not be public");
         }
         assert!(
@@ -2818,6 +2854,10 @@ mod tests {
         assert_eq!(admin.len(), 2);
         assert_eq!(admin[0]["ip"], "198.51.100.9");
         assert_eq!(admin[0]["remark"], "secret note");
+        assert_eq!(public[0]["billing_hidden"], true);
+        assert!(admin[0].get("price").is_some());
+        app.db.set("billing_public", "on").unwrap();
+        assert!(visible_nodes(&app, false).unwrap()[0].get("price").is_some());
     }
 
     #[tokio::test]
@@ -2949,15 +2989,18 @@ mod tests {
     fn the_shared_snapshot_keeps_the_two_audiences_apart() {
         let app = app();
         let open = node(&app, "open", true);
-        node(&app, "hidden", false);
+        node(&app, "private-test-node", false);
         app.db.save_facts(open, &json!({"hostname": "vps-1"}), "198.51.100.9").unwrap();
 
         let public = live_snapshot(&app, false);
         let admin = live_snapshot(&app, true);
         // Caching must never let one audience's payload reach the other.
         assert!(!public.as_str().contains("198.51.100.9"), "the public frame must carry no address");
-        assert!(!public.as_str().contains("hidden"), "the public frame must carry no private node");
-        assert!(admin.as_str().contains("198.51.100.9") && admin.as_str().contains("hidden"));
+        assert!(
+            !public.as_str().contains("private-test-node"),
+            "the public frame must carry no private node"
+        );
+        assert!(admin.as_str().contains("198.51.100.9") && admin.as_str().contains("private-test-node"));
 
         // Two reads over unchanged data prove nothing, since a rebuild returns the
         // same bytes, so the data is modified first.
@@ -3036,7 +3079,7 @@ mod tests {
         let added: Node = serde_json::from_value(json!({"name": "added"})).unwrap();
         // The defaults the panel relies on by omitting them, `public` above all:
         // the alternative would publish a node that was never published.
-        assert!(added.public);
+        assert!(!added.public);
         assert_eq!(added.billing_cycle, "monthly");
         assert_eq!(added.traffic_reset_day, 1);
 
@@ -3091,7 +3134,7 @@ mod tests {
         let node = app.db.nodes().unwrap().into_iter().find(|n| n.id == id).unwrap();
         assert_eq!(node.name, "web-01");
         // Registered nodes take the panel's defaults rather than `Node::default()`.
-        assert!(node.public);
+        assert!(!node.public);
         assert_eq!(node.traffic_reset_day, 1);
 
         // An hour later the same key is worthless, which is what makes leaving the
