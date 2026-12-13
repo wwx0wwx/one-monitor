@@ -15,6 +15,9 @@ import {
   axisBytes, axisTop, bytes, clockFor, quarters, cpuName, CYCLES, FOREVER, money, osName, rate, timeTicks,
 } from "@/lib/format"
 
+import { mean, percentage, withGaps, type Totals } from "@/lib/history"
+
+type HistoryData = { metrics: Point[]; ping: PingPoint[]; probes: Probes; loss?: Loss; step?: number; stats?: Record<string, Totals>; received?: string }
 type Point = {
   ts: number
   cpu: number
@@ -173,12 +176,13 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
   // Probes switched off. Hiding a slow one is what makes the fast ones readable,
   // as the axis rescales to what remains.
   const [hiddenProbes, setHiddenProbes] = useState<number[]>([])
-  const [data, setData] = useState<{ metrics: Point[]; ping: PingPoint[]; probes: Probes; loss?: Loss } | null>(null)
+  const [data, setData] = useState<HistoryData | null>(null)
   // Retained rather than folded into an empty result: a refused request and an
   // empty window are different answers, and the hub has reason to refuse this one
   // -- it caps how many history windows it builds concurrently, since each holds
   // the connection the agents report through. Rendered as an empty window, a 503
   // would misdirect the reader.
+  const [stale, setStale] = useState(false)
   const [failed, setFailed] = useState("")
   // Where the brush has been dragged, so the axis reticks for the visible span
   // rather than retaining the whole window's ticks.
@@ -211,15 +215,17 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
       clearTimeout(timer)
       if (!active || inFlight || (!initial && document.visibilityState === "hidden")) return
       inFlight = true
-      api<{ metrics: Point[]; ping: PingPoint[]; probes: Probes; loss?: Loss }>(path)
+      api<HistoryData>(path)
         .then((next) => {
           if (!active) return
-          setData(next)
+          setData({ ...next, received: new Date().toLocaleString() })
+          setStale(false)
           setFailed("")
           wait = nextRefreshWait(wait, true)
         })
         .catch((e: Error) => {
           if (!active) return
+          if (!initial) setStale(true)
           if (initial) {
             setFailed(e.message || "网络错误")
             setData({ metrics: [], ping: [], probes: {} })
@@ -269,7 +275,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
 
   // The hub answers in seconds; the time axis requires milliseconds.
   const metricRows = useMemo(
-    () => (data?.metrics ?? []).map((m) => ({ ...m, ts: m.ts * 1_000 })),
+    () => withGaps(data?.metrics ?? [], data?.step),
     [data],
   )
 
@@ -279,7 +285,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
   // their totals as tops, where fullness is the entire question.
   const tops = useMemo(() => {
     const max = (pick: (m: Point) => number) =>
-      metricRows.reduce((hi, m) => Math.max(hi, pick(m)), 0)
+      (data?.metrics ?? []).reduce((hi, m) => Math.max(hi, pick(m)), 0)
     return {
       // A floor of 4%, or a machine that never exceeds 0.4% would get an axis of
       // 0-0.4 and render every scheduler blip as a peak. Capped at 100.
@@ -287,7 +293,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
       // Base 1024, so the steps are round in the unit `axisBytes` prints.
       rate: axisTop(max((m) => Math.max(m.net_rx, m.net_tx)), 1024, 1024),
     }
-  }, [metricRows])
+  }, [data])
 
   const shownProbes = useMemo(
     () => pingSeries.filter((s) => !hiddenProbes.includes(s.id)),
@@ -408,7 +414,8 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
             <Fact label="今日流量" value={`↓ ${bytes(node.day_rx)} · ↑ ${bytes(node.day_tx)}`} />
           </>
         )}
-        <Fact
+        <Fact label="最近上报" value={node.last_seen ? new Date(node.last_seen * 1000).toLocaleString() : "尚未接入"} />
+        {!node.billing_hidden && <Fact
           label="续费"
           value={[
             node.price > 0
@@ -416,7 +423,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
               : "免费",
             node.billing_cycle === "once" ? "无到期日" : node.expires_at ? `${node.expires_at} 到期` : FOREVER,
           ].join(" · ")}
-        />
+        />}
       </dl>
 
       {node.remark && (
@@ -466,15 +473,27 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
         </div>
       </div>
 
+      {data?.received && <p className={stale ? "text-sm text-destructive" : "text-xs text-muted-foreground"} role="status">
+        {stale && "刷新失败，正在显示旧数据 · "}历史更新于 {data.received}
+      </p>}
+      {tab === "latency" && data && !failed && <div className="space-y-1 text-xs text-muted-foreground">
+        <p>近 {hours} 小时 · TCP 建连耗时 · 成功样本均值与实测失败占比。平滑和连接断点只改变绘图。轮次仅含已上报记录。</p>
+        {Object.entries(data.stats ?? {}).map(([id, stats]) => {
+          const avg = mean(stats)
+          return <p key={id} className="break-words">
+            {data.probes?.[id] ?? id} · 均值 {avg === null ? "—" : avg.toFixed(1) + " ms"} · 实测 {stats.measured} 次 · 失败 {stats.failed} 次（{stats.measured ? percentage(100 * stats.failed / stats.measured) : "—"}）· 跳过 {stats.skipped} 次
+          </p>
+        })}
+      </div>}
       {!data ? (
         <Skeleton className="h-40 w-full" />
       ) : failed ? (
         <p className="py-8 text-center text-sm text-destructive" role="alert">读取历史数据失败：{failed}</p>
       ) : tab === "latency" ? (
         pingSeries.length === 0 ? (
-          <p className="py-8 text-center text-sm text-muted-foreground">这段时间没有延迟数据</p>
+          <p className="py-8 text-center text-sm text-muted-foreground">{Object.keys(data.stats ?? {}).length ? "本窗口均为跳过，暂无实测结果" : "这段时间没有延迟数据"}</p>
         ) : totalPings > 0 && answeredPings === 0 ? (
-          <p className="py-8 text-center text-sm text-muted-foreground">探测全部超时：目标不可达或链路丢包 100%，请检查探测目标</p>
+          <p className="py-8 text-center text-sm text-muted-foreground">实测 TCP 连接全部失败，请检查目标端口和网络</p>
         ) : answeredPings < 2 ? (
           <p className="py-8 text-center text-sm text-muted-foreground">数据积累中，稍后再看</p>
         ) : (
@@ -513,7 +532,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                       // `dataKey` is `t7`/`s7`; the loss sits at `l7`.
                       formatter={(v, name, item) => {
                         const loss = Number(item?.payload?.[`l${String(item.dataKey).slice(1)}`] ?? 0)
-                        return [`${Number(v).toFixed(1)} ms${loss > 0 ? ` · 丢 ${loss}%` : ""}`, name]
+                        return [`${Number(v).toFixed(1)} ms${loss > 0 ? ` · 失败 ${loss}%` : ""}`, name]
                       }}
                       contentStyle={{ fontSize: 12 }}
                     />
@@ -603,7 +622,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                         half its packets draws like a healthy one. */}
                     {s.loss > 0 && (
                       <span className="tabular-nums opacity-60">
-                        丢 {s.loss < 1 ? "<1" : Math.round(s.loss)}%
+                        失败 {percentage(s.loss)}
                       </span>
                     )}
                   </button>
@@ -630,7 +649,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                   formatter={(v) => [`${Number(v).toFixed(1)}%`, "CPU"]}
                   contentStyle={{ fontSize: 12 }}
                 />
-                <Area dataKey="cpu" stroke="var(--color-chart-1)" fill="var(--color-chart-1)" fillOpacity={0.15} {...SERIES} />
+                <Area dataKey="cpu" stroke="var(--color-chart-1)" fill="var(--color-chart-1)" fillOpacity={0.15} {...SERIES} connectNulls={false} />
               </AreaChart>
             </ResponsiveContainer>
           </Panel>
@@ -651,7 +670,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                   formatter={(v) => bytes(Number(v))}
                   contentStyle={{ fontSize: 12 }}
                 />
-                <Area dataKey="mem_used" name="内存" stroke="var(--color-chart-2)" fill="var(--color-chart-2)" fillOpacity={0.15} {...SERIES} />
+                <Area dataKey="mem_used" name="内存" stroke="var(--color-chart-2)" fill="var(--color-chart-2)" fillOpacity={0.15} {...SERIES} connectNulls={false} />
               </AreaChart>
             </ResponsiveContainer>
           </Panel>
@@ -683,8 +702,8 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                   formatter={(v) => rate(Number(v))}
                   contentStyle={{ fontSize: 12 }}
                 />
-                <Line dataKey="net_rx" name="下行" stroke="var(--color-ok)" {...SERIES} />
-                <Line dataKey="net_tx" name="上行" stroke="var(--color-chart-1)" {...SERIES} />
+                <Line dataKey="net_rx" name="下行" stroke="var(--color-ok)" {...SERIES} connectNulls={false} />
+                <Line dataKey="net_tx" name="上行" stroke="var(--color-chart-1)" {...SERIES} connectNulls={false} />
               </LineChart>
             </ResponsiveContainer>
           </Panel>
@@ -703,7 +722,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                   formatter={(v) => bytes(Number(v))}
                   contentStyle={{ fontSize: 12 }}
                 />
-                <Area dataKey="disk_used" name="硬盘" stroke="var(--color-chart-2)" fill="var(--color-chart-2)" fillOpacity={0.15} {...SERIES} />
+                <Area dataKey="disk_used" name="硬盘" stroke="var(--color-chart-2)" fill="var(--color-chart-2)" fillOpacity={0.15} {...SERIES} connectNulls={false} />
               </AreaChart>
             </ResponsiveContainer>
           </Panel>

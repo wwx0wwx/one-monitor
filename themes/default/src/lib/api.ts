@@ -21,7 +21,10 @@ export type Metrics = {
   procs: number
 }
 
+export const preview = typeof location !== "undefined" && new URLSearchParams(location.search).get("visitor") === "1"
+
 export type Node = {
+  billing_hidden?: boolean
   id: number
   name: string
   sort: number
@@ -92,7 +95,7 @@ async function fetchWithTimeout(path: string, init?: RequestInit): Promise<Respo
   const control = new AbortController()
   const timer = setTimeout(() => control.abort(), TIMEOUT)
   try {
-    return await fetch(path, { ...init, signal: control.signal })
+    return await fetch(path, { ...init, credentials: preview ? "omit" : "same-origin", signal: control.signal })
   } catch (e) {
     if (control.signal.aborted) throw new ApiError(0, "请求超时")
     // Nothing answered at all -- no connection, or the one there was dropped.
@@ -187,6 +190,7 @@ export function useNodes() {
   // callers since this tab loaded. The hub also ends the stream, so this surfaces
   // on the fallback fetch the reconnect starts; a close allows a client to
   // re-query its state but cannot compel it.
+  const [identity, setIdentity] = useState<boolean | null>(null)
   const [closed, setClosed] = useState(false)
 
   useEffect(() => {
@@ -208,7 +212,9 @@ export function useNodes() {
       }
     }
 
-    const receive = (list: Node[]) => {
+    const receive = (list: Node[], admin: boolean) => {
+      if (stopped) return
+      setIdentity(admin)
       const safe = safeNodes(list)
       recordSpeedSample(safe)
       setNodes(safe)
@@ -217,12 +223,16 @@ export function useNodes() {
     }
 
     const fetchOnce = () =>
-      api<{ nodes: Node[] }>("/nodes")
-        .then((d) => receive(d.nodes))
+      api<{ nodes: Node[]; admin: boolean }>("/nodes")
+        .then((d) => receive(d.nodes, d.admin))
         .catch((e: Error) => {
+          if (stopped) return
           setError(e.message)
           if (e instanceof ApiError && e.status === 401) {
             stop()
+            clearSpeedSamples()
+            setNodes(null)
+            setIdentity(false)
             setClosed(true)
           }
         })
@@ -242,7 +252,8 @@ export function useNodes() {
         return
       }
       socket.onmessage = (event) => {
-        receive(JSON.parse(event.data).nodes)
+        const frame = JSON.parse(event.data)
+        receive(frame.nodes, frame.admin)
         // The stream has returned; the poll was only covering for it.
         if (poll) {
           clearInterval(poll)
@@ -256,10 +267,11 @@ export function useNodes() {
         retry = setTimeout(connect, 5000)
       }
     }
-    connect()
+    if (preview) poll = setInterval(fetchOnce, 5000)
+    else connect()
 
     return stop
   }, [])
 
-  return { nodes, error, closed }
+  return { nodes, error, closed, identity }
 }

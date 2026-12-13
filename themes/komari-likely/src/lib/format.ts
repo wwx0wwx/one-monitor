@@ -78,7 +78,7 @@ export function daysUntil(date?: string | null): number | null {
  */
 export const FOREVER = "∞"
 
-const SYMBOLS: Record<string, string> = { USD: "$", CNY: "¥", EUR: "€", GBP: "£", JPY: "¥" }
+const SYMBOLS: Record<string, string> = { USD: "$", EUR: "€", GBP: "£" }
 
 export function money(amount: number, currency: string): string {
   return `${SYMBOLS[currency] ?? ""}${amount.toFixed(2)}${SYMBOLS[currency] ? "" : ` ${currency}`}`

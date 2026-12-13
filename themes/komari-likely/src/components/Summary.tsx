@@ -5,7 +5,7 @@ import { deployed } from "@/components/NodeCard"
 import { Card } from "@/components/ui/card"
 import { speedSeriesFor, type Node } from "@/lib/api"
 import { bytes, percent, rate } from "@/lib/format"
-import { summarizeCost, useCnyTable } from "@/lib/fx"
+import { cnyPer, summarizeCost, useCnyTable } from "@/lib/fx"
 import { cn } from "@/lib/utils"
 
 function Tile({ icon: Icon, label, title, className, children }: {
@@ -85,8 +85,8 @@ function Spark({ series }: { series: { values: number[]; className: string }[] }
   )
 }
 
-export function Summary({ nodes, showCost, showBusiest = true }: {
-  nodes: Node[]
+export function Summary({ offset, nodes, showCost, showBusiest = true }: {
+  offset?: string; nodes: Node[]
   showCost?: boolean
   showBusiest?: boolean
 }) {
@@ -103,7 +103,10 @@ export function Summary({ nodes, showCost, showBusiest = true }: {
   // remaining value. Already-expired and one-time servers contribute zero daily
   // cost so the two numbers stay consistent.
   const table = useCnyTable()
-  const cost = !table ? (table === undefined ? undefined : null) : summarizeCost(nodes, table)
+  const rates = table ?? { date: "", fetchedAt: 0, usd: {} }
+  const cost = summarizeCost(nodes, rates)
+  const omitted = [...new Set(nodes.filter((n) => n.price > 0 && n.billing_cycle !== "once"
+    && n.currency !== "CNY" && cnyPer(n.currency, rates) === null).map((n) => n.currency))]
 
   // The busiest node rather than the average: one machine at 95% is what matters,
   // and a fleet of idle ones would average it away.
@@ -136,7 +139,7 @@ export function Summary({ nodes, showCost, showBusiest = true }: {
           {online.length} / {nodes.length}
         </div>
         <div className="mt-auto pt-1 text-xs text-muted-foreground">
-          {[offline > 0 ? `${offline} 个离线` : "", never > 0 ? `${never} 个未接入` : ""].filter(Boolean).join("、") || "全部在线"}
+          {[offline > 0 ? `${offline} 个离线` : "", never > 0 ? `${never} 个未接入` : ""].filter(Boolean).join("、") || (nodes.length ? "全部在线" : "尚无节点")}
         </div>
       </Tile>
 
@@ -150,7 +153,7 @@ export function Summary({ nodes, showCost, showBusiest = true }: {
               <span>CPU {busiest.metrics.cpu.toFixed(0)}%</span>
               <span>内存 {percent(busiest.metrics.mem_used, busiest.mem_total).toFixed(0)}%</span>
               <span>磁盘 {percent(busiest.metrics.disk_used, busiest.disk_total).toFixed(0)}%</span>
-              <span className="inline-flex items-center gap-0.5" title="上下行总网速">
+              <span className="col-span-2 inline-flex items-center gap-0.5 sm:col-span-1" title="上下行总网速">
                   <ArrowUp className="size-3 shrink-0 text-muted-foreground" />
                   <ArrowDown className="size-3 shrink-0 text-muted-foreground" />
                   {rate(busiest.metrics.net_rx + busiest.metrics.net_tx).replace(" ", "")}
@@ -165,7 +168,7 @@ export function Summary({ nodes, showCost, showBusiest = true }: {
         </Tile>
       )}
 
-      <Tile icon={ArrowDownUp} label="今日流量">
+      <Tile icon={ArrowDownUp} label={"今日流量 · " + (offset ? "UTC" + offset : "Hub 时区")}>
         <Flow
           down={bytes(sum((n) => n.day_rx))}
           up={bytes(sum((n) => n.day_tx))}
@@ -202,11 +205,12 @@ export function Summary({ nodes, showCost, showBusiest = true }: {
       {showCost && (
         <Tile icon={Coins} label="每日成本" className="col-span-2 lg:col-span-1">
           <div className="tnum mt-1 text-xl font-semibold">
-            {cost === undefined || cost === null || cost.known === 0
-              ? cost === undefined ? "…" : "—"
+            {cost.known === 0
+              ? table === undefined ? "…" : "—"
               : `${cost.approx ? "≈¥" : "¥"}${cost.daily.toFixed(2)}`}
           </div>
-          {cost && cost.known > 0 && (
+          {omitted.length > 0 && <p className="break-words text-xs text-muted-foreground">未计入（缺汇率）· {omitted.join("、")}</p>}
+          {cost.known > 0 && (
             <div className="tnum mt-auto pt-1 text-xs">
               总价值 {cost.approx ? "≈" : ""}¥{cost.value.toFixed(2)}
             </div>

@@ -60,7 +60,7 @@ export function Uptime({ node, emph }: { node: Node; emph?: boolean }) {
   const down = node.last_seen ? Date.now() / 1000 - node.last_seen : 0
   const text = node.online
     ? node.metrics
-      ? `在线 ${uptime(node.metrics.uptime)}`
+      ? `已开机 ${uptime(node.metrics.uptime)}`
       : "在线"
     : down >= 60
       ? `离线 ${uptime(down)}`
@@ -240,7 +240,7 @@ export function NodeCard({ node, onOpen, show = SHOW_ALL, authed = false }: {
               right. */}
           <div className="mt-auto flex items-end justify-between gap-3 border-t pt-3">
             <Uptime node={node} emph />
-            {show.billing && (
+            {show.billing && !node.billing_hidden && (
               <div className="flex shrink-0 flex-col items-end gap-0.5">
                 <Expiry node={node} />
                 <Price node={node} />
@@ -256,7 +256,7 @@ export function NodeCard({ node, onOpen, show = SHOW_ALL, authed = false }: {
           {/* What it costs and when it falls due are the operator's entries,
               known before the machine ever reports -- and the reason such a
               server can already sit in 即将到期. */}
-          {show.billing && (
+          {show.billing && !node.billing_hidden && (
             <div className="mt-auto flex justify-end border-t pt-3">
               <div className="flex flex-col items-end gap-0.5">
                 <Expiry node={node} />

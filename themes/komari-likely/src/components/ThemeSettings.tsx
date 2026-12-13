@@ -212,7 +212,7 @@ export function ThemeSettingsButton({ settings, raw, onSave }: {
   raw?: Record<string, string>
   onSave: (patch: Record<string, string>) => Promise<void>
 }) {
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(() => new URLSearchParams(location.search).get("appearance") === "1")
   const [error, setError] = useState("")
   // Between the press on 「恢复默认」 and the one that means it.
   const [confirming, setConfirming] = useState(false)
@@ -253,8 +253,8 @@ export function ThemeSettingsButton({ settings, raw, onSave }: {
         variant="ghost"
         size="icon"
         onClick={() => setOpen((o) => !o)}
-        title="主题设置"
-        aria-label="主题设置"
+        title="访客显示设置"
+        aria-label="访客显示设置"
         aria-expanded={open}
         aria-haspopup="dialog"
         className="max-sm:size-11"
@@ -273,11 +273,11 @@ export function ThemeSettingsButton({ settings, raw, onSave }: {
               popover the desktop has always had. */}
           <div
             role="dialog"
-            aria-label="主题设置"
+            aria-label="访客显示设置"
             className="fixed inset-x-4 top-20 z-30 max-h-[80svh] space-y-3 overflow-auto rounded-lg border bg-popover p-3 text-popover-foreground shadow-lg backdrop-blur-[64px] sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80"
           >
             <div>
-              <p className="text-xs font-medium">主题设置</p>
+              <p className="text-xs font-medium">访客显示设置</p>
               <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
                 保存到服务器，对全部访客生效。
               </p>

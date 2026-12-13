@@ -8,14 +8,14 @@ import { IpCapsule } from "@/components/IpCapsule"
 import { BackgroundLayer, ThemeSettingsButton } from "@/components/ThemeSettings"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
-import { api, useNodes, type Node } from "@/lib/api"
+import { api, preview, useNodes, type Node } from "@/lib/api"
 import { CONTINENT_ORDER, continentOf, type ContinentKey } from "@/lib/continents"
 import { DisplayContext, parseThemeSettings } from "@/lib/display"
 import { appliedFilter } from "@/lib/filter"
 import { daysUntil } from "@/lib/format"
 import { chosenDark, THEME_CHOICE } from "@/lib/theme"
 
-type Me = {
+type Me = { hub_offset?: string;
   authed: boolean
   site_name: string
   site_description: string
@@ -55,7 +55,12 @@ function useNodeRoute() {
     (next: number | null) => {
       // The query rides along, so a filtered list that opens a node returns to
       // itself rather than to every machine again.
-      history.pushState({}, "", next === null ? `/${location.search}` : `/node/${next}${location.search}`)
+      if (next === null && history.state?.fromList) {
+        history.back()
+        return
+      }
+      if (next === null) history.replaceState({}, "", "/" + location.search)
+      else history.pushState({ fromList: route.id === null && !route.missing }, "", "/node/" + next + location.search)
       setRoute({ id: next, missing: false })
       scrollTo(0, 0)
     },
@@ -118,11 +123,13 @@ function useTheme() {
   }] as const
 }
 
+function setTitle(value: string) { document.title = value }
+
 export default function App() {
   const [dark, toggleTheme] = useTheme()
   const [me, setMe] = useState<Me | null>(null)
   const [meError, setMeError] = useState("")
-  const { nodes, error, closed } = useNodes()
+  const { nodes, error, closed, identity } = useNodes()
   const [open, go, missing] = useNodeRoute()
 
   const loadMe = useCallback(() => {
@@ -153,7 +160,26 @@ export default function App() {
   }, [closed, loadMe])
 
   useEffect(() => {
-    if (me && !me.public_page && !me.authed) location.href = "/admin/"
+    if (!preview && me && !me.public_page && !me.authed) location.href = "/admin/"
+  }, [me])
+
+  useEffect(() => {
+    if (me && identity !== null && me.authed !== identity) location.reload()
+  }, [me, identity])
+
+  useEffect(() => {
+    if (preview) return
+    const check = () => {
+      if (!document.hidden) void api<Me>("/me").then((fresh) => {
+        if (me && me.authed !== fresh.authed) location.reload()
+      }).catch(() => {})
+    }
+    document.addEventListener("visibilitychange", check)
+    window.addEventListener("focus", check)
+    return () => {
+      document.removeEventListener("visibilitychange", check)
+      window.removeEventListener("focus", check)
+    }
   }, [me])
 
   // The operator's display settings, saved key by key: what the hub refuses
@@ -196,18 +222,25 @@ export default function App() {
   // The filter is part of the address: a shared link opens on the same slice.
   // What the address asks for is kept as asked; whether it names a slice --
   // any -- is decided once the pills are known, below.
-  const [requested, setRequested] = useState(() => new URLSearchParams(location.search).get("group") ?? "")
-  // replaceState rather than push, so Back still leaves the site instead of
-  // unwinding every filter tried on the way.
-  const pick = (next: string) => {
-    setRequested(next)
+  const readFilter = () => {
+    const q = new URLSearchParams(location.search)
+    return { key: q.get("group") ?? "", kind: q.get("kind") ?? "" }
+  }
+  const [requested, setRequested] = useState(readFilter)
+  const pick = (key: string, kind = "group") => {
     const url = new URL(location.href)
-    if (next) url.searchParams.set("group", next)
-    else url.searchParams.delete("group")
-    history.replaceState({}, "", url)
+    if (key) {
+      url.searchParams.set("group", key)
+      url.searchParams.set("kind", kind)
+    } else {
+      url.searchParams.delete("group")
+      url.searchParams.delete("kind")
+    }
+    history.replaceState(history.state, "", url)
+    setRequested(readFilter())
   }
   useEffect(() => {
-    const sync = () => setRequested(new URLSearchParams(location.search).get("group") ?? "")
+    const sync = () => setRequested(readFilter())
     addEventListener("popstate", sync)
     return () => removeEventListener("popstate", sync)
   }, [])
@@ -222,36 +255,20 @@ export default function App() {
     return () => removeEventListener("keydown", back)
   }, [open, go])
   const groups = [...new Set(sorted.map((n) => n.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"))
-  // A group nobody files by hand: whatever expires within the week belongs to
-  // it, and leaves again on its own the day it stops being this week's problem.
-  // One-time purchases never expire and are excluded.
-  const EXPIRING = "即将到期"
+  const expiry = (n: Node) => n.billing_hidden || n.billing_cycle === "once" ? null : daysUntil(n.expires_at)
   const expiring = sorted.filter((n) => {
-    if (n.billing_cycle === "once") return false
-    const days = daysUntil(n.expires_at)
-    return days !== null && days <= 7
+    const left = expiry(n)
+    return left !== null && left >= 0 && left <= 7
   })
-  // Red once any machine has slipped past: the worse fact wins the colour.
-  const expired = expiring.some((n) => (daysUntil(n.expires_at) ?? 0) < 0)
-  // Continents file themselves: every country on the page folds into one of
-  // the seven, deduped against the operator's own groups; unlocated nodes get
-  // an explicit 「未定位」 entry so continent counts always sum to the fleet
-  // total.
+  const expired = sorted.filter((n) => (expiry(n) ?? 0) < 0)
   const knownRegions = [...new Set(sorted.map((n) => continentOf(n.country)))]
-    .filter((r): r is ContinentKey => r !== "" && !groups.includes(r))
+    .filter((r): r is ContinentKey => r !== "")
     .sort((a, b) => CONTINENT_ORDER.indexOf(a) - CONTINENT_ORDER.indexOf(b))
   const hasUnknownRegion = sorted.some((n) => !n.country)
   const regions = hasUnknownRegion ? [...knownRegions, UNKNOWN_REGION] : knownRegions
   const matchesRegion = (n: Node, region: string) =>
     region === UNKNOWN_REGION ? !n.country : continentOf(n.country) === region
-  const count = (name: string) =>
-    sorted.filter((n) =>
-      name === EXPIRING
-        ? expiring.some((e) => e.id === n.id)
-        : groups.includes(name)
-          ? n.group === name
-          : matchesRegion(n, name),
-    ).length
+  const count = (region: string) => sorted.filter((n) => matchesRegion(n, region)).length
   // The pills stay thumb-sized on a phone (44px is the smallest a finger hits
   // without missing) and drop back to their compact height from sm up, so the
   // desktop row looks exactly as it did. The RegionPicker trigger wears the
@@ -263,7 +280,7 @@ export default function App() {
   // name. The site name rather than a fixed string, since the hub lets an operator
   // rename the site.
   useEffect(() => {
-    document.title = [selected?.name, me?.site_name || "Monitor"].filter(Boolean).join(" · ")
+    setTitle([selected?.name, me?.site_name || "Monitor"].filter(Boolean).join(" · "))
   }, [selected?.name, me?.site_name])
 
   // One class on the root frosts every surface while a background picture is
@@ -305,31 +322,33 @@ export default function App() {
   )
 
   // The status page is closed and nobody is signed in: redirect to the panel.
-  if (!me.public_page && !me.authed) return null
+  if (!me.public_page && !me.authed) return preview ? <p className="p-6">访客预览 · 公开状态页已关闭</p> : null
+  if (identity !== null && identity !== me.authed) return null
 
   // What this page shows, as the operator set it from the hub.
   const ts = parseThemeSettings(me.theme)
 
-  // The pills on offer, each of which is a filter: a group, a region while
-  // region grouping is on, the expiring one while it is on and something
-  // expires. The filter applied is what the address asked for if it is one of
-  // them, and none otherwise -- see `appliedFilter`.
-  const offered = (name: string) =>
-    name === EXPIRING
-      ? ts.display.expiring && expiring.length > 0
-      : groups.includes(name) || (ts.display.region && regions.includes(name))
-  const group = appliedFilter(requested, offered)
-  const inGroup = (n: Node) =>
-    group === EXPIRING
-      ? expiring.some((e) => e.id === n.id)
-      : groups.includes(group)
-        ? n.group === group
-        : matchesRegion(n, group)
+  // Legacy addresses prefer an explicit group. New links also carry the dimension.
+  const kind = requested.kind || (groups.includes(requested.key) ? "group"
+    : requested.key === "即将到期" ? "expiry"
+    : regions.includes(requested.key) ? "region" : "country")
+  const wanted = kind === "expiry" && requested.key === "即将到期" ? "soon" : requested.key
+  const group = appliedFilter(wanted, (name) => {
+    if (kind === "country") return ts.display.region && sorted.some(n => n.country === name)
+    if (kind === "region") return ts.display.region && regions.includes(name)
+    if (kind === "expiry") return ts.display.expiring && (name === "soon" ? expiring.length > 0 : name === "past" && expired.length > 0)
+    return kind === "group" && groups.includes(name)
+  })
+  const active = (name: string, dimension: string) => kind === dimension && group === name
+  const inGroup = (n: Node) => kind === "expiry"
+    ? (group === "soon" ? expiring : expired).includes(n)
+    : kind === "group" ? n.group === group : kind === "country" ? n.country === group : matchesRegion(n, group)
   const shown = group ? sorted.filter(inGroup) : sorted
 
   return (
     <DisplayContext value={ts.display}>
-    <div className="min-h-svh">
+    <div className="relative isolate min-h-svh">
+      {preview && <p className="bg-secondary p-2 text-center text-sm">访客预览 · 不使用管理员登录信息</p>}
       <BackgroundLayer bg={ts.bg} dark={dark} />
       <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur">
         <div className="mx-auto max-w-[var(--content-w,1400px)] px-4 py-3 sm:px-6">
@@ -341,7 +360,7 @@ export default function App() {
               // name and the header's buttons off the right edge of a phone.
               <img src={ts.layout.logo} alt="" className="h-6 max-w-32 w-auto shrink-0 rounded-sm" loading="lazy" />
             )}
-            <button className="shrink-0 whitespace-nowrap font-semibold transition-opacity hover:opacity-70" onClick={() => go(null)}>
+            <button className="min-w-0 truncate font-semibold transition-opacity hover:opacity-70" onClick={() => go(null)}>
               {me.site_name || "Monitor"}
             </button>
             {me.site_description?.trim() && (
@@ -350,10 +369,10 @@ export default function App() {
             <div className="flex-1" />
             {/* Desktop displays explicit text so first-time visitors can find
                 sign-in/admin without hovering; mobile stays compact at 44px. */}
-            <Button variant="ghost" size="sm" asChild className="shrink-0 gap-1.5 max-sm:size-11 max-sm:px-0">
+            <Button variant="ghost" size="sm" asChild className="shrink-0 gap-1.5 max-sm:h-11 max-sm:px-1">
               <a href="/admin/" title={me.authed ? "进入后台" : "登录"} aria-label={me.authed ? "进入后台" : "登录"}>
-                <Wrench className="size-4" />
-                <span className="hidden sm:inline">{me.authed ? "后台" : "登录"}</span>
+                <Wrench className="hidden size-4 sm:inline" />
+                <span>{me.authed ? "后台" : "登录"}</span>
               </a>
             </Button>
             {me.authed && <ThemeSettingsButton settings={ts} raw={me.theme} onSave={saveSettings} />}
@@ -361,7 +380,7 @@ export default function App() {
               variant="ghost"
               size="icon"
               onClick={toggleTheme}
-              title="切换主题"
+              title="切换本机深浅色"
               aria-label="切换深浅色"
               className="shrink-0 max-sm:size-11"
             >
@@ -398,20 +417,25 @@ export default function App() {
           </div>
         ) : (
           <>
-            <Summary nodes={shown} showCost={me.authed || ts.display.costPublic} showBusiest={ts.display.busiest} />
-            {(groups.length > 0 || (ts.display.expiring && expiring.length > 0) || (ts.display.region && regions.length > 0)) && (
+            {requested.key && !group && <p className="text-sm text-muted-foreground">原筛选已不可用，已显示全部节点。<button className="underline" onClick={() => pick("")}>清除筛选</button></p>}
+            {group && kind === "country" && <button className={pill(true)} onClick={() => pick("")}>国家或地区 · {group} ×</button>}
+            <Summary offset={me.hub_offset} nodes={shown} showCost={me.authed || (ts.display.costPublic && shown.some((n) => !n.billing_hidden))} showBusiest={ts.display.busiest} />
+            {(groups.length > 0 || (ts.display.expiring && (expiring.length + expired.length > 0)) || (ts.display.region && regions.length > 0)) && (
               <div className="flex flex-wrap items-center gap-1.5">
                 <button onClick={() => pick("")} className={pill(group === "")}>
                   全部 {sorted.length}
                 </button>
-                {ts.display.expiring && expiring.length > 0 && (
-                  <button onClick={() => pick(group === EXPIRING ? "" : EXPIRING)} className={pill(group === EXPIRING)}>
-                    {EXPIRING} <span className={expired ? "text-red-700 dark:text-red-400" : "text-orange-700 dark:text-orange-400"}>{expiring.length}</span>
+                {ts.display.expiring && expiring.length + expired.length > 0 && <>
+                  <button onClick={() => pick(active("past", "expiry") ? "" : "past", "expiry")} disabled={!expired.length} className={pill(active("past", "expiry"))}>
+                    已过期 <span className="text-red-700 dark:text-red-400">{expired.length}</span>
                   </button>
-                )}
+                  <button onClick={() => pick(active("soon", "expiry") ? "" : "soon", "expiry")} disabled={!expiring.length} className={pill(active("soon", "expiry"))}>
+                    7 天内到期 {expiring.length}
+                  </button>
+                </>}
                 {groups.map((g) => (
-                  <button key={g} onClick={() => pick(g === group ? "" : g)} className={pill(g === group)}>
-                    {g} {count(g)}
+                  <button key={g} onClick={() => pick(active(g, "group") ? "" : g)} className={pill(active(g, "group"))}>
+                    {(regions.includes(g) || ["已过期", "7 天内到期", "即将到期"].includes(g)) ? "分组 · " : ""}{g} {sorted.filter((n) => n.group === g).length}
                   </button>
                 ))}
                 {/* Many countries would swallow the row, so they wait behind one
@@ -419,10 +443,10 @@ export default function App() {
                 {ts.display.region && regions.length > 0 && (
                   <RegionPicker
                     regions={regions}
-                    selected={regions.includes(group) ? group : ""}
-                    onSelect={(r) => pick(r === group ? "" : r)}
+                    selected={kind === "region" && regions.includes(group) ? group : ""}
+                    onSelect={(r) => pick(active(r, "region") ? "" : r, "region")}
                     countOf={count}
-                    trigger={pill(regions.includes(group))}
+                    trigger={pill(kind === "region" && regions.includes(group))}
                   />
                 )}
               </div>
@@ -430,7 +454,7 @@ export default function App() {
             {shown.length === 0 ? (
               <div className="py-16 text-center text-sm text-muted-foreground">
               <p>还没有服务器</p>
-              <p className="mt-1 text-xs">（站点管理员可从右上角「登录」进入后台，添加第一台服务器）</p>
+              <p className="mt-1 text-xs">{me.authed ? <a className="underline" href="/admin/nodes">添加第一台服务器</a> : "管理员可从右上角登录并添加服务器"}</p>
             </div>
             ) : (
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">

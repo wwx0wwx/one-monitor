@@ -65,7 +65,7 @@ function Spark({ series }: { series: { values: number[]; className: string }[] }
   )
 }
 
-export function Summary({ nodes }: { nodes: Node[] }) {
+export function Summary({ offset, nodes }: { offset?: string; nodes: Node[] }) {
   const online = nodes.filter((n) => n.online)
   // A machine that has never reported is not down -- it was never up. Counted
   // apart, so that 「3 个离线」 names three machines that stopped, and a server
@@ -93,7 +93,7 @@ export function Summary({ nodes }: { nodes: Node[] }) {
           {online.length} / {nodes.length}
         </div>
         <div className="mt-auto pt-1 text-xs text-muted-foreground">
-          {[offline > 0 ? `${offline} 个离线` : "", never > 0 ? `${never} 个未接入` : ""].filter(Boolean).join("、") || "全部在线"}
+          {[offline > 0 ? `${offline} 个离线` : "", never > 0 ? `${never} 个未接入` : ""].filter(Boolean).join("、") || (nodes.length ? "全部在线" : "尚无节点")}
         </div>
       </Tile>
 
@@ -104,7 +104,7 @@ export function Summary({ nodes }: { nodes: Node[] }) {
         </div>
       </Tile>
 
-      <Tile icon={ArrowDownUp} label="今日流量">
+      <Tile icon={ArrowDownUp} label={"今日流量 · " + (offset ? "UTC" + offset : "Hub 时区")}>
         <Flow
           down={bytes(sum((n) => n.day_rx))}
           up={bytes(sum((n) => n.day_tx))}

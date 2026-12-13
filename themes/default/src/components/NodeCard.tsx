@@ -37,7 +37,7 @@ export function deployed(node: Node) {
 export function Status({ node }: { node: Node }) {
   const down = node.last_seen ? Date.now() / 1000 - node.last_seen : 0
   const label = node.online
-    ? `在线 ${node.metrics ? uptime(node.metrics.uptime) : ""}`
+    ? `在线 · 已开机 ${node.metrics ? uptime(node.metrics.uptime) : ""}`
     : deployed(node)
       ? `离线 ${down >= 60 ? uptime(down) : ""}`
       : "未接入"
@@ -141,7 +141,7 @@ export function NodeCard({ node, onOpen, authed = false }: { node: Node; onOpen:
         {/* State right, identity left, one line each. */}
         <div className="flex shrink-0 flex-col items-end gap-1">
           <Status node={node} />
-          <Expiry node={node} />
+          {!node.billing_hidden && <Expiry node={node} />}
         </div>
       </div>
 

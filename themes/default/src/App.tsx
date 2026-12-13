@@ -5,9 +5,9 @@ import { NodeCard } from "@/components/NodeCard"
 import { Summary } from "@/components/Summary"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
-import { api, useNodes, type Node } from "@/lib/api"
+import { api, preview, useNodes, type Node } from "@/lib/api"
 
-type Me = { authed: boolean; site_name: string; site_description: string; public_page: boolean }
+type Me = { hub_offset?: string; theme?: Record<string, string>; authed: boolean; site_name: string; site_description: string; public_page: boolean }
 
 // Split out because recharts is most of this bundle and the list page draws no
 // chart. The landing page is 242 kB rather than 629 kB (77 kB gzipped against
@@ -38,7 +38,12 @@ function useNodeRoute() {
   return [
     route.id,
     (next: number | null) => {
-      history.pushState({}, "", next === null ? "/" : `/node/${next}`)
+      if (next === null && history.state?.fromList) {
+        history.back()
+        return
+      }
+      if (next === null) history.replaceState({}, "", "/" + location.search)
+      else history.pushState({ fromList: route.id === null && !route.missing }, "", "/node/" + next + location.search)
       setRoute({ id: next, missing: false })
       scrollTo(0, 0)
     },
@@ -83,11 +88,13 @@ function useTheme() {
   }] as const
 }
 
+function setTitle(value: string) { document.title = value }
+
 export default function App() {
   const [dark, toggleTheme] = useTheme()
   const [me, setMe] = useState<Me | null>(null)
   const [meError, setMeError] = useState("")
-  const { nodes, error, closed } = useNodes()
+  const { nodes, error, closed, identity } = useNodes()
   const [open, go, missing] = useNodeRoute()
 
   // Esc leaves a detail page for the list, the same trip the back button and the
@@ -127,7 +134,26 @@ export default function App() {
   }, [closed, loadMe])
 
   useEffect(() => {
-    if (me && !me.public_page && !me.authed) location.href = "/admin/"
+    if (!preview && me && !me.public_page && !me.authed) location.href = "/admin/"
+  }, [me])
+
+  useEffect(() => {
+    if (me && identity !== null && me.authed !== identity) location.reload()
+  }, [me, identity])
+
+  useEffect(() => {
+    if (preview) return
+    const check = () => {
+      if (!document.hidden) void api<Me>("/me").then((fresh) => {
+        if (me && me.authed !== fresh.authed) location.reload()
+      }).catch(() => {})
+    }
+    document.addEventListener("visibilitychange", check)
+    window.addEventListener("focus", check)
+    return () => {
+      document.removeEventListener("visibilitychange", check)
+      window.removeEventListener("focus", check)
+    }
   }, [me])
 
   const sorted = [...(nodes ?? [])].sort((a, b) => a.sort - b.sort || a.id - b.id)
@@ -144,7 +170,7 @@ export default function App() {
   // name. The site name rather than a fixed string, since the hub lets an operator
   // rename the site.
   useEffect(() => {
-    document.title = [selected?.name, me?.site_name || "Monitor"].filter(Boolean).join(" · ")
+    setTitle([selected?.name, me?.site_name || "Monitor"].filter(Boolean).join(" · "))
   }, [selected?.name, me?.site_name])
 
   // The description the operator wrote is both page copy and the meta a crawler
@@ -171,16 +197,35 @@ export default function App() {
   )
 
   // The status page is closed and nobody is signed in: redirect to the panel.
-  if (!me.public_page && !me.authed) return null
+  if (!me.public_page && !me.authed) return preview ? <p className="p-6">访客预览 · 公开状态页已关闭</p> : null
+  if (identity !== null && identity !== me.authed) return null
 
+  const picture = (input = "") => {
+    const [light, night] = input.split("|")
+    return dark ? night || light : light
+  }
+  const desktop = picture(me.theme?.bg_desktop)
+  const mobile = picture(me.theme?.bg_mobile)
   return (
-    <div className="min-h-svh">
+    <div className="relative isolate min-h-svh">
+      {preview && <p className="bg-secondary p-2 text-center text-sm">访客预览 · 不使用管理员登录信息</p>}
+      {me.theme?.bg_enabled === "on" && (desktop || mobile) && (
+        <picture className="pointer-events-none fixed inset-0 -z-10" aria-hidden="true">
+          {mobile && <source media="(max-width: 639px)" srcSet={mobile} />}
+          <img className="h-full w-full" src={desktop || mobile} alt="" style={{
+            objectFit: me.theme.bg_fit === "contain" ? "contain" : "cover",
+            objectPosition: me.theme.bg_position || "center",
+            opacity: Number(me.theme.bg_opacity ?? 100) / 100,
+            filter: "blur(" + Number(me.theme.bg_blur ?? 0) + "px)",
+          }} />
+        </picture>
+      )}
       <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur">
         <div className="mx-auto max-w-[1400px] px-4 py-3 sm:px-6">
           {/* The site name is one way back to the list; the node page also
               carries its own back button. */}
           <div className="flex items-center gap-2 sm:gap-3">
-            <button className="shrink-0 whitespace-nowrap font-semibold transition-opacity hover:opacity-70" onClick={() => go(null)}>
+            <button className="min-w-0 truncate font-semibold transition-opacity hover:opacity-70" onClick={() => go(null)}>
               {me.site_name || "Monitor"}
             </button>
             {me.site_description?.trim() && (
@@ -194,7 +239,7 @@ export default function App() {
                 <Wrench /> {me.authed ? "进入后台" : "登录"}
               </a>
             </Button>
-            <Button variant="ghost" size="icon" className="shrink-0" onClick={toggleTheme} title="切换主题" aria-label="切换深浅色">
+            <Button variant="ghost" size="icon" className="shrink-0" onClick={toggleTheme} title="切换本机深浅色" aria-label="切换深浅色">
               {dark ? <Sun /> : <Moon />}
             </Button>
           </div>
@@ -228,7 +273,7 @@ export default function App() {
           </div>
         ) : (
           <>
-            <Summary nodes={shown} />
+            <Summary offset={me.hub_offset} nodes={shown} />
             {groups.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
@@ -251,7 +296,7 @@ export default function App() {
             {shown.length === 0 ? (
               <div className="py-16 text-center text-sm text-muted-foreground">
               <p>还没有服务器</p>
-              <p className="mt-1 text-xs">（站点管理员可从右上角「登录」进入后台，添加第一台服务器）</p>
+              <p className="mt-1 text-xs">{me.authed ? <a className="underline" href="/admin/nodes">添加第一台服务器</a> : "管理员可从右上角登录并添加服务器"}</p>
             </div>
             ) : (
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
