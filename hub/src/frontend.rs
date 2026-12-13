@@ -72,7 +72,8 @@ pub async fn serve(State(app): State<Shared>, headers: HeaderMap, uri: Uri) -> R
         let req_path = path.to_owned();
         let req_known = known.map(str::to_owned);
         if let Ok(Some(response)) = tokio::task::spawn_blocking(move || {
-            let root = external_theme(&themes_dir, &theme)?;
+            let root =
+                external_theme(&themes_dir, &theme).or_else(|| external_theme(&themes_dir, "default"))?;
             disk(&root, &req_path, req_known.as_deref())
         })
         .await
@@ -312,7 +313,7 @@ const MAX_EXPANDED: u64 = 64 << 20;
 ///
 /// `expect` names the short the caller is replacing, where one is specified: an
 /// upload installs whatever it carries, an update may not.
-pub fn install<R: Read>(themes: &Path, archive: R, expect: Option<&str>) -> Result<Theme> {
+pub fn install<R: Read>(themes: &Path, archive: R, expect: Option<(&str, &str)>) -> Result<Theme> {
     let staging = themes.join(format!(".staging-{}", &random_token()[..16]));
     let installed = unpack(archive, &staging).and_then(|()| publish(themes, &staging, expect));
     if installed.is_err() {
@@ -358,7 +359,7 @@ fn unpack<R: Read>(archive: R, into: &Path) -> Result<()> {
 
 /// Checks the unpacked directory is a theme this hub can actually serve, then
 /// moves it into place under the name its manifest asks for.
-fn publish(themes: &Path, staging: &Path, expect: Option<&str>) -> Result<Theme> {
+fn publish(themes: &Path, staging: &Path, expect: Option<(&str, &str)>) -> Result<Theme> {
     let manifest = read_inside(staging, "theme.json").context("主题包里没有 theme.json")?;
     if manifest.len() > 64 * 1024 {
         bail!("theme.json 过大");
@@ -370,8 +371,10 @@ fn publish(themes: &Path, staging: &Path, expect: Option<&str>) -> Result<Theme>
     // An update replaces the theme it was invoked for. A package whose manifest
     // carries a different `short` would instead install a second theme, or
     // overwrite an unrelated one, while reporting success for the update.
-    if let Some(expected) = expect.filter(|&expected| expected != theme.short) {
-        bail!("这个包里是主题 {:?}，不是 {expected:?}", theme.short);
+    if let Some((expected, version)) = expect {
+        if theme.short != expected || theme.version != version {
+            bail!("包内主题或版本与确认的 {expected} {version} 不一致");
+        }
     }
     // The manifest's `url` is rendered by the panel as a link, so a scheme
     // other than http(s) is refused here rather than trusted to whatever the
@@ -604,13 +607,23 @@ mod tests {
         assert!(install(
             &base,
             pack(&[("theme.json", manifest), ("dist/index.html", b"v4")], None),
-            Some("nebula"),
+            Some(("nebula", "1")),
         )
         .is_err());
         assert!(!base.join("nebula").exists());
+        assert!(install(
+            &base,
+            pack(&[("theme.json", manifest), ("dist/index.html", b"wrong")], None),
+            Some(("aurora", "2"))
+        )
+        .is_err());
         assert_eq!(fs::read(base.join("aurora/dist/index.html")).unwrap(), b"v3");
-        install(&base, pack(&[("theme.json", manifest), ("dist/index.html", b"v4")], None), Some("aurora"))
-            .unwrap();
+        install(
+            &base,
+            pack(&[("theme.json", manifest), ("dist/index.html", b"v4")], None),
+            Some(("aurora", "1")),
+        )
+        .unwrap();
         assert_eq!(fs::read(base.join("aurora/dist/index.html")).unwrap(), b"v4");
 
         // Deletion is the way back out.

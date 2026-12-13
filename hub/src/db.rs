@@ -1248,6 +1248,30 @@ impl Db {
         Ok(conn.query_row("SELECT country = '' FROM node WHERE id=?1", [id], |r| r.get(0))?)
     }
 
+    pub fn replace_countries(
+        &self,
+        source: &str,
+        rows: Vec<(i64, String, String)>,
+    ) -> Result<(usize, usize)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let chosen: String =
+            tx.query_row("SELECT value FROM setting WHERE key='geoip_provider'", [], |r| r.get(0))?;
+        anyhow::ensure!(chosen == source, "来源已改变，请刷新页面");
+        let (mut hits, mut misses) = (0, 0);
+        for (id, ip, code) in rows {
+            let changed =
+                tx.execute("UPDATE node SET country=?1 WHERE id=?2 AND ip=?3", params![code, id, ip])?;
+            if code.is_empty() {
+                misses += changed;
+            } else {
+                hits += changed;
+            }
+        }
+        tx.commit()?;
+        Ok((hits, misses))
+    }
+
     /// Records the country a lookup returned, unless the node moved to another
     /// address while the lookup was outstanding. This is the same rule
     /// `save_facts` encodes in its `CASE`: the country belongs to the address it

@@ -144,12 +144,17 @@ export function Themes() {
   async function update(theme: Theme) {
     setBusy(`update:${theme.short}`)
     try {
-      const { updated, version } = await api<{ updated: boolean; version: string }>(
-        `/themes/${theme.short}/update`,
-        { method: "POST" },
-      )
-      toast.success(updated ? `${theme.name} 已更新到 ${version}` : `${theme.name} 已是最新版本 ${version}`)
-      if (updated) load()
+      const path = "/themes/" + theme.short + "/update"
+      const { current, version, downgrade } = await api<{ current: string; version: string; downgrade: boolean }>(path, { method: "POST" })
+      if (current === version) {
+        toast.success(theme.name + " 已是最新版本 " + version)
+        return
+      }
+      const action = downgrade ? "降级" : "升级"
+      if (!window.confirm(theme.name + " · " + current + " → " + version + "。确认从 GitHub " + action + "并替换当前主题？")) return
+      const result = await api<{ updated: boolean; version: string }>(path + "?" + new URLSearchParams({ from: current, to: version }), { method: "POST" })
+      toast.success(theme.name + " 当前版本 " + result.version)
+      load()
     } catch (e) {
       toast.error((e as Error).message)
     } finally {
@@ -204,7 +209,7 @@ export function Themes() {
             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
               状态页整页背景，对全部访客生效。图床直链（必须 https://），桌面与移动可各设一张，缺一张时两端共用。
               <br />
-              透明度、模糊、铺满方式在状态页右上角的「主题设置」里调整（需先登录；这个按钮由 komari-likely 这类主题提供，默认主题没有）。
+              本站主题均支持背景图。komari-likely 可在 <a className="underline" href="/?appearance=1">访客显示设置</a> 调整透明度、模糊和铺满方式。<a className="underline" href="/?visitor=1" target="_blank" rel="noreferrer">访客预览</a>
             </p>
           </div>
           <Switch

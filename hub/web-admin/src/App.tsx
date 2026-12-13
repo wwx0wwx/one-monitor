@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { api, provisioningSite, useNodes } from "@/lib/api"
 
-type Me = { authed: boolean; totp: boolean; site_name: string; public_page: boolean; site: string; can_provision: boolean }
+type Me = { initial_password_active?: boolean; authed: boolean; totp: boolean; site_name: string; public_page: boolean; site: string; can_provision: boolean }
 
 // A trailing slash is stripped and nothing else. `/admin` itself is a valid
 // address -- it renders the first section, which the sign-in success below
@@ -155,6 +155,10 @@ export default function App() {
 
       <main className="mx-auto max-w-7xl space-y-5 px-4 py-6">
         {error && <p className="text-sm text-destructive">{error}</p>}
+        {me.initial_password_active && <div className="rounded-lg border p-3 text-sm">
+          初始密码仍然有效。首次登录只删除服务器上的明文文件。
+          <Button size="sm" variant="link" onClick={() => go("/admin/security")}>立即改密</Button>
+        </div>}
         {!nodes ? (
           <Skeleton className="h-64" />
         ) : (

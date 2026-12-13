@@ -35,7 +35,9 @@ with tempfile.TemporaryDirectory() as work:
         with contextlib.closing(sqlite3.connect(path)) as conn:
             assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
             assert conn.execute("SELECT COUNT(*) FROM metric").fetchone()[0] == 64 * 88 * 1440
-            assert conn.execute("SELECT COUNT(*) FROM session").fetchone()[0] == 0
+            sessions = set(conn.execute("SELECT token_hash FROM session"))
+            assert not sessions.intersection(original)
+            assert len(sessions) == (1 if path == db else 0)
 
     hub = subprocess.Popen([binary, "--listen", addr, "--db", db], cwd=root)
     try:
@@ -49,6 +51,8 @@ with tempfile.TemporaryDirectory() as work:
         password = (root / "initial-password").read_text().strip()
         request("auth/login", {"password": password}).close()
         with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            original = set(conn.execute("SELECT token_hash FROM session"))
+            assert len(original) == 1
             conn.execute("INSERT OR REPLACE INTO setting VALUES('retention_metrics_days','90')")
             for i in range(1, 65):
                 conn.execute("INSERT INTO node(id,name,token,created_at) VALUES(?,?,?,1)", (i, str(i), secrets.token_hex(32)))

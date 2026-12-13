@@ -10,7 +10,7 @@
 //! * `dbip` -- db-ip's LITE country database, the same shape with no
 //!   credentials at all.
 //!
-//! Both local providers answer from one file under `<data>/geoip/`, refreshed
+//! Both local providers answer from separate files under `<data>/geoip/`, refreshed
 //! by hand: the manual update button is deliberate, so an operator on a
 //! metered link decides when the few megabytes are spent.
 
@@ -34,16 +34,16 @@ pub fn provider(app: &App) -> &'static str {
     }
 }
 
-/// The one file both local providers keep, beside the themes under `data/`.
-fn mmdb_path(app: &App) -> PathBuf {
+/// A provider-specific file, beside the themes under `data/`.
+fn mmdb_path(app: &App, source: &str) -> PathBuf {
     let data = app.themes.parent().map(Path::to_path_buf).unwrap_or_default();
-    data.join("geoip").join("country.mmdb")
+    data.join("geoip").join(format!("country.{source}.mmdb"))
 }
 
 /// The cached reader, opened at most once per file. `Arc` rather than a bare
 /// `Reader` because the lookup path hands clones out under the lock instead of
 /// holding it for the duration of a query.
-type Cached = Option<Arc<Reader<Vec<u8>>>>;
+type Cached = Option<(PathBuf, Arc<Reader<Vec<u8>>>)>;
 static READER: OnceLock<Mutex<Cached>> = OnceLock::new();
 
 /// Drops the cached reader, so the next lookup opens the file on disk again.
@@ -54,15 +54,16 @@ pub fn forget() {
     }
 }
 
-fn reader(app: &App) -> Option<Arc<Reader<Vec<u8>>>> {
+fn reader(app: &App, source: &str) -> Option<Arc<Reader<Vec<u8>>>> {
     let cell = READER.get_or_init(|| Mutex::new(None));
     let mut held = cell.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = held.as_ref() {
+    let path = mmdb_path(app, source);
+    if let Some((_, existing)) = held.as_ref().filter(|(key, _)| *key == path) {
         return Some(existing.clone());
     }
-    let opened = Reader::open_readfile(mmdb_path(app)).ok()?;
+    let opened = Reader::open_readfile(&path).ok()?;
     let shared = Arc::new(opened);
-    *held = Some(shared.clone());
+    *held = Some((path, shared.clone()));
     Some(shared)
 }
 
@@ -79,12 +80,39 @@ pub enum Lookup {
 /// a local one and its database is present. `Miss` leaves the badge hidden
 /// without any outbound request; `Online` tells the caller to use ipinfo.io.
 pub fn lookup(app: &App, ip: &str) -> Lookup {
-    match provider(app) {
+    let source = provider(app);
+    match source {
         "ipinfo" => return Lookup::Online,
         "maxmind" | "dbip" => {}
         _ => return Lookup::Miss,
     }
-    let Some(reader) = reader(app) else { return Lookup::Miss };
+    let Some(reader) = reader(app, source) else { return Lookup::Miss };
+    resolve(&reader, ip)
+}
+
+pub fn recalculate(app: &App) -> Result<(usize, usize)> {
+    let source = provider(app);
+    if !matches!(source, "maxmind" | "dbip") {
+        bail!("请先选择本地地理库");
+    }
+    let db = reader(app, source).ok_or_else(|| anyhow::anyhow!("请先下载所选来源的数据库"))?;
+    let rows = app
+        .db
+        .nodes()?
+        .into_iter()
+        .filter(|n| !n.ip.is_empty())
+        .map(|n| {
+            let code = match resolve(&db, &n.ip) {
+                Lookup::Found(code) => code,
+                _ => String::new(),
+            };
+            (n.id, n.ip, code)
+        })
+        .collect::<Vec<_>>();
+    app.db.replace_countries(source, rows)
+}
+
+fn resolve(reader: &Reader<Vec<u8>>, ip: &str) -> Lookup {
     let Ok(address) = ip.parse::<IpAddr>() else { return Lookup::Miss };
     let code = reader
         .lookup(address)
@@ -100,7 +128,7 @@ pub fn lookup(app: &App, ip: &str) -> Lookup {
 /// When the local database was last replaced, and how large it is: what the
 /// settings page shows beside the update button. `None` when there is no file.
 pub fn database_state(app: &App) -> Option<(i64, i64)> {
-    let meta = std::fs::metadata(mmdb_path(app)).ok()?;
+    let meta = std::fs::metadata(mmdb_path(app, provider(app))).ok()?;
     Some((
         meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64,
         meta.len() as i64,
@@ -109,8 +137,8 @@ pub fn database_state(app: &App) -> Option<(i64, i64)> {
 
 /// Where each provider publishes. db-ip's LITE database is named by month and
 /// published a few days into it, so the previous month is asked for as well.
-fn download_url(app: &App) -> (String, Option<(String, String)>) {
-    match provider(app) {
+fn download_url(app: &App, source: &str) -> (String, Option<(String, String)>) {
+    match source {
         "maxmind" => (
             "https://download.maxmind.com/geoip/databases/GeoLite2-Country/update?db_format=mmdb".into(),
             Some((
@@ -156,11 +184,14 @@ const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 /// becomes the one lookups read.
 pub async fn download(app: &App) -> Result<(String, i64)> {
     let name = provider(app);
+    if name == "unavailable" {
+        bail!("无法读取地理库来源");
+    }
     if name == "ipinfo" {
         bail!("ipinfo 是在线接口，没有本地数据库可更新");
     }
-    let (urls, credentials) = download_url(app);
-    let dest = mmdb_path(app);
+    let (urls, credentials) = download_url(app, name);
+    let dest = mmdb_path(app, name);
     std::fs::create_dir_all(dest.parent().expect("geoip/ under data/"))?;
     // Named per call rather than fixed: two updates that overlap then write
     // two files, and one abandoned below cannot take the other's with it.
@@ -320,6 +351,15 @@ mod tests {
         assert_eq!(std::fs::metadata(&dst).unwrap().len(), 16, "truncated at the cap");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_provider_has_a_private_path_and_recalculation_is_source_bound() {
+        let app = App::for_test(crate::db::Db::open(":memory:").unwrap());
+        assert_ne!(mmdb_path(&app, "maxmind"), mmdb_path(&app, "dbip"));
+        app.db.set("geoip_provider", "dbip").unwrap();
+        assert!(app.db.replace_countries("maxmind", Vec::new()).is_err());
+        assert!(recalculate(&app).is_err());
     }
 
     #[test]

@@ -116,6 +116,15 @@ export function SettingsTab() {
   const savedProvider = String(saved?.geoip_provider ?? "ipinfo")
   const providerDirty = provider !== savedProvider
 
+  async function recalculate() {
+    if (!window.confirm("按当前本地地理库重算所有已知 IP 的国家，未命中的旧标记会清除。继续？")) return
+    setUpdating(true)
+    try {
+      const r = await api<{ found: number; missed: number }>("/geoip/recalculate", { method: "POST" })
+      toast.success("已定位 " + r.found + " 台，未命中 " + r.missed + " 台")
+    } catch (e) { toast.error((e as Error).message) } finally { setUpdating(false) }
+  }
+
   async function updateGeoip() {
     setUpdating(true)
     try {
@@ -287,13 +296,15 @@ export function SettingsTab() {
             <Button size="sm" variant="secondary" disabled={updating || providerDirty} onClick={updateGeoip}>
               <RefreshCw className={updating ? "animate-spin" : ""} /> {updating ? "更新中…" : "更新数据库"}
             </Button>
+            <Button size="sm" variant="secondary" disabled={updating || providerDirty || !s.geoip_updated} onClick={recalculate}>重算现有节点</Button>
+            <p className="w-full text-xs text-muted-foreground">更换来源或更新数据库后，现有国家标记保持不变，点击重算才会刷新。旧版未标注来源的地理库需要重新下载。</p>
             {providerDirty ? (
               <span className="text-xs text-amber-600 dark:text-amber-400">
                 请先点击上方「保存识别设置」，再下载更新本地数据库
               </span>
             ) : s.geoip_updated ? (
               <span className="text-xs text-muted-foreground">
-                当前数据库 {bytes(Number(s.geoip_size))}，更新于 {new Date(Number(s.geoip_updated) * 1000).toLocaleString()}
+                当前数据库 {GEOIP_PROVIDERS[provider]} · {bytes(Number(s.geoip_size))}，更新于 {new Date(Number(s.geoip_updated) * 1000).toLocaleString()}
               </span>
             ) : (
               <span className="text-xs text-muted-foreground">还没有本地数据库，点更新下载</span>

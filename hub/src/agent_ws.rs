@@ -344,6 +344,7 @@ fn locate(app: Shared, node_id: i64, ip: String) {
         // A local provider answers without a request; ipinfo stays online. A
         // local provider without its database or with an unmapped address stops
         // here (`Miss`) and never falls back to ipinfo.io.
+        let source = crate::geo::provider(&app);
         let cc = match crate::geo::lookup(&app, &ip) {
             crate::geo::Lookup::Found(cc) => cc,
             crate::geo::Lookup::Miss => return debug!("node {node_id}: local GeoIP missed {ip}"),
@@ -358,6 +359,9 @@ fn locate(app: Shared, node_id: i64, ip: String) {
                 }
             }
         };
+        if source != crate::geo::provider(&app) {
+            return;
+        }
         if cc.len() != 2 || !cc.bytes().all(|b| b.is_ascii_uppercase()) {
             return debug!("node {node_id}: {ip} resolved to no country");
         }

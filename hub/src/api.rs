@@ -427,10 +427,8 @@ fn invalidate_snapshot(app: &App) {
 /// open to anonymous callers, and nothing once either ceases to hold.
 ///
 /// Both are checked every tick rather than at the handshake alone, because a
-/// socket outlives both answers. The admin frame carries every node's token in
-/// the clear, so one outliving its session would distribute credentials that
-/// survive revocation -- the same gap `reset_token` closes on the agent side by
-/// dropping its sender. The public frame is what an operator withdraws by
+/// socket outlives both answers. An admin frame includes private node data.
+/// The public frame is what an operator withdraws by
 /// switching the status page off, and a socket opened a minute earlier would
 /// continue sending it for as long as the tab stayed open: `live_ws` refuses new
 /// anonymous connections from that moment and `nodes` answers them 401, leaving
@@ -771,6 +769,9 @@ pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Json<Value> {
     // description, how its page is to look and its public address are the
     // operator's, and a caller who is nobody gets none of them. The sign-in
     // page needs no more than it is closed and whether a code is asked for.
+    if authed {
+        me["initial_password_active"] = json!(app.db.get("initial_password_active").as_deref() == Some("on"));
+    }
     if authed || public_page {
         let facts = site_facts(&app);
         for (key, value) in facts.as_object().into_iter().flatten() {
@@ -782,6 +783,7 @@ pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Json<Value> {
         // the browser's address is the only one available and the panel falls
         // back to its own origin.
         me["site"] = json!(app.site);
+        me["hub_offset"] = json!(Local::now().format("%:z").to_string());
     } else {
         me["site_name"] = json!("");
         me["site_description"] = json!("");
@@ -1469,6 +1471,11 @@ async fn restore(app: &Shared, path: &str, insist: bool) -> Result<(), anyhow::E
         } else {
             app.db.check_backup(&source)?;
         }
+        // Strip stale credentials on the verified staging file, before
+        // any reader can observe the replacement database.
+        rusqlite::Connection::open(&source)?.execute_batch(
+            "BEGIN; DELETE FROM session; DELETE FROM setting WHERE key IN ('register_key','register_until'); COMMIT;"
+        )?;
         app.db.restore_from(&source)
     })
     .await?
@@ -1699,14 +1706,24 @@ fn newer(a: &str, b: &str) -> bool {
 /// The version after the prefix is the manifest's `version` with an optional
 /// `v` in front: `theme-default-v1.2.3` against `1.2.3`. See [`newer`] for how
 /// two of them order.
-pub async fn update_theme(_: Admin, State(app): State<Shared>, Path(short): Path<String>) -> Response {
-    match update(&app, &short).await {
-        Ok((updated, version)) => Json(json!({"updated": updated, "version": version})).into_response(),
+#[derive(Deserialize)]
+pub struct Upgrade {
+    from: Option<String>,
+    to: Option<String>,
+}
+pub async fn update_theme(
+    _: Admin,
+    State(app): State<Shared>,
+    Path(short): Path<String>,
+    Query(request): Query<Upgrade>,
+) -> Response {
+    match update(&app, &short, request).await {
+        Ok(response) => Json(response).into_response(),
         Err(e) => bad(&format!("{e:#}")),
     }
 }
 
-async fn update(app: &App, short: &str) -> Result<(bool, String), anyhow::Error> {
+async fn update(app: &App, short: &str, request: Upgrade) -> anyhow::Result<Value> {
     use anyhow::{bail, Context};
 
     let installed = crate::frontend::themes(app)?
@@ -1759,10 +1776,13 @@ async fn update(app: &App, short: &str) -> Result<(bool, String), anyhow::Error>
     let Some((tag, version, digest)) = newest else {
         bail!("{owner}/{repo} 的 releases 里没有 {prefix} 开头、带 {ARCHIVE} 的版本");
     };
-    // Equal means up to date; anything else is installed, including a
-    // deliberate downgrade, since the release is what the author published.
-    if version == installed.version {
-        return Ok((false, installed.version));
+    if request.to.is_none() || version == installed.version {
+        return Ok(
+            json!({"updated":false,"current":installed.version,"version":version,"downgrade":newer(&installed.version,&version)}),
+        );
+    }
+    if request.from.as_ref() != Some(&installed.version) || request.to.as_ref() != Some(&version) {
+        bail!("版本已经变化，请重新确认");
     }
 
     // Through the panel's GitHub proxy when one is configured, the archive being
@@ -1789,12 +1809,19 @@ async fn update(app: &App, short: &str) -> Result<(bool, String), anyhow::Error>
     // constrained to the theme it may replace. The built-in theme has no
     // directory until this runs: updating it writes one, which then serves in
     // place of the embedded copy until it is deleted.
+    let _upload = THEME_UPLOAD.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+    if !crate::frontend::themes(app)?
+        .iter()
+        .any(|t| t.short == short && t.version == installed.version && t.url == installed.url)
+    {
+        bail!("主题已变更，请重新确认");
+    }
     let (themes, short) = (app.themes.clone(), short.to_owned());
     let theme = tokio::task::spawn_blocking(move || {
-        crate::frontend::install(&themes, std::io::Cursor::new(archive), Some(&short))
+        crate::frontend::install(&themes, std::io::Cursor::new(archive), Some((&short, &version)))
     })
     .await??;
-    Ok((true, theme.version))
+    Ok(json!({"updated":true,"version":theme.version}))
 }
 
 /// The thumbnail the theme list displays, where the theme provides one. A theme
@@ -2118,6 +2145,7 @@ pub async fn save_settings(
                 Err(e) => return fail(e),
             };
             writes.push(("admin_password_hash".into(), hashed));
+            writes.push(("initial_password_active".into(), "off".into()));
             // Rotating the main password retires any old recovery password
             // unless the same request explicitly sets a new one.
             if !changing_recovery {
@@ -2175,6 +2203,16 @@ pub async fn save_settings(
 /// Fetches the selected GeoIP provider's local database, on the operator's
 /// click. The download itself is async I/O; nothing holds a database
 /// connection while it runs.
+pub async fn geoip_recalculate(_: Admin, State(app): State<Shared>) -> Response {
+    match tokio::task::block_in_place(|| crate::geo::recalculate(&app)) {
+        Ok((found, missed)) => {
+            invalidate_snapshot(&app);
+            Json(json!({"found":found,"missed":missed})).into_response()
+        }
+        Err(e) => bad(&e.to_string()),
+    }
+}
+
 pub async fn geoip_update(_: Admin, State(app): State<Shared>) -> Response {
     match crate::geo::download(&app).await {
         Ok((provider, size)) => Json(json!({

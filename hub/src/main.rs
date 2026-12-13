@@ -880,6 +880,7 @@ async fn main() -> Result<()> {
         .route("/api/db", get(api::db_stats))
         .route("/api/db/backup", get(api::db_backup))
         .route("/api/db/vacuum", post(api::db_vacuum))
+        .route("/api/geoip/recalculate", post(api::geoip_recalculate))
         .route("/api/geoip/update", post(api::geoip_update))
         .fallback(frontend::serve)
         // A report is a few hundred bytes; anything larger is not a report.
@@ -1077,6 +1078,7 @@ pub(crate) fn first_run(app: &App, url: &str) -> Result<()> {
     // install that never touched the switch -- and trusted. A row that says
     // "off" keeps a fresh install from being taken for that.
     app.db.set("trust_private_xff", "off")?;
+    app.db.set("initial_password_active", "on")?;
     app.db.set("admin_password_hash", &auth::hash_password(&password)?)?;
     println!(
         "\n  Monitor hub is ready.\n\n  \
