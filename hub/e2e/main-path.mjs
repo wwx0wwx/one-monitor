@@ -13,7 +13,7 @@
 // CI needs --with-deps on the playwright install for the browser's libraries.
 
 import { spawn, execFileSync } from "node:child_process"
-import { mkdtempSync, readFileSync, existsSync, rmSync } from "node:fs"
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, existsSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import net from "node:net"
@@ -51,14 +51,23 @@ function check(name, ok, detail = "") {
 }
 
 const work = mkdtempSync(join(tmpdir(), "monitor-e2e-"))
-const hubBin = join(import.meta.dirname, "..", "target", "debug", "monitor-hub")
+const hubBin = process.env.HUB_BIN || join(import.meta.dirname, "..", "target", "debug", "monitor-hub")
 const db = join(work, "db")
 let hub
 let proxy
 let browser
 
 try {
-  // ---- the hub, fresh, and its one-time password file ----
+  // Exercise disk themes independently; unset exercises the embedded build.
+  const source = process.env.E2E_THEME
+  if (source) {
+    if (!["default", "komari-likely"].includes(source)) throw Error("unknown theme")
+    const dest = join(db, "themes", source)
+    const dir = join(import.meta.dirname, "../../themes", source)
+    mkdirSync(dest, { recursive: true })
+    for (const item of ["theme.json", "dist"]) cpSync(join(dir, item), join(dest, item), { recursive: true })
+  }
+  // ---- the hub, fresh, and its initial password file ----
   hub = spawn(hubBin, ["--listen", `127.0.0.1:${HUB_PORT}`, "--db", join(db, "monitor.db"), "--site", ORIGIN], {
     stdio: ["ignore", "pipe", "pipe"],
   })
@@ -76,7 +85,7 @@ try {
   }
   const passwordFile = join(db, "initial-password")
   const password = existsSync(passwordFile) ? readFileSync(passwordFile, "utf8").trim() : ""
-  check("fresh boot writes the one-time password file", password.length === 24, `${password.length} chars`)
+  check("fresh boot writes the initial password file", password.length === 24, `${password.length} chars`)
   check("and the journal carries only the pointer", !hubOut.join("").includes(password))
 
   // ---- the TLS front ----
@@ -115,6 +124,7 @@ try {
   // ---- the browser ----
   browser = await chromium.launch({ args: [`--host-resolver-rules=MAP ${DOMAIN} 127.0.0.1`] })
   const context = await browser.newContext({ ignoreHTTPSErrors: true })
+  await context.route(/^https?:\/\/(?!e2e\.test:)/, (route) => route.abort())
   const page = await context.newPage()
   const pageErrors = []
   page.on("pageerror", (e) => pageErrors.push(String(e)))
@@ -134,13 +144,26 @@ try {
   check("sign-in: wrong password refused in Chinese", refused.includes("密码不正确"))
   check("sign-in: the address stays /admin", new URL(page.url()).pathname === "/admin")
 
-  // 3. The one-time password signs in -- and spends the file.
+  // 3. The initial password signs in -- and spends the file.
   await page.locator("input[type=password]").fill(password)
   await page.getByRole("button", { name: "登录" }).click()
   await page.waitForURL("**/admin/nodes", { timeout: 15_000 })
   check("sign-in: lands on /admin/nodes", true)
   await sleep(500)
-  check("sign-in: removed the one-time password file", !existsSync(passwordFile))
+  check("sign-in: removed the initial password file", !existsSync(passwordFile))
+
+  if (source) {
+    await page.evaluate(async (theme) => {
+      const res = await fetch("/api/settings", {method:"PUT", headers:{"Content-Type":"application/json"},
+        body: JSON.stringify({theme, site_name:"我的全球服务器资产监控中心体验版"})})
+      if (!res.ok) throw Error("theme selection failed")
+    }, source)
+    await page.goto(ORIGIN + "/?visitor=1", {waitUntil:"networkidle"})
+    await page.setViewportSize({ width: 375, height: 812 })
+    check("visitor preview omits the active admin session", (await page.innerText("body")).includes("访客预览") && await page.locator("header").getByText("登录").isVisible())
+    check("long site name fits 375px", await page.evaluate(() => document.documentElement.scrollWidth <= 375))
+    await page.goto(ORIGIN + "/admin/nodes", {waitUntil:"networkidle"})
+  }
 
   // 4. A node through the panel; the install dialog reads its token on demand.
   await page.getByRole("button", { name: "添加服务器" }).click()
@@ -180,6 +203,17 @@ try {
   const live = await page.locator("body").innerText()
   check("status page: the node is online", live.includes("e2e-main") && live.includes("在线"))
   check("status page: carrying its own CPU figure", live.includes("42%"))
+
+  await page.locator("h3", {hasText:"e2e-main"}).first().click()
+  await page.waitForURL(/node\/\d+/)
+  await page.keyboard.press("Escape")
+  await page.waitForURL(ORIGIN + "/")
+  check("return from detail restores list history", true)
+  const guest = await context.newPage()
+  await guest.goto(ORIGIN + "/?visitor=1", {waitUntil:"networkidle"})
+  check("new node stays private", !(await guest.innerText("body")).includes("e2e-main"))
+  await guest.close()
+  await page.setViewportSize({ width: 1366, height: 900 })
 
   // 7. Keyboard order, plain and under a group filter.
   async function addNode(name) {
@@ -231,10 +265,69 @@ try {
   const visibleRows = await page.locator("table tbody tr").evaluateAll((rs) => rs.map((r) => r.textContent.slice(0, 8)))
   check("order: and the screen changed with it", visibleRows[0].includes("e2e-main") && visibleRows[1].includes("e2e-b"))
 
+  if (source === "default") {
+    await setGroup("e2e-b", "")
+    await setGroup("e2e-main", "")
+    await page.waitForFunction(() => document.querySelectorAll("table tbody tr").length === 3)
+    check("last group removed: all rows visible", true)
+    const row = page.locator("tbody tr").filter({hasText: "e2e-main"})
+    await row.getByRole("button", {name:"编辑服务器"}).click()
+    const draft = page.locator('[role=dialog] input[placeholder="香港"]')
+    await draft.fill("unfinished")
+    await page.getByText("去改续费").click()
+    await page.locator('input[type=date]').waitFor()
+    await page.keyboard.press("Escape")
+    await draft.waitFor()
+    check("billing preserves the edit draft", await draft.inputValue() === "unfinished")
+    await page.keyboard.press("Escape")
+    await page.getByRole("dialog").waitFor({state:"hidden"})
+    await page.route("**/api/nodes/*/token", (route) => route.fulfill({status:503}), {times:1})
+    await row.getByRole("button", {name:"安装 Agent"}).click()
+    await page.getByText("重试读取").click()
+    await page.getByRole("button", {name:"复制", exact:true}).click({trial:true})
+    check("credential read can retry without rotation", true)
+    await page.keyboard.press("Escape")
+    await page.getByRole("dialog").waitFor({state:"hidden"})
+    const before = await orderViaApi()
+    const requested = []
+    let writes = 0
+    await page.route("**/api/nodes/order", async (route) => {
+      requested.push(route.request().postDataJSON())
+      if (++writes === 1) await sleep(600)
+      await route.continue()
+    })
+    const move = page.getByRole("button", {name:"下移 e2e-c"})
+    await move.click()
+    await move.click()
+    for (let i = 0; i < 60; i++) {
+      if (writes === 2 && (await orderViaApi()).at(-1) === "e2e-c") break
+      await sleep(150)
+    }
+    await page.waitForTimeout(2200) // include a subsequent stream frame
+    const after = await orderViaApi()
+    const screen = await page.locator("tbody tr").evaluateAll(rows => rows.map(r => r.textContent.match(/e2e-(main|b|c)/)?.[0]))
+    check("rapid moves: second order committed last", writes === 2 && after.join() === "e2e-main,e2e-b,e2e-c" && screen.join() === after.join(), JSON.stringify({before, after, screen, requested}))
+    await page.goto(ORIGIN + "/admin/notify", {waitUntil:"networkidle"})
+    let attempts = 0
+    await page.route(/\/api\/nodes\/\d+$/, async (route) => {
+      if (++attempts === 2) await route.fulfill({status:503})
+      else await route.continue()
+    })
+    await page.getByText("全部打开").click()
+    await page.getByText("仅重试失败项").click()
+    await page.getByText("仅重试失败项").waitFor({state:"hidden"})
+    check("batch notification retry only touches failed node", attempts === 4)
+  }
+  const other = await context.newPage()
+  await other.goto(ORIGIN, { waitUntil:"networkidle" })
+  await other.locator("header").getByText(/后台/).waitFor()
   // 8. Sign-out ends the session.
   await page.getByRole("button", { name: "退出登录" }).click()
   await page.waitForURL(`${ORIGIN}/`, { timeout: 10_000 })
   await page.goto(`${ORIGIN}/admin`, { waitUntil: "networkidle" })
+  await other.locator("header").getByText("登录").waitFor({timeout:15000})
+  check("sign-out in a different tab removes private data and controls", !(await other.innerText("body")).includes("e2e-main"))
+  await other.close()
   const again = await page.locator("body").innerText()
   check("sign-out: the panel asks again", again.includes("登录后台"))
 
