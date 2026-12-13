@@ -10,7 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
-import { api, upload } from "@/lib/api"
+import { confirmation, api, upload } from "@/lib/api"
 
 import { ConfirmDialog, PasswordDialog } from "./shared"
 import type { Settings } from "./settings"
@@ -123,7 +123,7 @@ export function Themes() {
     setBusy("upload")
     try {
       const { theme } = await upload<{ theme: Theme }>("/themes", file, undefined, {
-        headers: { "X-Current-Password": currentPassword },
+        headers: await confirmation("theme", currentPassword),
       })
       // The hub reads a theme from disk on every request, so it is already live;
       // reloading the list only brings this page up to date.

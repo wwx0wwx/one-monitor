@@ -273,6 +273,15 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return res.status === 204 ? (undefined as T) : res.json()
 }
 
+/** Confirm binary/bodyless operations via UTF-8 JSON. Only the opaque,
+ * session-bound approval is used on the file request. */
+export async function confirmation(scope: "backup" | "theme" | "disable-totp", current_password: string) {
+  const { ticket } = await api<{ticket:string}>("/auth/confirm", {
+    method: "POST", body: JSON.stringify({scope, current_password}),
+  })
+  return { "X-Confirmation": ticket }
+}
+
 /** For the responses that are not JSON: same timeout, same 401 exit, a Response to read a blob from. */
 export async function download(path: string, headers?: Record<string, string>): Promise<Response> {
   return raw(path, headers ? { headers } : undefined)

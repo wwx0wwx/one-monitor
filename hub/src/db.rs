@@ -831,12 +831,59 @@ impl Db {
 
     // ---- settings ----
 
+    pub fn checked_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .read()
+            .query_row("SELECT value FROM setting WHERE key=?1", [key], |row| row.get(0))
+            .optional()?)
+    }
+
     pub fn get(&self, key: &str) -> Option<String> {
-        self.read()
-            .query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
+        self.checked_setting(key).unwrap_or_else(|e| {
+            tracing::warn!("failed to read setting {key}: {e}");
+            None
+        })
+    }
+
+    /// Change a panel form and, when rotating the password, replace every
+    /// session inside the same transaction. False means another form won.
+    pub fn apply_settings(
+        &self,
+        writes: &[(String, String)],
+        expected: Option<&str>,
+        session: Option<(&str, i64, &str)>,
+    ) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if let Some(expected) = expected {
+            let version: Option<String> = tx
+                .query_row("SELECT value FROM setting WHERE key='settings_revision'", [], |r| r.get(0))
+                .optional()?;
+            if expected != version.as_deref().unwrap_or("0") {
+                return Ok(false);
+            }
+        }
+        for (key, value) in writes {
+            tx.execute("INSERT INTO setting(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;
+        }
+        if let Some((hash, expires, ip)) = session {
+            tx.execute("DELETE FROM session", [])?;
+            tx.execute(
+                "INSERT INTO session(token_hash,expires_at,ip) VALUES(?1,?2,?3)",
+                params![hash, expires, ip],
+            )?;
+        }
+        tx.execute("INSERT OR REPLACE INTO setting(key,value) VALUES('settings_revision',lower(hex(randomblob(16))))",[])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn consume_totp(&self, step: i64) -> Result<bool> {
+        Ok(self.conn().execute(
+            "INSERT INTO setting(key,value) VALUES('totp_last_step',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(setting.value AS INTEGER) < ?1",
+            [step],
+        )? == 1)
     }
 
     /// Every setting as it stands, by key: for the callers that read most of
@@ -3513,5 +3560,28 @@ mod tests {
             assert_eq!(r.sum_ms / (r.measured - r.failed) as f64, 40.);
             assert_eq!(loss[id.to_string()], 100. / 14.);
         }
+    }
+    #[test]
+    fn settings_revision_and_session_change_roll_back_together() {
+        let db = db();
+        db.create_session("first", i64::MAX, "ip").unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER bad BEFORE INSERT ON session BEGIN SELECT RAISE(ABORT,'fail'); END;",
+            )
+            .unwrap();
+        let writes = [("site_name".to_owned(), "updated".to_owned())];
+        assert!(db.apply_settings(&writes, Some("0"), Some(("second", i64::MAX, "ip"))).is_err());
+        assert!(db.session_valid("first"));
+        assert_eq!(db.get("site_name"), None);
+        db.conn().execute_batch("DROP TRIGGER bad").unwrap();
+        assert!(db.apply_settings(&writes, Some("0"), Some(("second", i64::MAX, "ip"))).unwrap());
+        assert!(!db.session_valid("first"));
+        assert!(db.session_valid("second"));
+        assert!(!db.apply_settings(&[("public_page".into(), "on".into())], Some("0"), None).unwrap());
+        assert_eq!(db.get("public_page"), None);
+        assert!(db.consume_totp(10).unwrap());
+        assert!(!db.consume_totp(10).unwrap());
+        assert!(!db.consume_totp(9).unwrap());
     }
 }

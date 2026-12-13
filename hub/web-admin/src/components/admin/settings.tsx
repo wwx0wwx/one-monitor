@@ -8,7 +8,7 @@ import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
-import { api } from "@/lib/api"
+import { api, changes } from "@/lib/api"
 import { bytes } from "@/lib/format"
 
 import { Field } from "./shared"
@@ -37,22 +37,40 @@ export function useSettings() {
     // string; `totp_set` is written with the raw value, so both kinds pass.
     set: (k: string, v: string | boolean) => setS((old) => ({ ...(old ?? {}), [k]: v })),
     save: async (patch: Record<string, string>): Promise<boolean> => {
+      const delta = changes(saved ?? {}, patch)
+      if (!Object.keys(delta).length) {
+        toast.info("没有改动")
+        return true
+      }
+      let written = false
       try {
-        await api("/settings", { method: "PUT", body: JSON.stringify(patch) })
-        toast.success("已保存")
+        await api("/settings", {
+          method: "PUT", body: JSON.stringify(delta),
+          headers: saved?.settings_revision ? { "X-Settings-Revision": String(saved.settings_revision) } : undefined,
+        })
+        written = true
+        if ("site_name" in delta) window.dispatchEvent(new Event("site-saved"))
+        toast.success(delta.public_page === "on" ? "已保存，状态页已公开" : "已保存")
         // Only the saved keys and the `*_set` flags are taken from the hub: a
         // credential comes back as a flag, so the typed value must not linger,
         // while another card's unsaved edits on the same page must survive.
         const fresh = await api<Settings>("/settings")
         setSaved(fresh)
         setS((old) => {
-          const next = { ...old }
-          for (const key of Object.keys(patch)) next[key] = fresh[key]
-          for (const [key, value] of Object.entries(fresh)) if (key.endsWith("_set")) next[key] = value
+          const next = { ...fresh }
+          for (const [key,value] of Object.entries(old ?? {})) {
+            if (value !== saved?.[key] && !(key in delta) && !key.endsWith("_set")) next[key] = value
+          }
           return next
         })
         return true
       } catch (e) {
+        if (written) {
+          toast.warning("已写入，重新读取失败。请刷新页面核对后再编辑。")
+          setS(null)
+          setErr("设置已保存，重新读取失败")
+          return true
+        }
         toast.error((e as Error).message)
         // Not rethrown: the caller decides via the return value what to do
         // (keep a typed password on screen), and the callers that ignore it

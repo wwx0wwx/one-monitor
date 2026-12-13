@@ -67,7 +67,7 @@ pub async fn serve(State(app): State<Shared>, headers: HeaderMap, uri: Uri) -> R
     }
 
     let theme = app.db.get("theme").unwrap_or_default();
-    if !theme.is_empty() {
+    {
         let themes_dir = app.themes.clone();
         let req_path = path.to_owned();
         let req_known = known.map(str::to_owned);

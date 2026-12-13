@@ -1379,7 +1379,7 @@ pub async fn db_stats(_: Admin, State(app): State<Shared>) -> Response {
 /// being made as much as during the download -- leaves nothing behind, and
 /// nothing on disk outlives the request.
 pub async fn db_backup(_: Admin, State(app): State<Shared>, headers: HeaderMap) -> Response {
-    if let Some(resp) = crate::auth::confirm_password(&app, &headers, None).await {
+    if let Some(resp) = crate::confirmation::require(&app, &headers, "backup", true).await {
         return resp;
     }
     let path = scratch_path(&app, "backup");
@@ -1607,7 +1607,7 @@ pub async fn upload_theme(
     // piece (unless it was already checked as a single-chunk upload at offset 0).
     let checked_start = chunk.offset == 0;
     if checked_start {
-        if let Some(resp) = crate::auth::confirm_password(&app, &headers, None).await {
+        if let Some(resp) = crate::confirmation::require(&app, &headers, "theme", false).await {
             return resp;
         }
     }
@@ -1622,8 +1622,8 @@ pub async fn upload_theme(
     if received < chunk.total {
         return Json(json!({"received": received})).into_response();
     }
-    if !checked_start {
-        if let Some(resp) = crate::auth::confirm_password(&app, &headers, None).await {
+    if !checked_start || headers.contains_key("x-confirmation") {
+        if let Some(resp) = crate::confirmation::require(&app, &headers, "theme", true).await {
             return resp;
         }
     }
@@ -1960,6 +1960,12 @@ pub async fn delete_session(_: Admin, State(app): State<Shared>, Path(id): Path<
 
 pub async fn settings(_: Admin, State(app): State<Shared>) -> Json<Value> {
     let mut out = serde_json::Map::new();
+    // Read the version first. A concurrent save can make this version
+    // stale, but never makes an old form look current.
+    out.insert(
+        "settings_revision".into(),
+        json!(app.db.get("settings_revision").unwrap_or_else(|| "0".into())),
+    );
     for key in READABLE_SETTINGS {
         out.insert((*key).to_owned(), json!(app.db.get(key).unwrap_or_default()));
     }
@@ -1969,6 +1975,7 @@ pub async fn settings(_: Admin, State(app): State<Shared>) -> Json<Value> {
     // entire settings form, naming a field that was never edited. The readers
     // already hold the defaults `prune` and the data page use, so they answer
     // here as well.
+    out.insert("public_page".into(), json!(if app.public_page() { "on" } else { "off" }));
     out.insert("retention_metrics_days".into(), json!(app.db.retention_metrics_days().to_string()));
     out.insert("retention_ping_days".into(), json!(app.db.retention_ping_days().to_string()));
     out.insert(
@@ -2222,13 +2229,8 @@ pub async fn save_settings(
         }
         writes.push((key.clone(), value.to_owned()));
     }
-    for (k, v) in &writes {
-        if let Err(e) = app.db.set(k, v) {
-            return fail(e);
-        }
-    }
-    let mut reissued = String::new();
-    if changing_main {
+    let expected = headers.get("x-settings-revision").map(|v| v.to_str().unwrap_or(""));
+    let replacement = if changing_main {
         let ip = client_ip(
             trust_cf_ip(&app),
             trust_private_xff(&app),
@@ -2236,11 +2238,24 @@ pub async fn save_settings(
             &headers,
             peer.ip(),
         );
-        match app.db.drop_all_sessions().and_then(|()| issue_session(&app, &headers, ip)) {
-            Ok(cookie) => reissued = cookie,
-            Err(e) => return fail(e),
-        }
+        let token = random_token();
+        let age = crate::auth::SESSION_DAYS * 86400;
+        Some((
+            crate::auth::sha256(&token),
+            Utc::now().timestamp() + age,
+            ip.to_string(),
+            crate::auth::set_cookie(crate::auth::COOKIE, &token, age, app.secure_cookies(&headers)),
+        ))
+    } else {
+        None
+    };
+    let session = replacement.as_ref().map(|(hash, expires, ip, _)| (hash.as_str(), *expires, ip.as_str()));
+    match app.db.apply_settings(&writes, expected, session) {
+        Err(err) => return fail(err),
+        Ok(false) => return (StatusCode::CONFLICT, "设置已在其他页面更新，请刷新后重新编辑").into_response(),
+        Ok(true) => {}
     }
+    let reissued = replacement.map(|(_, _, _, cookie)| cookie).unwrap_or_default();
     // A display setting saved from the status page is on the page on its next
     // read: the facts `/api/me` serves are not left a second behind.
     invalidate_snapshot(&app);

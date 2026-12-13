@@ -6,7 +6,7 @@ import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
-import { api, download, lastChunkOffset, restoreOutcome, upload } from "@/lib/api"
+import { confirmation, api, download, lastChunkOffset, restoreOutcome, upload } from "@/lib/api"
 import { bytes } from "@/lib/format"
 
 import { ConfirmDialog, Field, PasswordDialog } from "./shared"
@@ -72,7 +72,7 @@ export function Data() {
   async function backup(currentPassword: string) {
     setBusy("backup")
     try {
-      const res = await download("/db/backup", { "X-Current-Password": currentPassword })
+      const res = await download("/db/backup", await confirmation("backup", currentPassword))
       const url = URL.createObjectURL(await res.blob())
       const a = document.createElement("a")
       a.href = url

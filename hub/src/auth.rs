@@ -28,7 +28,7 @@ use tokio::sync::Semaphore;
 use crate::App;
 
 pub const COOKIE: &str = "monitor_session";
-const SESSION_DAYS: i64 = 14;
+pub(crate) const SESSION_DAYS: i64 = 14;
 /// Failed password attempts allowed per address before it is shut out.
 const MAX_ATTEMPTS: u32 = 5;
 const LOCKOUT: Duration = Duration::from_secs(900);
@@ -253,7 +253,7 @@ pub fn authed(app: &App, headers: &HeaderMap) -> bool {
     cookie_value(headers, COOKIE).is_some_and(|token| app.db.session_valid(&sha256(&token)))
 }
 
-fn set_cookie(name: &str, value: &str, max_age: i64, secure: bool) -> String {
+pub(crate) fn set_cookie(name: &str, value: &str, max_age: i64, secure: bool) -> String {
     let mut cookie = format!("{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}");
     if secure {
         cookie.push_str("; Secure");
@@ -335,28 +335,17 @@ fn totp_step_matched(secret: &str, code: &str) -> Option<i64> {
     hit
 }
 
-/// The last time step whose code was accepted, from `setting`. Codes for steps
-/// at or before it are replays: six digits are guessable in a phished window,
-/// but only once. Absent on a hub that has never accepted a code, and on one
-/// whose second factor is unbound again.
-fn totp_last_step(app: &App) -> i64 {
-    app.db.get("totp_last_step").and_then(|v| v.parse().ok()).unwrap_or(0)
-}
-
 /// Refuses a code whose step was already spent, and records the step it accepts.
 /// A code verified here can still be typed into the sign-in page within its
 /// window without this -- the two halves of one credential, spent separately.
 fn totp_fresh(app: &App, secret: &str, code: &str) -> bool {
     let Some(step) = totp_step_matched(secret, code) else { return false };
-    if step <= totp_last_step(app) {
-        return false;
-    }
-    app.db.set("totp_last_step", &step.to_string()).is_ok()
+    app.db.consume_totp(step).unwrap_or(false)
 }
 
 /// Whether a second factor is bound, the flag the sign-in page needs.
 pub fn totp_bound(app: &App) -> bool {
-    app.db.get("totp_secret").is_some_and(|v| !v.is_empty())
+    !matches!(app.db.checked_setting("totp_secret").as_ref().map(|v| v.as_deref()), Ok(None | Some("")))
 }
 
 pub async fn login(
@@ -438,7 +427,10 @@ pub async fn login(
 
 pub async fn logout(State(app): State<crate::Shared>, headers: HeaderMap) -> Response {
     if let Some(token) = cookie_value(&headers, COOKIE) {
-        let _ = app.db.drop_session(&sha256(&token));
+        if let Err(err) = app.db.drop_session(&sha256(&token)) {
+            tracing::warn!("session revocation failed: {err}");
+            return (StatusCode::SERVICE_UNAVAILABLE, "退出失败，请重试").into_response();
+        }
     }
     with_cookies(
         Json(serde_json::json!({"ok": true})),
@@ -524,14 +516,15 @@ pub async fn totp_disable(
     State(app): State<crate::Shared>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(resp) = confirm_password(&app, &headers, None).await {
+    if let Some(resp) = crate::confirmation::require(&app, &headers, "disable-totp", true).await {
         return resp;
     }
-    match app.db.set("totp_secret", "") {
-        Ok(()) => {
-            let _ = app.db.set("totp_last_step", "0");
-            Json(serde_json::json!({"ok": true})).into_response()
-        }
+    match app.db.apply_settings(
+        &[("totp_secret".into(), String::new()), ("totp_last_step".into(), "0".into())],
+        None,
+        None,
+    ) {
+        Ok(_) => Json(serde_json::json!({"ok": true})).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

@@ -7,7 +7,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
-import { api } from "@/lib/api"
+import { confirmation, api } from "@/lib/api"
 import QRCode from "qrcode"
 
 import { ConfirmDialog, Field, PasswordDialog, copy } from "./shared"
@@ -207,7 +207,7 @@ export function Security({ siteName }: { siteName: string }) {
   async function disableTotp(currentPw: string) {
     setBusy(true)
     try {
-      await api("/auth/totp", { method: "DELETE", headers: { "X-Current-Password": currentPw } })
+      await api("/auth/totp", { method: "DELETE", headers: await confirmation("disable-totp", currentPw) })
       toast.success("两步验证已关闭")
       set("totp_set", false)
       setConfirmOff(false)

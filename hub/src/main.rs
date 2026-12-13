@@ -7,6 +7,7 @@
 mod agent_ws;
 mod api;
 mod auth;
+mod confirmation;
 mod db;
 mod frontend;
 mod geo;
@@ -75,6 +76,7 @@ pub struct App {
     pub notes: tokio::sync::mpsc::Sender<notify::Note>,
     /// Caps concurrent Argon2 verification per hub instance (avoids OOM floods
     /// in production without cross-test contention in parallel unit tests).
+    pub confirmations: confirmation::Tickets,
     pub password_gate: tokio::sync::Semaphore,
 }
 
@@ -102,6 +104,7 @@ impl App {
             themes,
             secrets,
             notes,
+            confirmations: Default::default(),
             password_gate: auth::password_gate(),
         }
     }
@@ -123,7 +126,7 @@ impl App {
     }
 
     pub fn public_page(&self) -> bool {
-        self.db.get("public_page").as_deref() != Some("off")
+        matches!(self.db.checked_setting("public_page").as_ref().map(|v| v.as_deref()), Ok(None | Some("on")))
     }
 
     /// Whether a session cookie may be marked Secure. With `--site` this follows
@@ -556,7 +559,10 @@ fn keep_private_proxy_trust(app: &App) {
     if app.db.get("admin_password_hash").is_none() {
         return;
     }
-    if matches!(app.db.get("trust_private_xff").as_deref(), Some("on" | "off")) {
+    if !matches!(
+        app.db.checked_setting("trust_private_xff").as_ref().map(|v| v.as_deref()),
+        Ok(None | Some(""))
+    ) {
         return;
     }
     match app.db.set("trust_private_xff", "on") {
@@ -824,6 +830,7 @@ async fn main() -> Result<()> {
         .route("/api/nodes/{id}/metrics", get(api::metrics))
         .route("/api/ws", get(api::live_ws))
         // Sign-in.
+        .route("/api/auth/confirm", post(confirmation::issue))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/totp", get(auth::totp_begin).put(auth::totp_confirm).delete(auth::totp_disable))
@@ -1004,7 +1011,7 @@ fn host_is_loopback(authority: &str) -> bool {
 /// have; an operator who wants the delay page populated adds a probe under
 /// 延迟检测 in a few clicks, with targets they chose.
 pub(crate) fn first_run(app: &App, url: &str) -> Result<()> {
-    if app.db.get("admin_password_hash").is_some() {
+    if app.db.checked_setting("admin_password_hash")?.is_some() {
         return Ok(());
     }
     let password = auth::random_token()[..24].to_owned();

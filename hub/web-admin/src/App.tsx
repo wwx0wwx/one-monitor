@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react"
 import { ExternalLink, LogOut, Moon, Sun } from "lucide-react"
-import { Toaster } from "sonner"
+import { Toaster, toast } from "sonner"
 
 import { Admin } from "@/components/Admin"
 import { Login } from "@/components/Login"
@@ -81,7 +81,10 @@ export default function App() {
       .catch((e: Error) => setMeError(e.message || "网络错误"))
   }, [])
   useEffect(() => {
-    loadMe()
+    void loadMe()
+    const refreshSite = () => { void loadMe() }
+    window.addEventListener("site-saved", refreshSite)
+    return () => window.removeEventListener("site-saved", refreshSite)
   }, [loadMe])
 
   // Every frame declares its audience. The hub closes the stream when the session
@@ -107,7 +110,7 @@ export default function App() {
   if (!me.authed) {
     return (
       <>
-        <Login totp={me.totp} onDone={() => { loadMe(); refresh(); go("/admin/nodes") }} />
+        <Login totp={me.totp} onDone={() => { loadMe(); refresh(); go(/^\/admin\/(nodes|ping|notify|data|themes|security|settings)$/.test(path) ? path : "/admin/nodes") }} />
         <Toaster position="top-center" theme={dark ? "dark" : "light"} />
       </>
     )
@@ -116,8 +119,12 @@ export default function App() {
   const sorted = [...(nodes ?? [])].sort((a, b) => a.sort - b.sort || a.id - b.id)
 
   async function signOut() {
-    await api("/auth/logout", { method: "POST" }).catch(() => {})
-    location.href = "/"
+    try {
+      await api("/auth/logout", { method: "POST" })
+      location.href = "/"
+    } catch {
+      toast.error("尚未确认退出，请重试。共用设备请勿离开。", { duration: Infinity, action: { label: "重试退出", onClick: signOut } })
+    }
   }
 
   return (
@@ -137,7 +144,7 @@ export default function App() {
               <ExternalLink /> 状态面板
             </a>
           </Button>
-          <Button variant="ghost" size="icon" className="shrink-0" onClick={toggleTheme} title="切换主题" aria-label="切换主题">
+          <Button variant="ghost" size="icon" className="shrink-0" onClick={toggleTheme} title="切换本机深浅色" aria-label="切换本机深浅色">
             {dark ? <Sun /> : <Moon />}
           </Button>
           <Button variant="ghost" size="icon" className="shrink-0" onClick={signOut} title="退出登录" aria-label="退出登录">

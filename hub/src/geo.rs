@@ -26,10 +26,11 @@ use crate::App;
 
 /// The selected provider, `ipinfo` when none is stored.
 pub fn provider(app: &App) -> &'static str {
-    match app.db.get("geoip_provider").as_deref() {
-        Some("maxmind") => "maxmind",
-        Some("dbip") => "dbip",
-        _ => "ipinfo",
+    match app.db.checked_setting("geoip_provider").as_ref().map(|v| v.as_deref()) {
+        Ok(Some("maxmind")) => "maxmind",
+        Ok(Some("dbip")) => "dbip",
+        Ok(None | Some("ipinfo")) => "ipinfo",
+        _ => "unavailable",
     }
 }
 
@@ -78,8 +79,10 @@ pub enum Lookup {
 /// a local one and its database is present. `Miss` leaves the badge hidden
 /// without any outbound request; `Online` tells the caller to use ipinfo.io.
 pub fn lookup(app: &App, ip: &str) -> Lookup {
-    if !matches!(provider(app), "maxmind" | "dbip") {
-        return Lookup::Online;
+    match provider(app) {
+        "ipinfo" => return Lookup::Online,
+        "maxmind" | "dbip" => {}
+        _ => return Lookup::Miss,
     }
     let Some(reader) = reader(app) else { return Lookup::Miss };
     let Ok(address) = ip.parse::<IpAddr>() else { return Lookup::Miss };
