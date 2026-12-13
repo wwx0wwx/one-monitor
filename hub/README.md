@@ -14,7 +14,7 @@
 | 目录 | 说明 |
 |---|---|
 | `hub/`（本目录） | hub：后台、API、公开页宿主 |
-| [`agent/`](../agent) | Linux agent（版本代号制，pio → voy → cas → new） |
+| [`agent/`](../agent) | Linux agent（版本代号制，pio → voy → cas → new → jun） |
 | [`themes/default/`](../themes/default) | 内置默认主题 |
 
 ```
@@ -47,7 +47,7 @@ sudo sh install-hub.sh
 初始密码在改密前持续有效。首次登录删除的是明文文件。安装后可在服务器终端读取初始密码。
 
 ```bash
-sudo cat /opt/monitor/data/initial-password   # 0600，只给 root 读；首次登录后自动删除
+sudo cat /opt/monitor/data/initial-password   # 0600，只限制文件属主读取；首次登录后自动删除
 ```
 
 密码从 v1.6.2 起写进这个文件而不是日志：journal 里的明文密码要多活一个日志轮转周期，而且 hub 自己删不掉它。
@@ -57,8 +57,9 @@ sudo cat /opt/monitor/data/initial-password   # 0600，只给 root 读；首次�
 
 ### 3. 添加节点（agent）
 
-后台「服务器」→「添加服务器」，填好名称保存；再点这一行右侧的下载图标（悬停提示「安装 Agent」），
-对话框里就是这个节点的安装命令，整条复制到目标 VPS 上执行：
+在后台「服务器」点击「添加服务器」，填写不超过 64 个字符的名称。默认仅管理员可见。保存后自动打开安装窗口。将完整命令复制到目标 Linux 主机，以 root 执行，再回到窗口查看首次上报。关掉窗口可以从名称下方的「安装」重新打开。凭据读取失败先重试，换发会让旧凭据立即失效。
+
+安装和批量注册命令包含敏感信息，请使用可信终端，避免将命令保存到共享历史、截图或工单。示例中的尖括号占位符需要整体替换。
 
 ```bash
 curl -fsSL https://hub.example.com/install.sh | sh -s -- --server https://hub.example.com --token <TOKEN>
@@ -70,11 +71,13 @@ curl -fsSL https://hub.example.com/install.sh | sh -s -- --server https://hub.ex
 curl -fsSL https://hub.example.com/install.sh | sh -s -- --server https://hub.example.com --register <KEY>
 ```
 
+批量注册使用主机名命名，仍默认私有。先检查名称、标签、分组等可见信息，再通过编辑开启公开显示。
+
 agent 装在节点的 `/opt/monitor/monitor-agent`，token 写在 0600 的 `/opt/monitor/agent.env`，
-同样由 systemd 管理（服务名 `monitor-agent`）。日志：`journalctl -u monitor-agent -f`。
+服务名为 `monitor-agent`。systemd 用 `journalctl -u monitor-agent -f` 看日志，OpenRC 用 `tail -f /var/log/monitor-agent.log`。服务启动后还需要在面板核对最近上报时间。
 
 **升级 agent**：已装的 agent 不会自己更新，升级 hub 也不改动节点上已装的 agent。hub 升级后，在每台节点上重新执行
-面板里该节点「安装 Agent」的命令即可——二进制由 hub 中转并按仓库内摘要校验，旧版本保留到新版确认能启动，起不来会自动回滚。
+面板里该节点「安装 Agent」的命令即可——二进制由 hub 中转并按仓库内摘要校验，升级失败时安装器尝试还原原程序、服务定义和环境文件，分别报告文件与服务恢复结果。
 
 ### 4. 上传并激活主题
 
@@ -82,7 +85,7 @@ agent 装在节点的 `/opt/monitor/monitor-agent`，token 写在 0600 的 `/opt
 （以 [Releases](https://github.com/wwx0wwx/one-monitor/releases) 里 `theme-komari-likely-v*` 的最新 tag 为准）：
 
 ```text
-https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.2.14/theme.tar.gz
+https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.3.0/theme.tar.gz
 ```
 
 命令行安装需要 Bash、curl 和 jq。请在可信终端运行，将域名换成自己的 HTTPS 站点。登录与上传前确认使用同一会话。开启两步验证时还需提供动态码。
@@ -111,10 +114,9 @@ curl -fsS -b cj -X PUT -H 'Content-Type: application/json' \
 )
 ```
 
-单片上传上限 8 MiB，theme.tar.gz 远小于此；更大的文件按 `offset` 递增分片。
-主题的显示设置分两处：背景图的链接和开关在后台「主题」页；其余的（透明度、模糊、21 个显示键）在状态页右上角的
-「主题设置」里，要先登录后台才看得到这个按钮，保存后对所有访客生效。这个按钮由 komari-likely 这类主题提供；
-默认主题没有它，也不读这些键。
+单次请求上限 8 MiB，主题包上限 32 MiB。上例适用于单片上传。多片上传请使用后台或参考 `web-admin/src/lib/api.ts`，每次传输使用唯一的 32 位十六进制 `X-Upload-Id`，各片沿用相同编号、登录会话与总长度，偏移量逐片递增。浏览器支持时还会校验各片的 `X-Chunk-SHA256`。确认票据有效期五分钟，限当前会话和指定操作。
+
+两套官方主题均支持后台「主题」页的背景图。komari-likely 额外提供「访客显示设置」，可在状态页右上角调整透明度、模糊等效果。本机深浅色只影响当前浏览器。后台「设置」的公开账单开关决定访客能否读取账单字段。可从主题页打开「访客预览」检查公开结果。
 每个键的含义与默认值见主题自己的 README（如 [komari-likely](../themes/komari-likely/README.md)）。
 
 **主题是代码，不是数据**：它的 HTML/JS 与后台同源运行，能读取管理会话、调用全部管理 API，
@@ -138,13 +140,13 @@ docker run -d --name monitor -p 127.0.0.1:28080:28080 -v monitor-data:/data \
 
 ## 升级
 
-重跑安装器即升级；没写的参数（端口、`--site`）沿用上一次的，校验不过不替换二进制，新版本起不来会自动回滚：
+请先阅读[升级清单](../docs/v1.7.0.md)并按下文导出备份。重新下载安装器并运行，省略的端口与 `--site` 会沿用旧值。校验失败不替换程序。新服务启动或本机 HTTP 检查失败时，脚本尝试恢复原程序及服务文件，数据库不会自动回退。
 
 ```bash
 sudo sh install-hub.sh --version v1.6.15 --yes    # 平时省略 --version，装脚本内置的最新 hub tag
 ```
 
-主题升级：后台「主题」页对该主题点检查更新（走 GitHub releases），或重新上传新包；都不需要重启 hub。
+主题升级可在后台「主题」点击检查更新，核对当前版本和目标版本，确认升级或降级。也可重新上传受信任的包。两者均无需重启 hub。
 agent 升级：在每台节点上重跑安装命令，见[「添加节点」](#3-添加节点agent)。
 
 ## 流量怎么算

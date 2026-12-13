@@ -737,7 +737,10 @@ fn site_facts(app: &App) -> Value {
                 return json!({
                     "site_name": "Monitor",
                     "site_description": "",
-                    "theme": theme_display(&std::collections::HashMap::new()),
+                    "theme": theme_display(&std::collections::HashMap::from([
+                        ("flags_cdn".into(), "off".into()),
+                        ("fx_api".into(), "off".into()),
+                    ])),
                 });
             }
         };
@@ -1425,7 +1428,7 @@ pub async fn db_restore(
 /// was taken with, once the panel has shown it; see `Chunk::force`.
 async fn restore(app: &Shared, path: &str, insist: bool) -> Result<(), anyhow::Error> {
     // Both halves read the whole file, off the runtime: `PRAGMA integrity_check`
-    // on a 256 MiB upload is not runtime work, and the copy that follows holds
+    // on a large upload is not runtime work, and the copy that follows holds
     // the connection the agents write through.
     let (app, source) = (app.clone(), path.to_owned());
     tokio::task::spawn_blocking(move || {

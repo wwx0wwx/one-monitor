@@ -49,7 +49,7 @@ export function useSettings() {
           headers: saved?.settings_revision ? { "X-Settings-Revision": String(saved.settings_revision) } : undefined,
         })
         written = true
-        if ("site_name" in delta) window.dispatchEvent(new Event("site-saved"))
+        if ("site_name" in delta || "admin_password" in delta) window.dispatchEvent(new Event("site-saved"))
         toast.success(delta.public_page === "on" ? "已保存，状态页已公开" : "已保存")
         // Only the saved keys and the `*_set` flags are taken from the hub: a
         // credential comes back as a flag, so the typed value must not linger,
@@ -59,7 +59,8 @@ export function useSettings() {
         setS((old) => {
           const next = { ...fresh }
           for (const [key,value] of Object.entries(old ?? {})) {
-            if (value !== saved?.[key] && !(key in delta) && !key.endsWith("_set")) next[key] = value
+            if (value !== saved?.[key] && !(key in delta) && !key.endsWith("_set")
+              && !["geoip_updated", "geoip_size", "settings_revision"].includes(key)) next[key] = value
           }
           return next
         })

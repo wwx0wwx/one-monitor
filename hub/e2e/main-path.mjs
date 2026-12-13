@@ -139,7 +139,7 @@ try {
   await page.goto(`${ORIGIN}/admin`, { waitUntil: "networkidle" })
   await page.locator("input[type=password]").fill("not-the-password")
   await page.getByRole("button", { name: "登录" }).click()
-  await page.waitForTimeout(2500)
+  await page.getByText(/密码不正确/).first().waitFor({ timeout: 15000 })
   const refused = await page.locator("body").innerText()
   check("sign-in: wrong password refused in Chinese", refused.includes("密码不正确"))
   check("sign-in: the address stays /admin", new URL(page.url()).pathname === "/admin")
@@ -155,13 +155,15 @@ try {
   if (source) {
     await page.evaluate(async (theme) => {
       const res = await fetch("/api/settings", {method:"PUT", headers:{"Content-Type":"application/json"},
-        body: JSON.stringify({theme, site_name:"我的全球服务器资产监控中心体验版"})})
+        body: JSON.stringify({theme, site_name:"我的全球服务器资产监控中心体验版",
+          bg_enabled:"on", bg_desktop:location.origin + "/favicon.svg", fx_api:"off", flags_cdn:"off"})})
       if (!res.ok) throw Error("theme selection failed")
     }, source)
     await page.goto(ORIGIN + "/?visitor=1", {waitUntil:"networkidle"})
     await page.setViewportSize({ width: 375, height: 812 })
     check("visitor preview omits the active admin session", (await page.innerText("body")).includes("访客预览") && await page.locator("header").getByText("登录").isVisible())
     check("long site name fits 375px", await page.evaluate(() => document.documentElement.scrollWidth <= 375))
+    if (source === "default") check("default theme renders the configured background", await page.locator("picture img").count() === 1)
     await page.goto(ORIGIN + "/admin/nodes", {waitUntil:"networkidle"})
   }
 
@@ -212,6 +214,32 @@ try {
   const guest = await context.newPage()
   await guest.goto(ORIGIN + "/?visitor=1", {waitUntil:"networkidle"})
   check("new node stays private", !(await guest.innerText("body")).includes("e2e-main"))
+  if (source === "komari-likely") {
+    // A visitor fixture separates labels with identical text and verifies currency totals without remote FX.
+    const fixture = await page.evaluate(async () => (await (await fetch("/api/nodes")).json()).nodes[0])
+    const common = {...fixture, price:365, currency:"CNY", billing_cycle:"yearly", expires_at:"2099-12-31"}
+    const nodes = [
+      {...common, id:1, name:"custom-due", country:"US", group:"即将到期"},
+      {...common, id:2, name:"custom-AS", country:"US", group:"AS", expires_at:"2020-01-01"},
+      {...common, id:3, name:"Japan", country:"JP", group:""},
+    ]
+    await guest.route("**/api/nodes", route => route.fulfill({json:{admin:false, nodes}}))
+    const cases = [
+      ["kind=group&group=即将到期","custom-due"],
+      ["kind=group&group=AS","custom-AS"],
+      ["kind=region&group=AS","Japan"],
+      ["group=JP","Japan"],
+      ["kind=expiry&group=past","custom-AS"],
+    ]
+    for (const [filter, name] of cases) {
+      await guest.goto(ORIGIN + "/?visitor=1&" + filter, {waitUntil:"networkidle"})
+      const cards = await guest.locator("h3").allTextContents()
+      check("independent filters " + filter, cards.includes(name) && cards.filter(n => nodes.some(item => item.name === n)).length === 1)
+    }
+    await guest.goto(ORIGIN + "/?visitor=1", {waitUntil:"networkidle"})
+    await guest.getByText("已过期 1", {exact:true}).waitFor()
+    check("expired and upcoming counts are separate", (await guest.innerText("body")).includes("7 天内到期 0"))
+  }
   await guest.close()
   await page.setViewportSize({ width: 1366, height: 900 })
 

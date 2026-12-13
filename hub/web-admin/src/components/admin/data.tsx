@@ -76,7 +76,7 @@ export function Data() {
     try {
       const res = await download("/db/backup", await confirmation("backup", currentPassword))
       const blob = await res.blob()
-      const limit = info?.max_restore ?? 256 * 1024 * 1024
+      const limit = info?.max_restore ?? 2 * 1024 * 1024 * 1024
       const message = blob.size > limit
         ? `备份 ${bytes(blob.size)} 超过面板上限，须用 --restore-to-new 离线恢复。`
         : `已生成 ${bytes(blob.size)} 备份，符合面板恢复的大小限制。请在独立目录验证恢复。`
