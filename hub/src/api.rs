@@ -1233,120 +1233,9 @@ const READABLE_SETTINGS: &[&str] = &[
 /// longer tracks the size of the database.
 pub const MAX_CHUNK: usize = 8 * 1024 * 1024;
 
-/// Whole-file ceilings, one per route, checked against the declared `total` on
-/// the first request rather than by counting bytes as they arrive, so an
-/// oversized upload is refused before a byte is sent.
-///
-/// The backup ceiling is set where it is because restoring holds the connection
-/// every read and write passes through: at the measured ~40 MB/s that is roughly
-/// 6.5 seconds during which the panel and the public page also wait. Database
-/// sizes reachable with a few hundred nodes sit two orders of magnitude below
-/// it.
-pub const MAX_RESTORE: u64 = 256 * 1024 * 1024;
-pub const MAX_THEME: u64 = 32 * 1024 * 1024;
-
-/// The two chunked uploads, one lock each: the two routes name different files
-/// and never contend with each other, while two callers on the same route
-/// splice on the one fixed name below. Held across the whole request, so the
-/// loser of the race is told to restart rather than interleaving its pieces.
-static RESTORE_UPLOAD: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-static THEME_UPLOAD: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-
-/// One request of an upload: `total` is the whole file, `offset` where this piece
-/// belongs within it.
-///
-/// There is no upload id, session or server-side bookkeeping: the state of an
-/// upload is the length of the file on disk. A piece continues an upload only if
-/// it begins exactly where the last ended, `offset = 0` truncates whatever an
-/// interrupted attempt left behind, and nothing is ever left to collect.
-#[derive(Deserialize)]
-pub struct Chunk {
-    offset: u64,
-    total: u64,
-    /// Restore only, and read on the last piece: go ahead although the backup
-    /// fails the checksum it was taken with, the operator having confirmed it
-    /// in the panel. Spelled `force=true` in the query string -- the one
-    /// spelling a query string reads as true. See `db_restore`.
-    #[serde(default)]
-    force: bool,
-}
-
-/// Appends one piece to `path`, returning the file's length afterwards; the
-/// caller compares that against `total` to determine completion.
-///
-/// A piece lands whole or not at all -- a failure truncates back to where it
-/// began -- so retrying one always aligns on the same offset.
-///
-/// ponytail: strictly sequential, one round trip per chunk. Concurrent pieces
-/// would require pwrite, a commit step and a hash to prove there are no gaps,
-/// and would save about a second on a 6.7 MB backup.
-async fn receive(path: &str, chunk: &Chunk, max: u64, body: axum::body::Body) -> Result<u64, anyhow::Error> {
-    if chunk.total == 0 || chunk.total > max {
-        anyhow::bail!("文件必须在 1 字节到 {} MiB 之间", max / 1024 / 1024);
-    }
-    if chunk.offset > chunk.total {
-        anyhow::bail!("分片位置越过了文件末尾");
-    }
-
-    let mut options = std::fs::OpenOptions::new();
-    // Only the first piece may create the file, and it truncates: whatever an
-    // interrupted upload left behind is overwritten rather than accumulated.
-    if chunk.offset == 0 {
-        options.write(true).create(true).truncate(true);
-    } else {
-        options.append(true);
-    }
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = match options.open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            anyhow::bail!("这次上传已经不在了，请从头开始")
-        }
-        Err(e) => return Err(e.into()),
-    };
-
-    let already = file.metadata()?.len();
-    if already != chunk.offset {
-        anyhow::bail!("分片接不上：已经收到 {already} 字节，这一片却从 {} 开始", chunk.offset);
-    }
-
-    match append(&mut file, chunk, body).await {
-        Ok(received) => Ok(chunk.offset + received),
-        Err(e) => {
-            // Undo a partially written piece so a retry aligns again.
-            let _ = file.set_len(chunk.offset);
-            Err(e)
-        }
-    }
-}
-
-/// Streams one request body onto the end of `file`. The byte count is checked
-/// here as well as by the route's body limit: these are the only paths on the hub
-/// that write a caller's bytes to disk, so they do not depend on a layer that
-/// could be reordered away.
-async fn append(
-    file: &mut std::fs::File,
-    chunk: &Chunk,
-    body: axum::body::Body,
-) -> Result<u64, anyhow::Error> {
-    use std::io::Write;
-    use std::pin::Pin;
-
-    let mut stream = body.into_data_stream();
-    let mut received = 0u64;
-    while let Some(piece) =
-        std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut stream), cx)).await
-    {
-        let piece = piece?;
-        received += piece.len() as u64;
-        if chunk.offset + received > chunk.total {
-            anyhow::bail!("这一片超出了声明的文件大小");
-        }
-        file.write_all(&piece)?;
-    }
-    Ok(received)
-}
+#[cfg(test)]
+use crate::upload::receive_inner;
+use crate::upload::{receive, upload_path, Chunk, MAX_RESTORE, MAX_THEME, RESTORE_UPLOAD, THEME_UPLOAD};
 
 /// A scratch file beside the database, so the copy lands on the same filesystem
 /// the database has room on. The random component keeps two concurrent calls
@@ -1364,7 +1253,10 @@ fn scratch_path(app: &App, kind: &str) -> String {
 /// with `retention_days`.
 pub async fn db_stats(_: Admin, State(app): State<Shared>) -> Response {
     match tokio::task::spawn_blocking(move || app.db.stats()).await {
-        Ok(Ok(stats)) => Json(stats).into_response(),
+        Ok(Ok(mut stats)) => {
+            stats["max_restore"] = json!(MAX_RESTORE);
+            Json(stats).into_response()
+        }
         Ok(Err(e)) => fail(e),
         Err(e) => fail(anyhow::anyhow!(e)),
     }
@@ -1443,17 +1335,12 @@ pub async fn db_restore(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    // One fixed path, which is what allows the file's own length to constitute
-    // the entire protocol.
-    //
-    // One upload in flight per route: two started simultaneously would land on
-    // this same name, and equal-sized chunks align their offsets, so they splice
-    // rather than collide. The lock is held across the whole exchange, so a
-    // second caller waits and then finds its offsets answered by the wrong
-    // length -- the same "restart the upload" error a vanished one gets.
     let _upload = RESTORE_UPLOAD.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
-    let path = format!("{}.upload", app.db.file());
-    let received = match receive(&path, &chunk, MAX_RESTORE, body).await {
+    let path = match upload_path(&app, &headers, &chunk, false) {
+        Ok(p) => p,
+        Err(e) => return bad(&e.to_string()),
+    };
+    let received = match receive(&path, &chunk, MAX_RESTORE, body, &headers).await {
         Ok(received) => received,
         Err(e) => return bad(&format!("{e:#}")),
     };
@@ -1461,20 +1348,7 @@ pub async fn db_restore(
         return Json(json!({"received": received})).into_response();
     }
 
-    // Moved off the upload name before a byte is read. Splicing costs an upload;
-    // what it must not cost is the live database, which without this it could:
-    // the other upload would continue appending through its own handle while
-    // `check_backup` reads the file and the page copy follows, and SQLite cannot
-    // observe a write it did not make. A file that passed every gate would then
-    // be copied over in a different state. Afterwards the other upload's next
-    // chunk finds nothing and is told to restart, which is the error it already
-    // has for an upload that disappeared.
-    //
-    // ponytail: the rename itself is not covered by a test. What it changes is
-    // which path is open during the read, and reaching that would require a
-    // second upload landing inside the copy. What is verified afterwards is that
-    // neither name is left behind, in
-    // `a_finished_restore_leaves_no_scratch_file_behind`.
+    // Freeze this upload under a private name for detached work.
     let source = scratch_path(&app, "restoring");
     if let Err(e) = std::fs::rename(&path, &source) {
         let _ = std::fs::remove_file(&path);
@@ -1613,9 +1487,11 @@ pub async fn upload_theme(
     }
     // As in `db_restore`: one theme upload at a time, for the same reason.
     let _upload = THEME_UPLOAD.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
-    let path = app.themes.join(".upload.tar.gz");
-    let name = path.to_string_lossy().into_owned();
-    let received = match receive(&name, &chunk, MAX_THEME, body).await {
+    let path = match upload_path(&app, &headers, &chunk, true) {
+        Ok(p) => p,
+        Err(e) => return bad(&e.to_string()),
+    };
+    let received = match receive(&path, &chunk, MAX_THEME, body, &headers).await {
         Ok(received) => received,
         Err(e) => return bad(&format!("{e:#}")),
     };
@@ -2542,24 +2418,24 @@ mod tests {
         let body = |bytes: &'static [u8]| axum::body::Body::from(bytes);
 
         // Two pieces in order, with the length indicating where the next begins.
-        assert_eq!(receive(path, &piece(0, 6), 1024, body(b"abc")).await.unwrap(), 3);
-        assert_eq!(receive(path, &piece(3, 6), 1024, body(b"def")).await.unwrap(), 6);
+        assert_eq!(receive_inner(path, &piece(0, 6), 1024, None, body(b"abc")).await.unwrap(), 3);
+        assert_eq!(receive_inner(path, &piece(3, 6), 1024, None, body(b"def")).await.unwrap(), 6);
         assert_eq!(std::fs::read(path).unwrap(), b"abcdef");
 
         // A gap, a rewind and an overshoot all produce the same refusal.
-        assert!(receive(path, &piece(9, 12), 1024, body(b"xyz")).await.is_err());
-        assert!(receive(path, &piece(3, 12), 1024, body(b"xyz")).await.is_err());
-        assert!(receive(path, &piece(6, 7), 1024, body(b"toolong")).await.is_err());
+        assert!(receive_inner(path, &piece(9, 12), 1024, None, body(b"xyz")).await.is_err());
+        assert!(receive_inner(path, &piece(3, 12), 1024, None, body(b"xyz")).await.is_err());
+        assert!(receive_inner(path, &piece(6, 7), 1024, None, body(b"toolong")).await.is_err());
         // None of them modified the file, so the upload can continue.
         assert_eq!(std::fs::metadata(path).unwrap().len(), 6);
 
         // The ceiling is checked against the declared total, before any bytes
         // arrive.
-        assert!(receive(path, &piece(0, 4096), 1024, body(b"a")).await.is_err());
-        assert!(receive(path, &piece(0, 0), 1024, body(b"")).await.is_err());
+        assert!(receive_inner(path, &piece(0, 4096), 1024, None, body(b"a")).await.is_err());
+        assert!(receive_inner(path, &piece(0, 0), 1024, None, body(b"")).await.is_err());
 
         // Starting over truncates whatever an interrupted attempt left behind.
-        assert_eq!(receive(path, &piece(0, 2), 1024, body(b"hi")).await.unwrap(), 2);
+        assert_eq!(receive_inner(path, &piece(0, 2), 1024, None, body(b"hi")).await.unwrap(), 2);
         assert_eq!(std::fs::read(path).unwrap(), b"hi");
         std::fs::remove_file(path).unwrap();
 

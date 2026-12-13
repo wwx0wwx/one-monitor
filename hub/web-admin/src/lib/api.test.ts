@@ -233,7 +233,7 @@ test("download and upload forward optional re-auth headers", async () => {
     await upload("/themes", file, undefined, { headers: { "X-Current-Password": "pw-theme" } })
     expect(seen).toEqual([
       { "X-Current-Password": "pw-backup" },
-      { "content-type": "application/octet-stream", "X-Current-Password": "pw-theme" },
+      expect.objectContaining({ "content-type": "application/octet-stream", "X-Current-Password": "pw-theme", "X-Upload-Id": expect.stringMatching(/^[a-f0-9]{32}$/), "X-Chunk-SHA256": expect.stringMatching(/^[a-f0-9]{64}$/) }),
     ])
   } finally {
     globalThis.fetch = fetch_

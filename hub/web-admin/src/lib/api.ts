@@ -325,9 +325,8 @@ function refusal(status: number, body: string): ApiError {
 }
 
 /**
- * Uploads a file one chunk at a time. There is no upload id: the hub tracks an
- * upload by the length of what it has already written, so a chunk states only
- * where it begins. The last one carries the result.
+ * Each file has a new upload id. A retry keeps its offset and id.
+ * Web Crypto hashes each part without loading an entire backup into RAM.
  *
  * A failed chunk is resent at the same offset, up to two more times with a
  * 500 ms then 1500 ms backoff. The hub's `receive()` makes that safe by design:
@@ -355,15 +354,16 @@ export async function upload<T>(
   if (file.size === 0) throw new ApiError(400, "文件是空的")
   const signal = signalOrOpts instanceof AbortSignal ? signalOrOpts : signalOrOpts?.signal
   const extraHeaders = signalOrOpts instanceof AbortSignal ? undefined : signalOrOpts?.headers
-  const send =
-    post ??
-    ((offset: number) =>
-      request(uploadPath(path, offset, file.size), {
-        method: "POST",
-        headers: { "content-type": "application/octet-stream", ...extraHeaders },
-        body: file.slice(offset, offset + CHUNK),
-        signal,
-      }))
+  const hex = (bytes: Uint8Array) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")
+  const id = hex(crypto.getRandomValues(new Uint8Array(16)))
+  const send = post ?? (async (offset: number) => {
+    const body = file.slice(offset, offset + CHUNK)
+    const headers: Record<string,string> = { "content-type": "application/octet-stream", "X-Upload-Id": id, ...extraHeaders }
+    if (crypto.subtle) {
+      headers["X-Chunk-SHA256"] = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", await body.arrayBuffer())))
+    }
+    return request(uploadPath(path, offset, file.size), { method: "POST", headers, body, signal })
+  })
   let last: Response | null = null
   for (let offset = 0; offset < file.size; offset += CHUNK) {
     // A chunk boundary is a genuine stopping point: the hub applies nothing until

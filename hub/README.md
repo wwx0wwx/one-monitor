@@ -42,9 +42,9 @@ sudo sh install-hub.sh
 脚本从 GitHub release 下载二进制并校验 sha256，装成 systemd 服务 `monitor-hub`，
 数据全部落在 `/opt/monitor/data/`（SQLite 数据库 + 已安装主题目录）。
 
-### 2. 取一次性密码，配反向代理
+### 2. 取初始密码，配反向代理
 
-首启的管理员密码只显示一次，在安装完成的输出里；错过了这样取：
+初始密码在改密前持续有效。首次登录删除的是明文文件。安装后可在服务器终端读取初始密码。
 
 ```bash
 sudo cat /opt/monitor/data/initial-password   # 0600，只给 root 读；首次登录后自动删除
@@ -85,20 +85,30 @@ agent 装在节点的 `/opt/monitor/monitor-agent`，token 写在 0600 的 `/opt
 https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.2.14/theme.tar.gz
 ```
 
-也可以纯命令行（CI / AI 助手场景），依次执行；最后两条是收尾，`cj` 里是一段有效的登录会话，等同于一枚密码：
+命令行安装需要 Bash、curl 和 jq。请在可信终端运行，将域名换成自己的 HTTPS 站点。登录与上传前确认使用同一会话。开启两步验证时还需提供动态码。
 
 ```bash
-curl -s -c cj -H 'content-type: application/json' \
-  -d '{"password":"<管理员密码>"}' https://hub.example.com/api/auth/login
+(
+set -euo pipefail
+umask 077
+work=$(mktemp -d)
+cd "$work"
+site=https://hub.example.com
+trap 'curl -fsS -b cj -X POST "$site/api/auth/logout" >/dev/null || true; rm -f cj theme.tar.gz; rmdir "$work"' EXIT
+read -rsp "管理员密码 " password; echo
+read -rp "动态码（未启用请回车） " code
+printf '%s' "$password" | jq -Rs --arg code "$code" '{password:., code:$code}' |
+  curl -fsS -c cj -H 'Content-Type: application/json' --data-binary @- "$site/api/auth/login" >/dev/null
 curl -fSL -o theme.tar.gz \
-  https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.2.14/theme.tar.gz
+  https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.3.0/theme.tar.gz
 size=$(stat -c%s theme.tar.gz)
-curl -s -b cj -X POST --data-binary @theme.tar.gz \
-  "https://hub.example.com/api/themes?offset=0&total=$size"
-curl -s -b cj -X PUT -H 'content-type: application/json' \
-  -d '{"theme":"komari-likely"}' https://hub.example.com/api/settings
-curl -s -b cj -X POST https://hub.example.com/api/auth/logout
-rm -f cj
+ticket=$(printf '%s' "$password" | jq -Rs '{current_password:.,scope:"theme"}' |
+  curl -fsS -b cj -H 'Content-Type: application/json' --data-binary @- "$site/api/auth/confirm" | jq -er .ticket)
+printf 'X-Confirmation: %s\n' "$ticket" |
+  curl -fsS -b cj -H @- --data-binary @theme.tar.gz "$site/api/themes?offset=0&total=$size"
+curl -fsS -b cj -X PUT -H 'Content-Type: application/json' \
+  -d '{"theme":"komari-likely"}' "$site/api/settings"
+)
 ```
 
 单片上传上限 8 MiB，theme.tar.gz 远小于此；更大的文件按 `offset` 递增分片。
@@ -119,7 +129,7 @@ docker run -d --name monitor -p 127.0.0.1:28080:28080 -v monitor-data:/data \
   ghcr.io/wwx0wwx/one-monitor:1.6.15
 ```
 
-数据在卷 `monitor-data` 的 `/data`（数据库 + 主题目录）；一次性密码在容器里：`docker exec monitor cat /data/initial-password`（首次登录后自删）。
+数据在卷 `monitor-data` 的 `/data`（数据库 + 主题目录）；初始密码在容器里：`docker exec monitor cat /data/initial-password`（首次登录后自删）。
 镜像与同版本二进制来自同一次 release 构建。容器里的 hub 监听所有地址，所以上面只把端口映射到宿主机的回环地址，
 和二进制安装一致；公网访问仍走[反向代理](#反向代理)，把域名指到 `127.0.0.1:28080`。不要写成 `-p 28080:28080`，那会把面板直接开到公网上。
 
@@ -157,11 +167,11 @@ sudo sh install-hub.sh --uninstall   # 卸服务，保留 /opt/monitor/data 下�
 sudo sh install-hub.sh --purge       # 连数据库一起删，不可撤销
 ```
 
-日常备份：后台「数据」页下载备份（导入也是这里），或直接拷 `/opt/monitor/data/monitor.db`（hub 在线时建议用前者）。
+日常备份：后台「数据」页下载备份（导入也是这里），不要在运行中单独复制主库。大库请参阅[离线恢复](#大型备份与离线恢复)。
 导出时 hub 会在数据目录里短暂写一份副本（`monitor.db.backup-*.tmp`），导出结束就删，导出中途断开也不会留下；
 hub 每次启动时还会清掉之前因断电或被强杀而残留的这类临时文件，之后每小时再清一次、只清一天没动过的，正在进行的导出、
 恢复、主题安装和 GeoIP 下载不会被打断。所以数据目录里不该长期看到 `*.tmp`。
-导入备份或上传主题时中途放弃，传到一半的文件（`monitor.db.upload`、`.upload.tar.gz`）在 hub 下次启动时清掉，
+导入备份或上传主题时中途放弃，传到一半的文件（`monitor.db.upload-*.tmp`、`.upload-*.tmp`）在 hub 下次启动时清掉，
 hub 不重启的话一天后也会清；再传时面板会从头开始。
 
 从 v1.6.10 起，面板导出的备份自带一份内容校验值。导入时如果文件内容和导出时对不上——存放时损坏了，或者被改动过——
@@ -241,7 +251,7 @@ ingress:
 - **添加节点被 403 拒绝**：正常部署不需要 `--site`——配好反代、用 https 域名进面板就自动对了。仍被拒按序检查：浏览器地址是不是 https 域名（IP 直连不行）→ 反代是否透传 Host 与 `X-Forwarded-Proto` → hub 启动参数 `--site` 是否被误设（必须是 `https://域名`，不能是 IP、不能带路径，配错时启动日志有警告）。
 - **端口**：默认 28080，且只听本机回环。换端口用 `--port`，升级不会冲掉。
 - **主题图片必须 https**：背景图与 Logo 的链接必须以 `https://` 开头（http 图在 https 页面会被浏览器拦掉，保存时 hub 也会拒绝）。
-- **一次性密码**只在数据库首次创建时写一次（`data/initial-password`，0600，首次登录即删），改密入口在后台「安全」。
+- **初始密码**只在数据库首次创建时写一次（`data/initial-password`，0600，首次登录即删），改密入口在后台「安全」。
 - **延迟探测**：首启不预置任何任务（v1.6.2 起不再默认建浙江运营商探测），在后台「延迟」里按需添加；「设置」里的「新添加的服务器自动加入全部延迟检测任务」默认关。
 
 ## 构建
@@ -266,3 +276,18 @@ cargo build --release    # 或 cargo test；干净 checkout 直接跑 cargo 会�
 --themes <dir>        主题目录
 --site https://…      面板对外的公网地址，仅反代后地址与浏览器地址不一致时需要（如 SSH 隧道进面板）
 ```
+
+### 大型备份与离线恢复
+
+面板使用 SQLite 一致性快照，包含登录资料和节点凭据。备份应加密保存在受控位置，另外保存安装主题、反代配置和本地地理库。禁止在线只拷贝主库文件，WAL 可能仍含已提交记录。导出后核对文件大小、节点数和最近采样时间。
+
+v1.7.0 面板支持单库最大 2 GiB，以 4 MiB 分片上传。建议留出备份体积三倍加 64 MiB 的可用空间。大库、慢链路、代理超时或超过上限时，使用独立目录进行离线恢复。以下命令不启动服务。
+
+```sh
+umask 077
+mkdir -m 700 ./recovery
+/opt/monitor/monitor-hub --restore-to-new ./backup.db --db ./recovery/monitor.db
+sqlite3 -readonly ./recovery/monitor.db 'PRAGMA integrity_check; SELECT count(*), max(last_seen) FROM node;'
+```
+
+请使用与备份相同或更新版本的 hub。命令会验证私有副本、执行迁移、清理旧登录会话和临时注册窗口。目标文件必须不存在，目标目录所在文件系统需支持硬链接。命令不会写入源备份或覆盖现有数据库。先核对结果，再在维护窗口停止自己的 hub 写入并完整保留旧数据目录，切换服务的数据库路径和文件属主，启动并检查登录、节点重连与最新上报。回滚时切回原目录和原二进制，保留新目录用于核对。不同版本的主库与 WAL、SHM 文件不可混用。

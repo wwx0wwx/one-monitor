@@ -13,6 +13,7 @@ import { ConfirmDialog, Field, PasswordDialog } from "./shared"
 import { SettingsStatus, useSettings } from "./settings"
 
 export type DbInfo = {
+  max_restore: number
   path: string
   size: number
   wal: number
@@ -38,6 +39,7 @@ export function Data() {
   const [busy, setBusy] = useState("")
   const [confirm, setConfirm] = useState<"vacuum" | "backup" | null>(null)
   const [pending, setPending] = useState<File | null>(null)
+  const [backupNote, setBackupNote] = useState("")
   const [sent, setSent] = useState(0)
   // The last piece has been sent: the hub applies the backup as soon as it
   // lands, so from here on there is no "cancel", only waiting for the answer.
@@ -73,7 +75,14 @@ export function Data() {
     setBusy("backup")
     try {
       const res = await download("/db/backup", await confirmation("backup", currentPassword))
-      const url = URL.createObjectURL(await res.blob())
+      const blob = await res.blob()
+      const limit = info?.max_restore ?? 256 * 1024 * 1024
+      const message = blob.size > limit
+        ? `备份 ${bytes(blob.size)} 超过面板上限，须用 --restore-to-new 离线恢复。`
+        : `已生成 ${bytes(blob.size)} 备份，符合面板恢复的大小限制。请在独立目录验证恢复。`
+      setBackupNote(message)
+      if (blob.size > limit) toast.warning(message, { duration: Infinity })
+      const url = URL.createObjectURL(blob)
       const a = document.createElement("a")
       a.href = url
       // A blob download never sees the response's Content-Disposition, so the
@@ -284,11 +293,14 @@ export function Data() {
             导出的是整个数据库，含服务器凭证与登录密码哈希，请当作密钥保管。恢复会用备份文件整体覆盖当前数据，
             当前服务器、设置、历史全部作废，所有设备需要重新登录。
             <br />
+            面板最多导入 {bytes(info.max_restore)}。大文件可用 <code>--restore-to-new</code> 恢复到新目录，详见运维文档。
+            <br />
             请用这里导出的文件恢复：直接复制 <code>monitor.db</code> 会丢掉预写日志里还没落盘的那部分。
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" disabled={busy === "backup"} onClick={() => setConfirm("backup")}>
+          {backupNote && <p role="status" className="w-full text-sm">{backupNote}</p>}
+          <Button size="sm" disabled={!!busy} onClick={() => setConfirm("backup")}>
             <Download /> {busy === "backup" ? "导出中…" : "导出备份"}
           </Button>
           <Button size="sm" variant="secondary" disabled={!!busy} onClick={() => picker.current?.click()}>
@@ -300,7 +312,9 @@ export function Data() {
             accept=".db,application/octet-stream"
             className="hidden"
             onChange={(e) => {
-              setPending(e.target.files?.[0] ?? null)
+              const file = e.target.files?.[0]
+              if (file && file.size > info.max_restore) toast.error("超过面板导入上限，请使用 --restore-to-new 离线恢复")
+              else setPending(file ?? null)
               e.target.value = ""
             }}
           />

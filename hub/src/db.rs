@@ -2068,12 +2068,10 @@ impl Db {
         // the checksum describes the file as it was taken, which is the file
         // the operator is holding. A backup that carries none is from a build
         // before there was one, and the rest of this function is its whole
-        // examination. A reading of the file that fails is likewise left to
-        // the gates below, which name what is wrong with it; only a reading
-        // that succeeds and disagrees is this refusal.
+        // examination. A checksum read failure must abort recovery.
         if !insist {
             if let Some(recorded) = recorded_checksum(&candidate)? {
-                if content_checksum(&candidate).is_ok_and(|computed| computed != recorded) {
+                if content_checksum(&candidate)? != recorded {
                     return Err(anyhow::Error::new(ChecksumMismatch));
                 }
             }

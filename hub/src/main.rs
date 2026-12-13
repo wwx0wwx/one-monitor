@@ -12,6 +12,7 @@ mod db;
 mod frontend;
 mod geo;
 mod notify;
+mod upload;
 
 use sha2::Digest;
 
@@ -338,10 +339,10 @@ pub(crate) mod test_support {
 /// Where the agent binaries are published, and at which codename release. The
 /// repository also publishes the hub and the themes, so "latest" no longer
 /// names an agent release; the codename does, and moving to the next one (pio →
-/// voy → cas → new) means moving this tag in the same change that cuts it. Not
+/// voy → cas → new → jun) means moving this tag in the same change that cuts it. Not
 /// settings: redirecting them implies a fork, which rebuilds these lines anyway.
 const AGENT_REPO: &str = "wwx0wwx/one-monitor";
-const AGENT_TAG: &str = "new";
+const AGENT_TAG: &str = "jun";
 
 /// The sha256 of every agent binary `AGENT_TAG` published, `<arch> <sha>` per
 /// line, beside `web-theme.pin` and held to the same discipline: the digest is
@@ -477,6 +478,11 @@ fn sweep_scratch_at(app: &App, older_than: std::time::Duration, now: std::time::
     let called = |path: &std::path::Path| {
         path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     };
+    let is_chunk = |file: &str, prefix: &str| {
+        file.strip_prefix(prefix)
+            .and_then(|v| v.strip_suffix(".tmp"))
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
     let stale = |path: &std::path::Path| aged(path, older_than, now);
     let mut removed = Vec::new();
     if let (Some(dir), Some(name)) = (dir, name.filter(|n| !n.is_empty())) {
@@ -491,6 +497,7 @@ fn sweep_scratch_at(app: &App, older_than: std::time::Duration, now: std::time::
                 && stale(path)
                 && ((scratch.iter().any(|start| file.starts_with(start))
                     && ends(&file, &[".tmp", ".tmp-wal", ".tmp-shm", ".tmp-journal"]))
+                    || is_chunk(&file, &format!("{upload}-"))
                     || file == upload)
         }));
     }
@@ -501,7 +508,7 @@ fn sweep_scratch_at(app: &App, older_than: std::time::Duration, now: std::time::
         let file = called(path);
         stale(path)
             && ((file.starts_with(".installing-") && ends(&file, &[".tar.gz"]) && path.is_file())
-                || (file == ".upload.tar.gz" && path.is_file())
+                || ((file == ".upload.tar.gz" || is_chunk(&file, ".upload-")) && path.is_file())
                 || ((file.starts_with(".staging-") || file.starts_with(".replaced-")) && path.is_dir()))
     }));
     // A database of a few MiB is minutes coming down on a slow line.
@@ -692,6 +699,7 @@ struct Args {
     database: String,
     site: String,
     themes: PathBuf,
+    restore_to_new: Option<String>,
 }
 
 /// The default listen address. A v6 wildcard also accepts IPv4 through
@@ -714,18 +722,21 @@ fn parse_args() -> Result<Args> {
     let mut database = "monitor.db".to_owned();
     let mut site = String::new();
     let mut themes = None;
+    let mut restore_to_new = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || it.next().unwrap_or_default();
         match arg.as_str() {
             "--listen" => listen = Some(value()),
             "--db" => database = value(),
+            "--restore-to-new" => restore_to_new = Some(value()),
             "--site" => site = value(),
             "--themes" => themes = Some(PathBuf::from(value())),
             "-h" | "--help" => {
                 println!(
                     "monitor-hub {}\n\n\
                      Usage: monitor-hub [--listen [::]:28080] [--db monitor.db] [--themes themes] [--site https://hub.example.com]\n\n\
+                     Offline: monitor-hub --restore-to-new BACKUP.db --db NEW.db\n\n\
                      --listen defaults to [::]:28080, one socket serving IPv6 and IPv4\n\
                      both; where the kernel has no dual-stack sockets it is 0.0.0.0:28080.\n\
                      --themes defaults to a themes/ directory beside the database.\n\
@@ -745,7 +756,14 @@ fn parse_args() -> Result<Args> {
     let themes = themes.unwrap_or_else(|| {
         std::path::Path::new(&database).parent().unwrap_or_else(|| std::path::Path::new(".")).join("themes")
     });
-    Ok(Args { listen, listen_defaulted, database, site: site.trim_end_matches('/').to_owned(), themes })
+    Ok(Args {
+        listen,
+        listen_defaulted,
+        restore_to_new,
+        database,
+        site: site.trim_end_matches('/').to_owned(),
+        themes,
+    })
 }
 
 #[tokio::main]
@@ -758,6 +776,11 @@ async fn main() -> Result<()> {
         .init();
 
     let args = parse_args()?;
+    if let Some(source) = args.restore_to_new {
+        let nodes = upload::restore_to_new(&source, &args.database)?;
+        println!("Verified and restored {nodes} nodes into a new database. Sessions cleared.");
+        return Ok(());
+    }
     std::fs::create_dir_all(&args.themes)?;
     let (notes, inbox) = tokio::sync::mpsc::channel(notify::QUEUE);
     // One-time credentials live beside the database, with the themes directory:
