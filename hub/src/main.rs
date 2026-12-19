@@ -86,6 +86,10 @@ pub struct App {
     /// nodes contending on SQLite's single writer never explode Tokio's
     /// blocking thread pool.
     pub agent_db_gate: Arc<tokio::sync::Semaphore>,
+    /// Per-node minute aggregation state decoupled from transient agent sockets
+    /// so brief disconnects preserve mid-minute samples and flush completed
+    /// minutes instead of dropping them.
+    pub minutes: Mutex<HashMap<i64, agent_ws::MinuteState>>,
     /// Per-node GeoIP lookup rate limit, kept per `App` instance rather than
     /// process-global so delete/restore and parallel tests stay isolated.
     pub geo_asked: Mutex<HashMap<i64, std::time::Instant>>,
@@ -122,6 +126,7 @@ impl App {
             delivery: Default::default(),
             node_gates: Mutex::default(),
             agent_db_gate: Arc::new(tokio::sync::Semaphore::new(16)),
+            minutes: Mutex::default(),
             geo_asked: Mutex::default(),
             confirmations: Default::default(),
             password_gate: auth::password_gate(),

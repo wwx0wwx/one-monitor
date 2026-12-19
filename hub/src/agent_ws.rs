@@ -47,9 +47,32 @@ pub struct Agent {
     /// The latest report, or `Null` between connecting and the first one.
     pub metrics: serde_json::Value,
     pub last_seen: i64,
-    /// Wall-clock minute this session has already accounted for. A history row
-    /// is written when a report arrives past it.
+}
+
+impl Agent {
+    pub fn new(session: u64, tx: mpsc::Sender<String>) -> Self {
+        Self { session, tx, metrics: serde_json::Value::Null, last_seen: 0 }
+    }
+}
+
+/// Maximum silent gap across which a reconnecting agent seamlessly continues
+/// accumulating into its current minute window rather than flushing the old
+/// bucket and resetting its rate mark.
+const CONTINUOUS_GAP: Duration = Duration::from_secs(90);
+
+/// Per-node minute aggregation state kept across transient disconnects.
+///
+/// Decoupling this from [`Agent`] ensures a brief reconnect neither discards
+/// pre-disconnect samples collected during the current minute nor skips writing
+/// a history row when the disconnect straddles a minute boundary.
+#[derive(Debug)]
+pub struct MinuteState {
+    /// Wall-clock minute (`ts / 60`) already written to `metric`, or the
+    /// minute in which the node first started reporting since hub startup.
     pub last_minute: i64,
+    /// Wall-clock minute (`ts / 60`) of the samples currently buffered in
+    /// `minute`, or `None` when no samples are buffered yet.
+    bucket_minute: Option<i64>,
     /// Start of this sampling interval and the actual bytes observed since
     /// then. Corrections to the billing totals never enter these counters.
     /// An `Instant` rather than the wall clock the stamp comes from, because this
@@ -59,25 +82,35 @@ pub struct Agent {
     /// bytes by one second. The agent computes the same quantity against
     /// `std::time::Instant` for the same reason.
     pub mark: Option<(Instant, i64, i64)>,
-    /// Running mean of the minute in progress, for the same reason.
+    /// Monotonic instant of the last sample folded into `minute`.
+    last_tick: Option<Instant>,
+    /// Last valid metrics payload folded into `minute`, used as the template
+    /// when flushing a completed bucket after a disconnect.
+    last_metrics: serde_json::Value,
+    /// Running mean of the minute in progress.
     minute: Minute,
 }
 
-impl Agent {
-    pub fn new(session: u64, tx: mpsc::Sender<String>) -> Self {
+impl MinuteState {
+    fn new(minute: i64) -> Self {
         Self {
-            session,
-            tx,
-            metrics: serde_json::Value::Null,
-            last_seen: 0,
-            // The minute in progress rather than zero. Its row is already on
-            // disk, written by the session this one replaces from the mean of a
-            // whole minute; a reconnect's first report would otherwise overwrite
-            // it with the single sample that opened the new session.
-            last_minute: Utc::now().timestamp() / 60,
+            last_minute: minute,
+            bucket_minute: None,
             mark: None,
+            last_tick: None,
+            last_metrics: serde_json::Value::Null,
             minute: Minute::default(),
         }
+    }
+
+    fn build_row(&self, mut template: serde_json::Value, end_tick: Instant) -> serde_json::Value {
+        self.minute.write_into(&mut template);
+        if let (Some((since, rx, tx)), Some(obj)) = (self.mark, template.as_object_mut()) {
+            let elapsed = end_tick.saturating_duration_since(since).as_secs().max(1) as i64;
+            obj.insert("net_rx".into(), json!(rx / elapsed));
+            obj.insert("net_tx".into(), json!(tx / elapsed));
+        }
+        template
     }
 }
 
@@ -176,7 +209,7 @@ struct OnlineSession<'a> {
 
 impl Drop for OnlineSession<'_> {
     fn drop(&mut self) {
-        if release(self.app, self.node_id, self.session) {
+        if release(self.app, self.node_id, self.session).is_some() {
             info!("node {} went offline", self.node_id);
         }
     }
@@ -230,8 +263,17 @@ async fn serve(app: Shared, node_id: i64, ip: String, mut socket: WebSocket) -> 
 
     let outcome = run_session(&app, node_id, session, &ip, &gate, &mut socket, &mut rx).await;
     let _node = gate.lock().await;
-    if release(&app, node_id, session) {
+    if let Some(seen) = release(&app, node_id, session) {
         info!("node {node_id} went offline");
+        if seen > 0 {
+            let app2 = app.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || app2.db.touch_seen(node_id, seen))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!(e)))
+            {
+                warn!("node {node_id}: persisting last_seen on disconnect failed: {e:#}");
+            }
+        }
     }
     outcome
 }
@@ -294,18 +336,58 @@ async fn run_session(
 }
 
 /// Drops a node's connection state, but only while `session` is still the one
-/// holding it. Returns whether anything was released.
+/// holding it. Returns its last live `last_seen` timestamp when released.
 ///
 /// A teardown can arrive up to SILENCE after the agent gave up, by which time a
 /// reconnect may have installed a newer session under the same node id; clearing
 /// that one would mark a node offline while it is reporting normally.
-fn release(app: &App, node_id: i64, session: u64) -> bool {
+fn release(app: &App, node_id: i64, session: u64) -> Option<i64> {
     let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
     if !agents.get(&node_id).is_some_and(|a| a.session == session) {
-        return false;
+        return None;
     }
-    agents.remove(&node_id);
-    true
+    agents.remove(&node_id).map(|a| a.last_seen)
+}
+
+/// Flushes completed minute buckets for nodes that went offline and stayed
+/// disconnected past the minute boundary, so their final partial minute is not
+/// lost when they stay offline.
+pub fn flush_idle_minutes(app: &App, now: i64) {
+    let current_minute = now / 60;
+    let online: std::collections::HashSet<i64> =
+        app.agents.read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+    let mut to_write: Vec<(i64, i64, serde_json::Value)> = Vec::new();
+    {
+        let mut minutes = app.minutes.lock().unwrap_or_else(|e| e.into_inner());
+        for (&node_id, state) in minutes.iter_mut() {
+            if online.contains(&node_id) || state.minute.reports == 0.0 {
+                continue;
+            }
+            let Some(bucket) = state.bucket_minute else { continue };
+            if bucket >= current_minute {
+                continue;
+            }
+            // Wait briefly after the last sample so a fast reconnect owns its
+            // own minute rollover without racing this background sweep.
+            if state.last_tick.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
+                continue;
+            }
+            let stamp_minute = (bucket + 1).max(state.last_minute + 1);
+            let end_tick = state.last_tick.unwrap_or_else(Instant::now);
+            let row = state.build_row(state.last_metrics.clone(), end_tick);
+            state.last_minute = stamp_minute;
+            state.bucket_minute = None;
+            state.minute = Minute::default();
+            state.mark = None;
+            state.last_tick = None;
+            to_write.push((node_id, stamp_minute * 60, row));
+        }
+    }
+    for (node_id, ts, row) in to_write {
+        if let Err(e) = app.db.insert_metric(node_id, ts, &row) {
+            warn!("node {node_id}: flushing idle minute metric failed: {e:#}");
+        }
+    }
 }
 
 /// Whether `session` is still the connection the map holds for `node`.
@@ -524,41 +606,72 @@ fn report(app: &App, node_id: i64, session: u64, mut metrics: serde_json::Value)
     if first {
         check_contract(node_id, &metrics);
     }
-    // History holds one row per minute; the live view receives every report.
-    let store = entry.last_minute != minute;
     entry.metrics = metrics.clone();
     entry.last_seen = now;
-    entry.minute.add(&metrics);
-    if let Some((_, rx, tx)) = &mut entry.mark {
-        *rx = rx.saturating_add(traffic.observed.0);
-        *tx = tx.saturating_add(traffic.observed.1);
-    } else {
-        // The first delta can include time spent disconnected.
-        entry.mark = Some((tick, 0, 0));
-    }
-
-    // The stored row summarises the interval since the previous row rather than
-    // the instant it is stamped with: the network rate from the totals this hub
-    // observed climb, every other averaged field from the mean of the reports in
-    // between. This is what makes the chart integrate to the totals beside it.
-    // The live view retains the report as it arrived.
-    let row = store.then(|| {
-        let mut row = metrics.clone();
-        entry.minute.write_into(&mut row);
-        if let (Some((since, rx, tx)), Some(obj)) = (entry.mark, row.as_object_mut()) {
-            let elapsed = tick.saturating_duration_since(since).as_secs().max(1) as i64;
-            obj.insert("net_rx".into(), json!(rx / elapsed));
-            obj.insert("net_tx".into(), json!(tx / elapsed));
-        }
-        entry.last_minute = minute;
-        entry.mark = Some((tick, 0, 0));
-        entry.minute = Minute::default();
-        row
-    });
     drop(agents);
 
-    if let Some(row) = &row {
-        app.db.insert_metric(node_id, minute * 60, row)?;
+    // History holds one row per minute; the live view receives every report.
+    // Minute state lives outside `Agent` so brief disconnects neither drop
+    // mid-minute samples nor miss minute-boundary writes.
+    let row = {
+        let mut minutes = app.minutes.lock().unwrap_or_else(|e| e.into_inner());
+        let state = minutes.entry(node_id).or_insert_with(|| MinuteState::new(minute));
+        let long_gap =
+            state.last_tick.is_some_and(|prev| tick.saturating_duration_since(prev) > CONTINUOUS_GAP)
+                || minute > state.last_minute + 1;
+        if long_gap {
+            // Node returned after a long absence: flush any buffered pre-outage
+            // bucket under its own minute stamp and start a clean rate mark so
+            // traffic moved while offline is not plotted as an instant spike.
+            let flushed = (state.minute.reports > 0.0).then(|| {
+                let stamp_minute = state
+                    .bucket_minute
+                    .map(|b| (b + 1).max(state.last_minute + 1))
+                    .unwrap_or(state.last_minute + 1);
+                let end_tick = state.last_tick.unwrap_or(tick);
+                (stamp_minute * 60, state.build_row(state.last_metrics.clone(), end_tick))
+            });
+            state.last_minute = minute;
+            state.bucket_minute = Some(minute);
+            state.minute = Minute::default();
+            state.minute.add(&metrics);
+            state.last_metrics = metrics.clone();
+            state.mark = Some((tick, 0, 0));
+            state.last_tick = Some(tick);
+            flushed
+        } else {
+            let store = minute > state.last_minute;
+            state.minute.add(&metrics);
+            state.last_metrics = metrics.clone();
+            state.last_tick = Some(tick);
+            if state.bucket_minute.is_none() {
+                state.bucket_minute = Some(minute);
+            }
+            if let Some((_, rx, tx)) = &mut state.mark {
+                *rx = rx.saturating_add(traffic.observed.0);
+                *tx = tx.saturating_add(traffic.observed.1);
+            } else {
+                // The first delta can include time spent disconnected.
+                state.mark = Some((tick, 0, 0));
+            }
+            // The stored row summarises the interval since the previous row rather than
+            // the instant it is stamped with: the network rate from the totals this hub
+            // observed climb, every other averaged field from the mean of the reports in
+            // between. This is what makes the chart integrate to the totals beside it.
+            // The live view retains the report as it arrived.
+            store.then(|| {
+                let row = state.build_row(metrics.clone(), tick);
+                state.last_minute = minute;
+                state.bucket_minute = None;
+                state.mark = Some((tick, 0, 0));
+                state.minute = Minute::default();
+                (minute * 60, row)
+            })
+        }
+    };
+
+    if let Some((ts, row)) = &row {
+        app.db.insert_metric(node_id, *ts, row)?;
     }
     // "Offline since" is read from this column, so a session ending before its
     // first minute boundary must still leave a mark.
@@ -644,10 +757,10 @@ mod tests {
                 .set_traffic(id, &crate::db::TrafficPatch { total_rx: Some(amount), ..Default::default() })
                 .unwrap();
             {
-                let mut agents = app.agents.write().unwrap();
-                let entry = agents.get_mut(&id).unwrap();
-                entry.last_minute -= 1;
-                entry.mark.as_mut().unwrap().0 = Instant::now() - Duration::from_secs(60);
+                let mut minutes = app.minutes.lock().unwrap();
+                let state = minutes.get_mut(&id).unwrap();
+                state.last_minute -= 1;
+                state.mark.as_mut().unwrap().0 = Instant::now() - Duration::from_secs(60);
             }
             sample(1000 + 120 * (i as i64 + 1));
             assert_eq!(app.db.metrics(id, 0, 60).unwrap().last().unwrap()["net_rx"], 2);
@@ -753,7 +866,7 @@ mod tests {
         // A session already running when this minute opened: the first report of
         // a new one lands within a minute already accounted for, which is the
         // reconnect case below.
-        app.agents.write().unwrap().get_mut(&id).unwrap().last_minute -= 1;
+        app.minutes.lock().unwrap().insert(id, MinuteState::new(minute / 60 - 1));
 
         dispatch(&app, id, 1, "1.2.3.4", &report_json("boot-a", 1_000, 500)).unwrap();
         dispatch(&app, id, 1, "1.2.3.4", &report_json("boot-a", 3_000, 1_500)).unwrap();
@@ -765,8 +878,12 @@ mod tests {
         assert_eq!(entry.metrics["total_rx"], 2_000);
         assert_eq!(entry.metrics["total_tx"], 1_000);
         assert_eq!(entry.metrics["month_rx"], 2_000);
-        assert_eq!(entry.last_minute, minute / 60, "the minute already written is remembered");
         drop(live);
+        assert_eq!(
+            app.minutes.lock().unwrap()[&id].last_minute,
+            minute / 60,
+            "the minute already written is remembered"
+        );
 
         // History rows are keyed by (node, ts), so counting them proves nothing on
         // its own: reports a second apart collapse onto one row with or without
@@ -802,10 +919,10 @@ mod tests {
         // NTP steps the clock; reverting the field to a timestamp fails to
         // compile.
         {
-            let mut agents = app.agents.write().unwrap();
-            let entry = agents.get_mut(&id).unwrap();
-            entry.last_minute -= 1;
-            entry.mark = Some((Instant::now() - Duration::from_secs(60), 0, 0));
+            let mut minutes = app.minutes.lock().unwrap();
+            let state = minutes.get_mut(&id).unwrap();
+            state.last_minute -= 1;
+            state.mark = Some((Instant::now() - Duration::from_secs(60), 0, 0));
         }
         // 60 MB arrived and the machine was busy for half the minute; by the next
         // sample both have ended.
@@ -830,7 +947,8 @@ mod tests {
     fn a_reconnect_leaves_the_minute_it_lands_in_alone() {
         let app = app();
         let (id, _held) = connect(&app);
-        app.agents.write().unwrap().get_mut(&id).unwrap().last_minute -= 1;
+        let minute = Utc::now().timestamp() / 60;
+        app.minutes.lock().unwrap().insert(id, MinuteState::new(minute - 1));
         dispatch(&app, id, 1, "ip", &report_json("boot-a", 1_000, 500)).unwrap();
         let before = app.db.metrics(id, 0, 60).unwrap();
         assert_eq!(before.len(), 1, "the running session wrote the row for this minute");
@@ -1015,14 +1133,14 @@ mod tests {
 
         // The ordinary case: the session ending is the one on record.
         connect(1);
-        assert!(release(&app, id, 1));
+        assert!(release(&app, id, 1).is_some());
         assert!(!live(), "its own teardown clears the node");
 
         // The race: the agent gave up and reconnected while the old socket was
         // half-open, so session 2 is live when session 1 unwinds.
         connect(1);
         connect(2);
-        assert!(!release(&app, id, 1), "a stale session must release nothing");
+        assert!(release(&app, id, 1).is_none(), "a stale session must release nothing");
         assert!(live(), "the reconnected agent stays online");
         assert!(app.agents.read().unwrap().contains_key(&id), "and keeps receiving probe pushes");
     }
@@ -1105,5 +1223,147 @@ mod tests {
             assert_eq!(t.day_rx, expected, "round {b}: day_rx drifted");
             assert_eq!(t.total_tx, expected * 2, "round {b}: total_tx drifted");
         }
+    }
+
+    /// Brief disconnect mid-minute must keep samples collected before the drop
+    /// so the flushed history row averages the whole minute rather than only
+    /// post-reconnect readings.
+    #[test]
+    fn brief_reconnect_mid_minute_preserves_prior_samples() {
+        let app = app();
+        let (id, _held) = connect(&app);
+        let sample = |rx: i64, cpu: f64| {
+            json!({"jsonrpc": "2.0", "method": "report",
+                   "params": {"boot_id": "boot-a", "net_rx_total": rx, "net_tx_total": 0,
+                              "cpu": cpu, "mem_used": 100}})
+            .to_string()
+        };
+
+        // Two hot samples (90% CPU), then the agent disconnects mid-minute.
+        dispatch(&app, id, 1, "ip", &sample(1_000, 90.0)).unwrap();
+        dispatch(&app, id, 1, "ip", &sample(1_100, 90.0)).unwrap();
+        let seen = release(&app, id, 1).unwrap();
+        assert!(seen > 0);
+        assert!(!app.agents.read().unwrap().contains_key(&id));
+
+        // Reconnects within the same minute and sends two cool samples (10% CPU),
+        // then crosses the minute boundary.
+        let (tx, _rx) = mpsc::channel(4);
+        app.agents.write().unwrap().insert(id, Agent::new(2, tx));
+        dispatch(&app, id, 2, "ip", &sample(1_200, 10.0)).unwrap();
+        {
+            let mut minutes = app.minutes.lock().unwrap();
+            let state = minutes.get_mut(&id).unwrap();
+            state.last_minute -= 1;
+            state.mark.as_mut().unwrap().0 = Instant::now() - Duration::from_secs(60);
+        }
+        dispatch(&app, id, 2, "ip", &sample(1_300, 10.0)).unwrap();
+
+        let rows = app.db.metrics(id, 0, 60).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["cpu"], 50.0, "average of [90, 90, 10, 10], not just [10, 10]");
+    }
+
+    /// Reconnecting right across a minute boundary must still flush the minute
+    /// accumulated before the disconnect rather than resetting `last_minute` to
+    /// the new minute and dropping the whole bucket.
+    #[test]
+    fn reconnect_across_minute_boundary_flushes_completed_minute() {
+        let app = app();
+        let (id, _held) = connect(&app);
+        let sample = |rx: i64, cpu: f64| {
+            json!({"jsonrpc": "2.0", "method": "report",
+                   "params": {"boot_id": "boot-a", "net_rx_total": rx, "net_tx_total": 0,
+                              "cpu": cpu, "mem_used": 100}})
+            .to_string()
+        };
+
+        dispatch(&app, id, 1, "ip", &sample(1_000, 80.0)).unwrap();
+        dispatch(&app, id, 1, "ip", &sample(1_600, 80.0)).unwrap();
+        let _ = release(&app, id, 1).unwrap();
+
+        // Advance past the minute boundary while disconnected, then reconnect.
+        {
+            let mut minutes = app.minutes.lock().unwrap();
+            let state = minutes.get_mut(&id).unwrap();
+            state.last_minute -= 1;
+            state.bucket_minute = Some(state.last_minute);
+            state.mark.as_mut().unwrap().0 = Instant::now() - Duration::from_secs(60);
+        }
+        let (tx, _rx) = mpsc::channel(4);
+        app.agents.write().unwrap().insert(id, Agent::new(2, tx));
+        dispatch(&app, id, 2, "ip", &sample(2_200, 20.0)).unwrap();
+
+        let rows = app.db.metrics(id, 0, 60).unwrap();
+        assert_eq!(rows.len(), 1, "the completed minute must be written instead of skipped");
+        assert_eq!(rows[0]["cpu"], 60.0, "mean of [80, 80, 20]");
+        assert_eq!(rows[0]["net_rx"], 20, "1200 bytes over 60s");
+    }
+
+    /// Returning after a long outage flushes the pre-outage partial minute under
+    /// its own timestamp and starts a fresh rate mark so offline traffic is not
+    /// billed as an instantaneous spike.
+    #[test]
+    fn long_outage_flushes_old_minute_under_old_stamp_and_resets_mark() {
+        let app = app();
+        let (id, _held) = connect(&app);
+        let now_min = Utc::now().timestamp() / 60;
+        let sample = |rx: i64, cpu: f64| {
+            json!({"jsonrpc": "2.0", "method": "report",
+                   "params": {"boot_id": "boot-a", "net_rx_total": rx, "net_tx_total": 0,
+                              "cpu": cpu, "mem_used": 100}})
+            .to_string()
+        };
+
+        dispatch(&app, id, 1, "ip", &sample(1_000, 75.0)).unwrap();
+        dispatch(&app, id, 1, "ip", &sample(1_600, 75.0)).unwrap();
+        let _ = release(&app, id, 1).unwrap();
+
+        // Simulate 10 minutes of outage.
+        {
+            let mut minutes = app.minutes.lock().unwrap();
+            let state = minutes.get_mut(&id).unwrap();
+            state.last_minute = now_min - 10;
+            state.bucket_minute = Some(now_min - 10);
+            state.mark = Some((Instant::now() - Duration::from_secs(600), 600, 0));
+            state.last_tick = Some(Instant::now() - Duration::from_secs(540));
+        }
+
+        let (tx, _rx) = mpsc::channel(4);
+        app.agents.write().unwrap().insert(id, Agent::new(2, tx));
+        dispatch(&app, id, 2, "ip", &sample(999_999, 5.0)).unwrap();
+
+        let rows = app.db.metrics(id, 0, 60).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["ts"], (now_min - 9) * 60, "stamped at the pre-outage minute boundary");
+        assert_eq!(rows[0]["cpu"], 75.0, "post-outage sample must not pollute the old minute");
+        assert_eq!(rows[0]["net_rx"], 10, "600 bytes over 60s before outage, not offline bytes");
+    }
+
+    /// An offline node with a completed buffered minute has that bucket flushed
+    /// by `flush_idle_minutes` even if it never reconnects.
+    #[test]
+    fn idle_completed_minute_is_flushed_even_without_reconnect() {
+        let app = app();
+        let (id, _held) = connect(&app);
+        let now = Utc::now().timestamp();
+        let sample = |rx: i64, cpu: f64| {
+            json!({"jsonrpc": "2.0", "method": "report",
+                   "params": {"boot_id": "boot-a", "net_rx_total": rx, "net_tx_total": 0,
+                              "cpu": cpu, "mem_used": 100}})
+            .to_string()
+        };
+
+        dispatch(&app, id, 1, "ip", &sample(1_000, 40.0)).unwrap();
+        let _ = release(&app, id, 1).unwrap();
+        {
+            let mut minutes = app.minutes.lock().unwrap();
+            let state = minutes.get_mut(&id).unwrap();
+            state.last_tick = Some(Instant::now() - Duration::from_secs(20));
+        }
+        flush_idle_minutes(&app, now + 60);
+        let rows = app.db.metrics(id, 0, 60).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["cpu"], 40.0);
     }
 }

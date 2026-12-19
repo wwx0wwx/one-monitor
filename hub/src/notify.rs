@@ -768,6 +768,9 @@ pub async fn watch(app: Shared) {
             Ok(None) => {}
             Err(e) => warn!("expiry digest failed: {e:#}"),
         }
+        // Flush completed minute buckets for nodes that disconnected and stayed
+        // offline past a minute boundary.
+        tokio::task::block_in_place(|| crate::agent_ws::flush_idle_minutes(&app, Utc::now().timestamp()));
         // Synchronous database work, kept off the runtime threads like a report.
         match tokio::task::block_in_place(|| sweep(&app, &mut watch, Utc::now().timestamp())) {
             Ok(notes) => notes.into_iter().for_each(|note| send(&app, note)),

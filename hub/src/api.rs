@@ -1077,6 +1077,7 @@ pub async fn delete_node(_: Admin, State(app): State<Shared>, Path(id): Path<i64
     // report can land after deletion and the reconnect that follows finds no
     // token to accept. The same reasoning applies in `reset_token` below.
     app.agents.write().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    app.minutes.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     app.geo_asked.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     drop(_node);
     app.node_gates.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
@@ -1396,6 +1397,7 @@ pub async fn db_restore(
             }
             if outcome.is_ok() {
                 app.agents.write().unwrap_or_else(|e| e.into_inner()).clear();
+                app.minutes.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 app.geo_asked.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 app.node_gates.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 crate::geo::forget();
@@ -1465,6 +1467,7 @@ async fn restore(app: &Shared, path: &str, insist: bool) -> Result<(), anyhow::E
         // Immediately invalidate pre-restore live sessions before returning so
         // no already-connected agent writes against the restored database.
         app.agents.write().unwrap_or_else(|e| e.into_inner()).clear();
+        app.minutes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         Ok(())
     })
     .await?
