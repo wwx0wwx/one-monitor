@@ -76,6 +76,19 @@ pub struct App {
     /// Alerts on their way out; see `notify::send`.
     pub delivery: Mutex<notify::Status>,
     pub notes: tokio::sync::mpsc::Sender<notify::Note>,
+    /// Per-node serialization gate covering agent session install, inbound
+    /// frame accounting, teardown, node deletion, and token rotation. Prevents
+    /// a replaced connection's in-flight frame from executing `db.accumulate()`
+    /// after its successor has been installed, without holding the global
+    /// `agents` lock across DB I/O.
+    pub node_gates: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    /// Bounds concurrent blocking agent DB dispatches so hundreds of active
+    /// nodes contending on SQLite's single writer never explode Tokio's
+    /// blocking thread pool.
+    pub agent_db_gate: Arc<tokio::sync::Semaphore>,
+    /// Per-node GeoIP lookup rate limit, kept per `App` instance rather than
+    /// process-global so delete/restore and parallel tests stay isolated.
+    pub geo_asked: Mutex<HashMap<i64, std::time::Instant>>,
     /// Caps concurrent Argon2 verification per hub instance (avoids OOM floods
     /// in production without cross-test contention in parallel unit tests).
     pub confirmations: confirmation::Tickets,
@@ -107,9 +120,21 @@ impl App {
             secrets,
             notes,
             delivery: Default::default(),
+            node_gates: Mutex::default(),
+            agent_db_gate: Arc::new(tokio::sync::Semaphore::new(16)),
+            geo_asked: Mutex::default(),
             confirmations: Default::default(),
             password_gate: auth::password_gate(),
         }
+    }
+
+    pub fn node_gate(&self, node_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        self.node_gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(node_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     #[cfg(test)]

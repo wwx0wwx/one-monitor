@@ -2,9 +2,7 @@
 //! notifications. A single long-lived connection on which either end may speak
 //! first, with self-describing frames readable via curl or a browser console.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -189,18 +187,66 @@ async fn write(socket: &mut WebSocket, message: Message) -> Result<()> {
     Ok(())
 }
 
+async fn install_session(
+    app: &App,
+    node_id: i64,
+    session: u64,
+    tx: mpsc::Sender<String>,
+    gate: &tokio::sync::Mutex<()>,
+) {
+    let _node = gate.lock().await;
+    app.agents.write().unwrap_or_else(|e| e.into_inner()).insert(node_id, Agent::new(session, tx));
+}
+
+async fn handle_text(
+    app: &Shared,
+    node_id: i64,
+    session: u64,
+    ip: &str,
+    text: String,
+    gate: &tokio::sync::Mutex<()>,
+) -> Result<bool> {
+    let _node = gate.lock().await;
+    if !current(app, node_id, session) {
+        debug!("node {node_id}: dropped a frame from a replaced connection");
+        return Ok(false);
+    }
+    let _slot = app.agent_db_gate.acquire().await.expect("agent db gate open");
+    let (app2, ip2) = (app.clone(), ip.to_owned());
+    tokio::task::spawn_blocking(move || dispatch(&app2, node_id, session, &ip2, &text)).await?
+}
+
 async fn serve(app: Shared, node_id: i64, ip: String, mut socket: WebSocket) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<String>(16);
     let session = SESSION.fetch_add(1, Ordering::Relaxed);
+    let gate = app.node_gate(node_id);
     // Online from the handshake rather than the first report: a panel reporting
     // otherwise for a whole interval would describe the hub's bookkeeping rather
-    // than the machine.
-    app.agents.write().unwrap_or_else(|e| e.into_inner()).insert(node_id, Agent::new(session, tx));
+    // than the machine. Serialized under `gate` so any in-flight report from a
+    // previous connection finishes before this session takes over.
+    install_session(&app, node_id, session, tx, &gate).await;
     let _online = OnlineSession { app: &app, node_id, session };
     info!("node {node_id} connected from {ip}");
 
+    let outcome = run_session(&app, node_id, session, &ip, &gate, &mut socket, &mut rx).await;
+    let _node = gate.lock().await;
+    if release(&app, node_id, session) {
+        info!("node {node_id} went offline");
+    }
+    outcome
+}
+
+async fn run_session(
+    app: &Shared,
+    node_id: i64,
+    session: u64,
+    ip: &str,
+    gate: &tokio::sync::Mutex<()>,
+    socket: &mut WebSocket,
+    rx: &mut mpsc::Receiver<String>,
+) -> Result<()> {
     // Send the probe list before the first report arrives.
-    write(&mut socket, Message::Text(ping_tasks_message(&app, node_id).into())).await?;
+    write(socket, Message::Text(ping_tasks_message(app, node_id).into())).await?;
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     heartbeat.tick().await; // The first tick completes immediately.
@@ -209,7 +255,7 @@ async fn serve(app: Shared, node_id: i64, ip: String, mut socket: WebSocket) -> 
     loop {
         tokio::select! {
             outbound = rx.recv() => match outbound {
-                Some(text) => write(&mut socket, Message::Text(text.into())).await?,
+                Some(text) => write(socket, Message::Text(text.into())).await?,
                 None => break Ok(()),
             },
             // A machine that leaves the network without closing its socket would
@@ -222,19 +268,19 @@ async fn serve(app: Shared, node_id: i64, ip: String, mut socket: WebSocket) -> 
                 if quiet > SILENCE {
                     break Err(anyhow::anyhow!("silent for {}s", quiet.as_secs()));
                 }
-                write(&mut socket, Message::Ping(Vec::new().into())).await?;
+                write(socket, Message::Ping(Vec::new().into())).await?;
             }
             inbound = socket.recv() => {
                 last_frame = Instant::now();
                 match inbound {
                 // Every report contends for the single database connection, which
-                // a restore or vacuum can hold for seconds. Without this, agents
-                // would park every worker thread on that lock and starve the rest
-                // of the runtime -- the panel, the public page, the shutdown
-                // signal.
+                // a restore or vacuum can hold for seconds. Running under
+                // `handle_text` serializes per-node handovers and bounds the
+                // blocking pool so bursts of hundreds of nodes never starve the
+                // runtime or explode thread counts.
                 Some(Ok(Message::Text(text))) =>
-                    match tokio::task::block_in_place(|| dispatch(&app, node_id, session, &ip, &text)) {
-                    Ok(true) => locate(app.clone(), node_id, ip.clone()),
+                    match handle_text(app, node_id, session, ip, text.to_string(), gate).await {
+                    Ok(true) => locate(app.clone(), node_id, ip.to_owned()),
                     Ok(false) => {}
                     Err(e) => warn!("node {node_id} sent an unusable message: {e:#}"),
                 },
@@ -308,7 +354,7 @@ fn dispatch(app: &App, node_id: i64, session: u64, ip: &str, text: &str) -> Resu
     Ok(false)
 }
 
-/// When each node was last looked up.
+/// Minimum interval between GeoIP lookups for the same node.
 ///
 /// A failed lookup leaves the country column empty, so `save_facts` continues to
 /// report the node as owed one; without this gate an agent reconnecting every few
@@ -319,7 +365,6 @@ fn dispatch(app: &App, node_id: i64, session: u64, ip: &str, text: &str) -> Resu
 /// time is recorded. The cost is that a node genuinely changing address within
 /// the hour waits for its next hello to acquire a badge, and an empty column is
 /// already a permitted state.
-static ASKED: OnceLock<Mutex<HashMap<i64, Instant>>> = OnceLock::new();
 const LOCATE_RETRY: Duration = Duration::from_secs(3_600);
 
 /// Resolves the address a node connects from to a country, at most once per hour
@@ -333,7 +378,7 @@ const LOCATE_RETRY: Duration = Duration::from_secs(3_600);
 /// ponytail: no backoff beyond that one window, and the record is per process. A
 /// hub restart repeats the lookup once per node.
 fn locate(app: Shared, node_id: i64, ip: String) {
-    let mut asked = ASKED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let mut asked = app.geo_asked.lock().unwrap_or_else(|e| e.into_inner());
     if asked.get(&node_id).is_some_and(|at| at.elapsed() < LOCATE_RETRY) {
         return;
     }
@@ -1005,5 +1050,60 @@ mod tests {
         app.agents.write().unwrap().insert(id, Agent::new(2, second));
         assert!(gone.recv().await.is_none(), "the first connection is told it is over");
         assert!(current(&app, id, 2));
+    }
+
+    /// Reproduces the handover race: an old session's final frame (`offset + 50`)
+    /// races a replacement session's install and first frame (`offset + 100`).
+    /// Without per-node serialization around `current()` + `db.accumulate()`, the
+    /// stale frame can run after `offset + 100`, pull `last_rx` backwards to
+    /// `offset + 50`, and make `offset + 200` double-count 50 bytes permanently.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_handover_never_rebases_or_double_counts() {
+        let app = std::sync::Arc::new(app());
+        let id = node(&app);
+        let gate = app.node_gate(id);
+        let frame = |rx: i64| {
+            json!({"jsonrpc":"2.0","method":"report",
+                   "params":{"boot_id":"boot-a","net_rx_total":rx,"net_tx_total":rx * 2,"cpu":1.0}})
+            .to_string()
+        };
+
+        let mut session = 1u64;
+        let (tx, mut _rx) = mpsc::channel(4);
+        install_session(&app, id, session, tx, &gate).await;
+        handle_text(&app, id, session, "ip", frame(10_000), &gate).await.unwrap();
+
+        let rounds = 200i64;
+        for b in 0..rounds {
+            let offset = 10_000 + 200 * b;
+            let old_session = session;
+            session += 1;
+            let new_session = session;
+
+            let (app_old, gate_old) = (app.clone(), gate.clone());
+            let old_task = tokio::spawn(async move {
+                handle_text(&app_old, id, old_session, "ip", frame(offset + 50), &gate_old).await.unwrap();
+            });
+
+            let (app_new, gate_new) = (app.clone(), gate.clone());
+            let (tx_new, rx_new) = mpsc::channel(4);
+            let new_task = tokio::spawn(async move {
+                install_session(&app_new, id, new_session, tx_new, &gate_new).await;
+                handle_text(&app_new, id, new_session, "ip", frame(offset + 100), &gate_new).await.unwrap();
+            });
+
+            let (r1, r2) = tokio::join!(old_task, new_task);
+            r1.unwrap();
+            r2.unwrap();
+            _rx = rx_new;
+
+            handle_text(&app, id, new_session, "ip", frame(offset + 200), &gate).await.unwrap();
+            let t = app.db.all_traffic()[&id].clone();
+            let expected = (b + 1) * 200;
+            assert_eq!(t.total_rx, expected, "round {b}: total_rx drifted");
+            assert_eq!(t.month_rx, expected, "round {b}: month_rx drifted");
+            assert_eq!(t.day_rx, expected, "round {b}: day_rx drifted");
+            assert_eq!(t.total_tx, expected * 2, "round {b}: total_tx drifted");
+        }
     }
 }

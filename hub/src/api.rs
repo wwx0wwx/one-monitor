@@ -1058,18 +1058,28 @@ pub async fn reorder_nodes(_: Admin, State(app): State<Shared>, Json(order): Jso
 }
 
 pub async fn delete_node(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+    let gate = app.node_gate(id);
+    let _node = gate.lock().await;
     match app.db.delete_node(id) {
         Ok(true) => {}
-        Ok(false) => return no_such_node(),
+        Ok(false) => {
+            drop(_node);
+            app.node_gates.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            return no_such_node();
+        }
         Err(e) => return fail(e),
     }
     // The token is checked only at the handshake, so deleting the row does not
     // end a connection already open on it; dropping the sender does. Without
     // this the agent would keep reporting under an id SQLite reassigns to the
     // next node created, which would then appear online on another node's
-    // metrics. Dropped after the delete, so the reconnect that follows finds no
+    // metrics. Dropped after the delete under the node's gate, so no in-flight
+    // report can land after deletion and the reconnect that follows finds no
     // token to accept. The same reasoning applies in `reset_token` below.
     app.agents.write().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    app.geo_asked.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    drop(_node);
+    app.node_gates.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     invalidate_snapshot(&app);
     Json(json!({"ok": true})).into_response()
 }
@@ -1099,10 +1109,16 @@ pub async fn reveal_token(_: Admin, State(app): State<Shared>, Path(id): Path<i6
 /// with the old one is dead from here on; the operator must
 /// reinstall the agent. Reading the install command does not pass through here.
 pub async fn reset_token(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+    let gate = app.node_gate(id);
+    let _node = gate.lock().await;
     let token = random_token();
     match app.db.reset_token(id, &token) {
         Ok(true) => {}
-        Ok(false) => return no_such_node(),
+        Ok(false) => {
+            drop(_node);
+            app.node_gates.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            return no_such_node();
+        }
         Err(e) => return fail(e),
     }
     // The token is checked only at the handshake, so a session opened with the
@@ -1110,6 +1126,7 @@ pub async fn reset_token(_: Admin, State(app): State<Shared>, Path(id): Path<i64
     // agent reconnects and is refused. Its own teardown leaves the entry
     // untouched, because the session tag no longer matches.
     app.agents.write().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    drop(_node);
     // Frames no longer carry the token, but a dialog that already read it
     // displays a working install command for the credential just retired; the
     // snapshot changes so the panel re-renders from fresh state.
@@ -1379,6 +1396,8 @@ pub async fn db_restore(
             }
             if outcome.is_ok() {
                 app.agents.write().unwrap_or_else(|e| e.into_inner()).clear();
+                app.geo_asked.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                app.node_gates.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 crate::geo::forget();
                 invalidate_snapshot(&app);
                 if let Err(e) = app.db.drop_all_sessions() {
@@ -1442,7 +1461,11 @@ async fn restore(app: &Shared, path: &str, insist: bool) -> Result<(), anyhow::E
         rusqlite::Connection::open(&source)?.execute_batch(
             "BEGIN; DELETE FROM session; DELETE FROM setting WHERE key IN ('register_key','register_until'); COMMIT;"
         )?;
-        app.db.restore_from(&source)
+        app.db.restore_from(&source)?;
+        // Immediately invalidate pre-restore live sessions before returning so
+        // no already-connected agent writes against the restored database.
+        app.agents.write().unwrap_or_else(|e| e.into_inner()).clear();
+        Ok(())
     })
     .await?
 }
