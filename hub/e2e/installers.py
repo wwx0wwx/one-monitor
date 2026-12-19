@@ -17,7 +17,7 @@ def scenario(kind, fault):
         tools = root / "commands"
         tools.mkdir()
         # No machine service, account, network or package tools on PATH.
-        for cmd in "cat sed printf tr cut awk sha256sum du mktemp cp mkdir rm chmod head uname grep dirname".split():
+        for cmd in "cat sed printf tr cut awk sha256sum du mktemp cp mkdir rm chmod head uname grep dirname od".split():
             (tools / cmd).symlink_to(shutil.which(cmd))
 
         def stub(name, script):
@@ -47,8 +47,12 @@ esac
 echo "$*" >> calls
 case "$*" in
   *restart*) [ "$FAULT" != both ] || exit 1
-    [ "$FAULT" != restart ] || grep -q OLD "$BIN" || exit 1 ;;
-  *is-active* | *status*) [ "$FAULT" != health ] || grep -q OLD "$BIN" || exit 1 ;;
+    [ "$FAULT" != restart ] || grep -q OLD "$BIN" || exit 1
+    if [ "$FAULT" = schema ] && grep -q NEW "$BIN"; then
+      python3 -c 'import sys,sqlite3; c=sqlite3.connect(sys.argv[1]); c.execute("PRAGMA user_version=8"); c.close()' "$DBFILE" 2>/dev/null || \
+        printf '\\0\\0\\0\\10' | dd of="$DBFILE" bs=1 seek=60 conv=notrunc 2>/dev/null || true
+    fi ;;
+  *is-active* | *status*) [ "$FAULT" != health ] && [ "$FAULT" != schema ] || grep -q OLD "$BIN" || exit 1 ;;
   *daemon-reload*) [ "$FAULT" != reload ] || grep -q OLD "$BIN" || exit 1 ;;
 esac
 exit 0
@@ -71,6 +75,15 @@ exit 0
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(content)
             file.chmod(0o600 if file == env else 0o755)
+        dbfile = binary.parent / "data/monitor.db"
+        if hub and fault == "schema":
+            dbfile.parent.mkdir(parents=True, exist_ok=True)
+            # Minimal 100-byte SQLite header carrying big-endian user_version=7 at offset 60..63.
+            header = bytearray(100)
+            header[:16] = b"SQLite format 3\x00"
+            header[60:64] = (7).to_bytes(4, "big")
+            dbfile.write_bytes(bytes(header))
+            (tools / "dd").symlink_to(shutil.which("dd"))
         script = (base / ("install-hub.sh" if hub else "install.sh")).read_text()
         script = script.replace("/opt/monitor", str(binary.parent)).replace("/etc/", work + "/etc/")
         script = script.replace("PATH=/usr/sbin:/usr/bin:/sbin:/bin", "PATH=" + str(tools))
@@ -81,7 +94,8 @@ exit 0
             args += ["--site", "https://invalid.example.org?a" if fault == "invalid" else "https://new.example.org"]
         proc = subprocess.run(["/bin/sh", "-s", "--", *args], input=script, text=True, cwd=root,
                               capture_output=True, timeout=10, env={"FAULT": fault, "TMPDIR": work,
-                              "PATH": str(tools), "BIN": str(binary), "SHA": hashlib.sha256(b"NEW").hexdigest()})
+                              "PATH": str(tools), "BIN": str(binary), "DBFILE": str(dbfile),
+                              "SHA": hashlib.sha256(b"NEW").hexdigest()})
         result = proc.stdout + proc.stderr
         if fault == "success":
             assert proc.returncode == 0 and binary.read_text() == "NEW" and "OLD" not in unit.read_text(), result
@@ -91,6 +105,8 @@ exit 0
                 assert not (root / "calls").exists(), result
             elif fault == "both":
                 assert ("恢复失败" if hub else "recovery failed") in result, result
+            elif fault == "schema":
+                assert "数据库结构已从 v7 变更为 v8" in result and "原服务已通过" not in result, result
             else:
                 assert ("原服务已通过" if hub else "Previous service is running") in result, result
         if not hub:
@@ -103,5 +119,5 @@ for manager in ("hub", "systemd", "openrc"):
         scenario(manager, case)
     if manager != "openrc":
         scenario(manager, "reload")
-for case in ("invalid", "carried"):
+for case in ("invalid", "carried", "schema"):
     scenario("hub", case)

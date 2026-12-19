@@ -97,6 +97,9 @@ pub struct App {
     /// in production without cross-test contention in parallel unit tests).
     pub confirmations: confirmation::Tickets,
     pub password_gate: tokio::sync::Semaphore,
+    /// Broadcast shutdown flag observed by long-lived streams and background
+    /// tasks so graceful SIGTERM drains cleanly without Tokio runtime panics.
+    pub shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 impl App {
@@ -106,6 +109,7 @@ impl App {
         themes: PathBuf,
         secrets: PathBuf,
         notes: tokio::sync::mpsc::Sender<notify::Note>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Self {
         Self {
             db,
@@ -130,6 +134,7 @@ impl App {
             geo_asked: Mutex::default(),
             confirmations: Default::default(),
             password_gate: auth::password_gate(),
+            shutdown,
         }
     }
 
@@ -155,6 +160,7 @@ impl App {
             PathBuf::from("themes"),
             crate::test_support::scratch_dir("monitor-hub-unit"),
             tokio::sync::mpsc::channel(1).0,
+            tokio::sync::watch::channel(false).1,
         )
     }
 
@@ -813,18 +819,48 @@ async fn main() -> Result<()> {
         println!("Verified and restored {nodes} nodes into a new database. Sessions cleared.");
         return Ok(());
     }
+    // Register SIGTERM before opening the database or binding the listener so
+    // an early stop signal during startup triggers graceful shutdown (exit 0)
+    // instead of the kernel's default termination (-15).
+    let mut term = signal(SignalKind::terminate()).expect("listen for SIGTERM");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal_task = {
+        let shutdown_tx = shutdown_tx.clone();
+        let stopping = stopping.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            info!("shutting down");
+            stopping.store(true, std::sync::atomic::Ordering::Release);
+            let _ = shutdown_tx.send(true);
+        })
+    };
+
     std::fs::create_dir_all(&args.themes)?;
     let (notes, inbox) = tokio::sync::mpsc::channel(notify::QUEUE);
     // One-time credentials live beside the database, with the themes directory:
     // everything the operator backs up and moves together.
     let secrets = args.themes.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-    let app =
-        Arc::new(App::new(Db::open(&args.database)?, args.site.clone(), args.themes.clone(), secrets, notes));
+    let app = Arc::new(App::new(
+        Db::open(&args.database)?,
+        args.site.clone(),
+        args.themes.clone(),
+        secrets,
+        notes,
+        shutdown_rx.clone(),
+    ));
     let url = advertised_url(&args.site, args.listen);
     first_run(&app, &url)?;
     keep_private_proxy_trust(&app);
     for left in sweep_scratch(&app, std::time::Duration::ZERO) {
         info!("removed {}, left behind by an interrupted operation", left.display());
+    }
+    if *shutdown_rx.borrow() {
+        signal_task.abort();
+        return Ok(());
     }
     if exposed_over_plain_http(&url) {
         warn!(
@@ -866,10 +902,6 @@ async fn main() -> Result<()> {
             args.site
         );
     }
-
-    tokio::spawn(housekeeping(app.clone()));
-    tokio::spawn(notify::deliver(app.clone(), inbox));
-    tokio::spawn(notify::watch(app.clone()));
 
     let router = Router::new()
         // Agents.
@@ -956,7 +988,7 @@ async fn main() -> Result<()> {
                     }),
             ),
         )
-        .with_state(app);
+        .with_state(app.clone());
 
     let listener = match tokio::net::TcpListener::bind(args.listen).await {
         Ok(listener) => listener,
@@ -969,27 +1001,45 @@ async fn main() -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
+    if *shutdown_rx.borrow() {
+        signal_task.abort();
+        return Ok(());
+    }
     info!("listening on {} ({url})", listener.local_addr()?);
-    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown())
-        .await?;
+
+    let housekeeping_task = tokio::spawn(housekeeping(app.clone(), shutdown_rx.clone(), stopping.clone()));
+    let deliver_task = tokio::spawn(notify::deliver(app.clone(), inbox, shutdown_rx.clone()));
+    let watch_task = tokio::spawn(notify::watch(app.clone(), shutdown_rx.clone()));
+
+    let serve_result = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(wait_shutdown(shutdown_rx.clone()))
+        .await;
+
+    stopping.store(true, std::sync::atomic::Ordering::Release);
+    let _ = shutdown_tx.send(true);
+    signal_task.abort();
+
+    // Wait for background tasks to finish their current DB step before the
+    // Tokio runtime drops, avoiding shutdown timer panics on exit.
+    let mut tasks = [housekeeping_task, watch_task, deliver_task];
+    let drain = async {
+        for task in &mut tasks {
+            let _ = task.await;
+        }
+    };
+    if tokio::time::timeout(std::time::Duration::from_secs(5), drain).await.is_err() {
+        for task in &tasks {
+            task.abort();
+        }
+    }
+    serve_result?;
     Ok(())
 }
 
-/// Waits for whichever stop signal arrives first. SIGTERM is the significant
-/// one: it is how systemd stops a service, and without handling it a deploy
-/// terminates the hub outright rather than letting it finish in-flight
-/// requests.
-async fn shutdown() {
-    // SIGTERM can always be registered; a failure here indicates a broken
-    // runtime, and falling back to Ctrl-C alone would reinstate the problem
-    // described above.
-    let mut term = signal(SignalKind::terminate()).expect("listen for SIGTERM");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
-    }
-    info!("shutting down");
+/// Resolves once the shared shutdown signal turns true (including if it already
+/// fired before this future was first polled).
+pub(crate) async fn wait_shutdown(mut rx: tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&stop| stop).await;
 }
 
 /// The address printed at startup: `--site` when given, otherwise the listen
@@ -1190,29 +1240,51 @@ pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
 }
 
 /// Expires sessions, trims history, rolls over expiry dates and sends the daily
-/// expiry digest, once an hour.
-async fn housekeeping(app: Shared) {
+/// expiry digest, once an hour. All SQLite work runs on a blocking thread in
+/// bounded chunks so startup readiness and live traffic are never stalled.
+async fn housekeeping(
+    app: Shared,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+) {
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3_600));
     loop {
-        ticker.tick().await;
-        let keep = (app.db.retention_metrics_days(), app.db.retention_ping_days());
-        if let Err(e) = app.db.prune(keep.0, keep.1) {
-            warn!("pruning history failed: {e:#}");
+        tokio::select! {
+            biased;
+            _ = wait_shutdown(shutdown.clone()) => break,
+            _ = ticker.tick() => {}
         }
-        if let Err(e) = app.db.expire_sessions() {
-            warn!("expiring sessions failed: {e:#}");
+        if stopping.load(std::sync::atomic::Ordering::Acquire) {
+            break;
         }
-        // What an interrupted operation left, a day on: an upload nobody is
-        // finishing -- the backup or theme archive as it arrived, left by a
-        // dialog closed or a tab navigated away from -- and what a kill ended
-        // under way, an export, a restore, an install, a download. Anything
-        // younger may be the one running now.
-        for left in sweep_scratch(&app, std::time::Duration::from_secs(86_400)) {
-            info!("removed {}, an upload nothing finished", left.display());
-        }
-        if let Err(e) = renew_online_nodes(&app) {
-            warn!("rolling expiry dates failed: {e:#}");
-        }
+        let (app_bg, stopping_bg) = (app.clone(), stopping.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            let keep = (app_bg.db.retention_metrics_days(), app_bg.db.retention_ping_days());
+            if let Err(e) = app_bg
+                .db
+                .prune_until(keep.0, keep.1, || stopping_bg.load(std::sync::atomic::Ordering::Acquire))
+            {
+                warn!("pruning history failed: {e:#}");
+            }
+            if stopping_bg.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if let Err(e) = app_bg.db.expire_sessions() {
+                warn!("expiring sessions failed: {e:#}");
+            }
+            // What an interrupted operation left, a day on: an upload nobody is
+            // finishing -- the backup or theme archive as it arrived, left by a
+            // dialog closed or a tab navigated away from -- and what a kill ended
+            // under way, an export, a restore, an install, a download. Anything
+            // younger may be the one running now.
+            for left in sweep_scratch(&app_bg, std::time::Duration::from_secs(86_400)) {
+                info!("removed {}, an upload nothing finished", left.display());
+            }
+            if let Err(e) = renew_online_nodes(&app_bg) {
+                warn!("rolling expiry dates failed: {e:#}");
+            }
+        })
+        .await;
     }
 }
 
@@ -1228,6 +1300,7 @@ mod tests {
             PathBuf::from("themes"),
             crate::test_support::scratch_dir("monitor-hub-test"),
             tokio::sync::mpsc::channel(1).0,
+            tokio::sync::watch::channel(false).1,
         )
     }
 
@@ -1242,6 +1315,7 @@ mod tests {
             themes.clone(),
             dir.to_path_buf(),
             tokio::sync::mpsc::channel(1).0,
+            tokio::sync::watch::channel(false).1,
         )
     }
 

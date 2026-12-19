@@ -1688,8 +1688,15 @@ impl Db {
     /// plan is a seek on the primary key. A cutoff on `ts` alone can only be a
     /// scan of the whole table, on the one connection every report writes
     /// through: measured at 46 s over 20 million rows, against 5 ms this way.
+    const PRUNE_BATCH: i64 = 5_000;
     const PRUNE_METRIC: &str = "DELETE FROM metric WHERE node_id = ?1 AND ts < ?2";
     const PRUNE_PING: &str = "DELETE FROM ping_record WHERE node_id = ?1 AND ts < ?2";
+    const PRUNE_METRIC_PIVOT: &str =
+        "SELECT ts FROM metric WHERE node_id = ?1 AND ts < ?2 ORDER BY ts LIMIT 1 OFFSET ?3";
+    const PRUNE_METRIC_CHUNK: &str = "DELETE FROM metric WHERE node_id = ?1 AND ts <= ?2";
+    const PRUNE_PING_PIVOT: &str =
+        "SELECT ts FROM ping_record WHERE node_id = ?1 AND ts < ?2 ORDER BY ts LIMIT 1 OFFSET ?3";
+    const PRUNE_PING_CHUNK: &str = "DELETE FROM ping_record WHERE node_id = ?1 AND ts <= ?2";
 
     /// A node's first history row, by the same seek.
     const OLDEST_METRIC: &str = "SELECT ts FROM metric WHERE node_id = ?1 ORDER BY ts LIMIT 1";
@@ -1720,27 +1727,93 @@ impl Db {
         Ok(oldest)
     }
 
+    /// Deletes expired rows for one node in bounded chunks, releasing the single
+    /// write connection between batches so live agent reports, admin edits, and
+    /// graceful shutdown are never blocked for seconds during a large cleanup.
+    fn prune_table_batched(
+        &self,
+        node_id: i64,
+        cutoff: i64,
+        pivot_sql: &str,
+        chunk_sql: &str,
+        tail_sql: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        let mut removed = 0;
+        loop {
+            if stop() {
+                break;
+            }
+            let (deleted, done) = {
+                let conn = self.conn();
+                let pivot: Option<i64> = conn
+                    .prepare_cached(pivot_sql)?
+                    .query_row(params![node_id, cutoff, Self::PRUNE_BATCH - 1], |r| r.get(0))
+                    .optional()?;
+                match pivot {
+                    Some(ts) => (conn.prepare_cached(chunk_sql)?.execute(params![node_id, ts])?, false),
+                    None => (conn.prepare_cached(tail_sql)?.execute(params![node_id, cutoff])?, true),
+                }
+            };
+            removed += deleted;
+            if done || deleted == 0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        Ok(removed)
+    }
+
     /// Drops history beyond each retention window. Traffic totals live in their own
     /// table precisely so history can be pruned freely.
     ///
-    /// Node by node, each statement a seek (`PRUNE_METRIC`, `PRUNE_PING`). A
-    /// node's metrics go with the node (`ON DELETE CASCADE`, foreign keys on),
-    /// so every metric has its node among the ids. `ping_record` has no foreign
-    /// key, and `delete_node` clears it with the node. The count is what the two
+    /// Node by node and chunk by chunk, each statement a primary-key seek
+    /// (`PRUNE_METRIC`, `PRUNE_PING`, and their pivot/chunk pairs). A node's
+    /// metrics go with the node (`ON DELETE CASCADE`, foreign keys on), so every
+    /// metric has its node among the ids. `ping_record` has no foreign key, and
+    /// `delete_node` clears it with the node. The count is what the two
     /// statements removed.
     pub fn prune(&self, keep_metrics: i64, keep_ping: i64) -> Result<usize> {
+        self.prune_until(keep_metrics, keep_ping, || false)
+    }
+
+    /// Like [`Self::prune`], stopping cleanly between batches when `stop()`
+    /// turns true (e.g. during graceful hub shutdown).
+    pub fn prune_until(&self, keep_metrics: i64, keep_ping: i64, stop: impl Fn() -> bool) -> Result<usize> {
         let now = Utc::now().timestamp();
-        let conn = self.conn();
-        let ids = self.node_ids(&conn)?;
+        let ids = {
+            let conn = self.read();
+            self.node_ids(&conn)?
+        };
         let (cut_metrics, cut_ping) = (now - keep_metrics * 86_400, now - keep_ping * 86_400);
-        let mut metric = conn.prepare(Self::PRUNE_METRIC)?;
-        let mut ping = conn.prepare(Self::PRUNE_PING)?;
         let mut removed = 0;
         for id in ids {
-            removed += metric.execute(params![id, cut_metrics])?;
-            removed += ping.execute(params![id, cut_ping])?;
+            if stop() {
+                return Ok(removed);
+            }
+            removed += self.prune_table_batched(
+                id,
+                cut_metrics,
+                Self::PRUNE_METRIC_PIVOT,
+                Self::PRUNE_METRIC_CHUNK,
+                Self::PRUNE_METRIC,
+                &stop,
+            )?;
+            if stop() {
+                return Ok(removed);
+            }
+            removed += self.prune_table_batched(
+                id,
+                cut_ping,
+                Self::PRUNE_PING_PIVOT,
+                Self::PRUNE_PING_CHUNK,
+                Self::PRUNE_PING,
+                &stop,
+            )?;
         }
-        conn.execute("DELETE FROM ping_task WHERE retired_at>0 AND retired_at<?1", [cut_ping])?;
+        if !stop() {
+            self.conn().execute("DELETE FROM ping_task WHERE retired_at>0 AND retired_at<?1", [cut_ping])?;
+        }
         Ok(removed)
     }
 
@@ -3424,6 +3497,34 @@ mod tests {
         assert_eq!(fixed.prune(5, 5).unwrap(), 0, "nothing is left to take");
     }
 
+    #[test]
+    fn batched_prune_deletes_across_chunks_and_honors_stop_signal() {
+        let db = db();
+        let id = node(&db, 1);
+        let now = Utc::now().timestamp();
+        let old = now - 10 * 86_400;
+        {
+            let mut conn = db.conn();
+            let tx = conn.transaction().unwrap();
+            let mut stmt = tx.prepare("INSERT INTO metric VALUES (?1,?2,1.0,1,0,1,0,0,0,0,0)").unwrap();
+            for i in 0..12_500i64 {
+                stmt.execute(params![id, old - i]).unwrap();
+            }
+            // One fresh row that must survive.
+            stmt.execute(params![id, now - 60]).unwrap();
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        // Stopping after one chunk leaves remaining expired rows for the next pass.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let partial =
+            db.prune_until(5, 5, || calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2).unwrap();
+        assert_eq!(partial, Db::PRUNE_BATCH as usize);
+        let rest = db.prune(5, 5).unwrap();
+        assert_eq!(partial + rest, 12_500);
+        assert_eq!(history_left(&db, "metric"), vec![(id, now - 60)]);
+    }
+
     /// Why node by node: history is keyed `(node_id, ts)`, so a cutoff on `ts`
     /// alone can only read every row -- on the connection every report writes
     /// through, 46 s over 20 million rows where the seeks take 5 ms. A schema
@@ -3445,7 +3546,16 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap()
         };
-        for sql in [Db::PRUNE_METRIC, Db::PRUNE_PING, Db::OLDEST_METRIC, Db::OLDEST_PING] {
+        for sql in [
+            Db::PRUNE_METRIC,
+            Db::PRUNE_PING,
+            Db::PRUNE_METRIC_PIVOT,
+            Db::PRUNE_METRIC_CHUNK,
+            Db::PRUNE_PING_PIVOT,
+            Db::PRUNE_PING_CHUNK,
+            Db::OLDEST_METRIC,
+            Db::OLDEST_PING,
+        ] {
             let lines = plan(sql);
             assert!(
                 lines.iter().any(|l| l.contains("SEARCH") && l.contains("PRIMARY KEY")),

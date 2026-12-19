@@ -506,8 +506,11 @@ async fn stream_live(
     // The first tick completes immediately; a frame just went out.
     heartbeat.tick().await;
     let mut last_pong = std::time::Instant::now();
+    let shutdown = app.shutdown.clone();
     loop {
         tokio::select! {
+            biased;
+            _ = crate::wait_shutdown(shutdown.clone()) => break,
             _ = ticker.tick() => {
                 // Closed rather than downgraded to the public frame, which would
                 // leave the panel rendering a list with every admin field missing.

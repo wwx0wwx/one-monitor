@@ -293,9 +293,12 @@ async fn run_session(
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     heartbeat.tick().await; // The first tick completes immediately.
     let mut last_frame = Instant::now();
+    let shutdown = app.shutdown.clone();
 
     loop {
         tokio::select! {
+            biased;
+            _ = crate::wait_shutdown(shutdown.clone()) => break Ok(()),
             outbound = rx.recv() => match outbound {
                 Some(text) => write(socket, Message::Text(text.into())).await?,
                 None => break Ok(()),

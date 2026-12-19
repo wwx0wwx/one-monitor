@@ -157,8 +157,38 @@ validate_site() {
 }
 
 hub_ready() {
-	systemctl is-active --quiet "$SERVICE" &&
-		curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$1/api/me" -o /dev/null
+	attempts="${2:-30}"
+	i=0
+	while [ "$i" -lt "$attempts" ]; do
+		if ! systemctl is-active --quiet "$SERVICE"; then
+			return 1
+		fi
+		if curl --noproxy '*' -fsS --max-time 3 "http://127.0.0.1:$1/api/me" -o /dev/null 2>/dev/null; then
+			return 0
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+db_schema_version() {
+	[ -f "$1" ] || return 0
+	if command -v sqlite3 >/dev/null 2>&1; then
+		sqlite3 "$1" 'PRAGMA user_version;' 2>/dev/null | head -1
+	elif command -v od >/dev/null 2>&1; then
+		od -An -tx1 -j60 -N4 "$1" 2>/dev/null | awk '{
+			h = $1 $2 $3 $4
+			if (length(h) != 8) exit 1
+			v = 0
+			for (i = 1; i <= 8; i++) {
+				c = index("0123456789abcdef", tolower(substr(h, i, 1))) - 1
+				if (c < 0) exit 1
+				v = v * 16 + c
+			}
+			print v
+		}' 2>/dev/null || true
+	fi
 }
 
 finish_hub() {
@@ -180,8 +210,12 @@ finish_hub() {
 		if [ "$enabled" = yes ]; then systemctl enable "$SERVICE" >/dev/null 2>&1 || files=no; fi
 		if [ "$files" = yes ]; then
 			warn "安装失败，文件已恢复。数据库未回退。"
-			if [ "$running" = yes ]; then
-				if systemctl restart "$SERVICE" && sleep 3 && hub_ready "$previous_port"; then
+			post_schema="$(db_schema_version "$DATA/monitor.db")"
+			if [ -n "$pre_schema" ] && [ -n "$post_schema" ] && [ "$post_schema" != "$pre_schema" ]; then
+				warn "数据库结构已从 v$pre_schema 变更为 v$post_schema，未自动启动旧版本以免写坏数据库结构。请检查日志后重试升级或从备份恢复。保留 $rollback"
+				files=no
+			elif [ "$running" = yes ]; then
+				if systemctl restart "$SERVICE" && sleep 1 && hub_ready "$previous_port" 30; then
 					warn "原服务已通过本地 HTTP 检查"
 				else
 					warn "原服务恢复失败，请检查日志及数据库版本。保留 $rollback"
@@ -307,6 +341,7 @@ install_hub() {
 	rollback="$ROOT/.hub-rollback"
 	pending=no
 	owned=no
+	pre_schema=""
 	trap finish_hub EXIT
 	trap 'exit 1' HUP INT TERM
 	mkdir -m 700 "$rollback" || die "存在未完成的安装，请先检查 $rollback"
@@ -323,6 +358,7 @@ install_hub() {
 	if systemctl is-enabled --quiet "$SERVICE"; then enabled=yes; fi
 	pending=yes
 	if [ "$running" = yes ] || [ -f "$UNIT" ]; then systemctl stop "$SERVICE"; fi
+	pre_schema="$(db_schema_version "$DATA/monitor.db")"
 	install -m 0755 "$tmp/$asset" "$BIN"
 	args="--listen 127.0.0.1:$PORT --db $DATA/monitor.db"
 	[ -z "$SITE" ] || args="$args --site $SITE"
@@ -358,8 +394,8 @@ UNIT
 	systemctl daemon-reload
 	systemctl enable "$SERVICE" >/dev/null
 	systemctl restart "$SERVICE"
-	sleep 3
-	hub_ready "$PORT" || die "服务健康检查失败，日志见 journalctl -u $SERVICE -n 50"
+	sleep 1
+	hub_ready "$PORT" 30 || die "服务健康检查失败，日志见 journalctl -u $SERVICE -n 50"
 	pending=no
 	trap - EXIT HUP INT TERM
 	rm -rf "$tmp" "$rollback"

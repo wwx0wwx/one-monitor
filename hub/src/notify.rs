@@ -530,13 +530,25 @@ pub fn send(app: &App, mut note: Note) {
 /// the same alert -- and every alert behind it -- for the retries it alone
 /// needs, and a queue filled during such an outage drops what it was holding
 /// them for.
-pub async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
-    while let Some(note) = inbox.recv().await {
+pub async fn deliver(
+    app: Shared,
+    mut inbox: mpsc::Receiver<Note>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        let note = tokio::select! {
+            biased;
+            _ = crate::wait_shutdown(shutdown.clone()) => break,
+            note = inbox.recv() => match note {
+                Some(note) => note,
+                None => break,
+            },
+        };
         let deliveries: Vec<_> = channels(&app)
             .into_iter()
             .map(|channel| {
-                let (app, note) = (app.clone(), note.clone());
-                tokio::spawn(async move { deliver_through(&app, channel, &note).await })
+                let (app, note, shutdown) = (app.clone(), note.clone(), shutdown.clone());
+                tokio::spawn(async move { deliver_through(&app, channel, &note, shutdown).await })
             })
             .collect();
         if deliveries.is_empty() {
@@ -553,9 +565,19 @@ pub async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
 }
 
 /// One alert through one channel, to its own retries and its own conclusion.
-async fn deliver_through(app: &App, channel: Channel, note: &Note) {
+async fn deliver_through(
+    app: &App,
+    channel: Channel,
+    note: &Note,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     for attempt in 1..=ATTEMPTS {
-        match post(app, &channel, note).await {
+        let posted = tokio::select! {
+            biased;
+            _ = crate::wait_shutdown(shutdown.clone()) => return,
+            res = post(app, &channel, note) => res,
+        };
+        match posted {
             Ok(()) => return result(app, &channel, true),
             Err(f) if !f.retry || attempt == ATTEMPTS => {
                 result(app, &channel, false);
@@ -564,7 +586,11 @@ async fn deliver_through(app: &App, channel: Channel, note: &Note) {
             }
             Err(f) => {
                 debug!("{} alert {:?}, attempt {attempt}: {}", channel.name(), note.title, f.reason);
-                tokio::time::sleep(f.wait.unwrap_or(RETRY)).await;
+                tokio::select! {
+                    biased;
+                    _ = crate::wait_shutdown(shutdown.clone()) => return,
+                    _ = tokio::time::sleep(f.wait.unwrap_or(RETRY)) => {}
+                }
             }
         }
     }
@@ -758,23 +784,44 @@ pub struct Watch {
     returned: HashMap<i64, i64>,
 }
 
-pub async fn watch(app: Shared) {
+pub async fn watch(app: Shared, shutdown: tokio::sync::watch::Receiver<bool>) {
     let mut watch = Watch::default();
     let mut ticker = tokio::time::interval(SWEEP);
     loop {
-        ticker.tick().await;
-        match tokio::task::block_in_place(|| expiry_digest(&app, Local::now())) {
-            Ok(Some(note)) => send(&app, note),
-            Ok(None) => {}
-            Err(e) => warn!("expiry digest failed: {e:#}"),
+        tokio::select! {
+            biased;
+            _ = crate::wait_shutdown(shutdown.clone()) => break,
+            _ = ticker.tick() => {}
         }
-        // Flush completed minute buckets for nodes that disconnected and stayed
-        // offline past a minute boundary.
-        tokio::task::block_in_place(|| crate::agent_ws::flush_idle_minutes(&app, Utc::now().timestamp()));
-        // Synchronous database work, kept off the runtime threads like a report.
-        match tokio::task::block_in_place(|| sweep(&app, &mut watch, Utc::now().timestamp())) {
-            Ok(notes) => notes.into_iter().for_each(|note| send(&app, note)),
-            Err(e) => warn!("notification sweep failed: {e:#}"),
+        if *shutdown.borrow() {
+            break;
+        }
+        let app_bg = app.clone();
+        let (returned, notes) = match tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            match expiry_digest(&app_bg, Local::now()) {
+                Ok(Some(note)) => out.push(note),
+                Ok(None) => {}
+                Err(e) => warn!("expiry digest failed: {e:#}"),
+            }
+            crate::agent_ws::flush_idle_minutes(&app_bg, Utc::now().timestamp());
+            match sweep(&app_bg, &mut watch, Utc::now().timestamp()) {
+                Ok(batch) => out.extend(batch),
+                Err(e) => warn!("notification sweep failed: {e:#}"),
+            }
+            (watch, out)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!("notification sweep task failed: {e:#}");
+                break;
+            }
+        };
+        watch = returned;
+        for note in notes {
+            send(&app, note);
         }
     }
 }
