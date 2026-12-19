@@ -1095,15 +1095,34 @@ impl Db {
             }
         }
         let today = Local::now().date_naive();
-        if let Some(day) = n.traffic_reset_day.filter(|_| n.carry_month) {
+        if let Some(day) = n.traffic_reset_day {
             if let Some(old) = tx
                 .query_row("SELECT traffic_reset_day FROM node WHERE id=?1", [id], |r| r.get::<_, u32>(0))
                 .optional()?
             {
-                tx.execute(
-                    "UPDATE traffic SET month_start=?2 WHERE node_id=?1 AND month_start=?3",
-                    params![id, period_start(today, day).to_string(), period_start(today, old).to_string()],
-                )?;
+                if day != old {
+                    let new_period = period_start(today, day).to_string();
+                    if n.carry_month {
+                        let old_period = period_start(today, old).to_string();
+                        tx.execute(
+                            "UPDATE traffic
+                                SET month_rx = CASE WHEN month_start = ?3 THEN month_rx ELSE 0 END,
+                                    month_tx = CASE WHEN month_start = ?3 THEN month_tx ELSE 0 END,
+                                    month_start = ?2
+                              WHERE node_id = ?1",
+                            params![id, new_period, old_period],
+                        )?;
+                    } else {
+                        // Persist the zeroed state immediately under `new_period` so an
+                        // offline node switched back to its old reset day (or two reset
+                        // days clamping to the same short-month date) cannot resurrect
+                        // prior-period usage.
+                        tx.execute(
+                            "UPDATE traffic SET month_rx = 0, month_tx = 0, month_start = ?2 WHERE node_id = ?1",
+                            params![id, new_period],
+                        )?;
+                    }
+                }
             }
         }
         let found = tx.execute(
@@ -1305,17 +1324,22 @@ impl Db {
         let day = today.to_string();
         let rows = stmt.query_map([], |r| {
             // Zero rather than absent: a theme drawing a meter requires a
-            // number.
-            let current = |stored: String, now: &str, rx: i64, tx: i64| {
-                if stored == now {
+            // number. Lexicographic `>=` on ISO dates keeps counters visible
+            // across a temporary backward clock jump while zeroing expired
+            // periods (`stored < now`).
+            let current = |stored: &str, now: &str, rx: i64, tx: i64| {
+                if !stored.is_empty() && stored >= now {
                     (rx, tx)
                 } else {
                     (0, 0)
                 }
             };
             let period = period_start(today, r.get(9)?).to_string();
-            let (month_rx, month_tx) = current(r.get(5)?, &period, r.get(3)?, r.get(4)?);
-            let (day_rx, day_tx) = current(r.get(8)?, &day, r.get(6)?, r.get(7)?);
+            let stored_month: String = r.get(5)?;
+            let stored_day: String = r.get(8)?;
+            let (month_rx, month_tx) = current(&stored_month, &period, r.get(3)?, r.get(4)?);
+            let (day_rx, day_tx) = current(&stored_day, &day, r.get(6)?, r.get(7)?);
+            let month_start = if stored_month.as_str() > period.as_str() { stored_month } else { period };
             Ok((
                 r.get::<_, i64>(0)?,
                 Traffic {
@@ -1324,7 +1348,7 @@ impl Db {
                     total_tx: r.get(2)?,
                     month_rx,
                     month_tx,
-                    month_start: period,
+                    month_start,
                     day_rx,
                     day_tx,
                 },
@@ -1343,6 +1367,16 @@ impl Db {
     /// from a row this already reads, and fetching it separately would cost every
     /// report a second acquisition of the single write connection.
     pub fn accumulate(&self, node_id: i64, boot_id: &str, counters: Option<(i64, i64)>) -> Result<Traffic> {
+        self.accumulate_on(node_id, boot_id, counters, Local::now().date_naive())
+    }
+
+    fn accumulate_on(
+        &self,
+        node_id: i64,
+        boot_id: &str,
+        counters: Option<(i64, i64)>,
+        today: NaiveDate,
+    ) -> Result<Traffic> {
         let conn = self.conn();
         let (
             prev_boot,
@@ -1424,18 +1458,36 @@ impl Db {
 
         // Both boundaries are calendar dates -- the day a provider resets an
         // allowance, the day a person means by "today" -- so both follow the
-        // hub's local timezone rather than UTC.
-        let period = period_start(Local::now().date_naive(), reset_day).to_string();
-        if month_start != period {
+        // hub's local timezone rather than UTC. Only advance on a strictly newer
+        // ISO date so a temporary backward NTP/clock step never resets period
+        // counters twice.
+        let period = period_start(today, reset_day).to_string();
+        let active_month_start = if month_start.is_empty() || period > month_start {
             // A new billing period restarts the month counter but not the total.
             month_rx = d_rx;
             month_tx = d_tx;
-        }
-        let today = Local::now().date_naive().to_string();
-        if day_start != today {
+            period
+        } else if period < month_start {
+            tracing::warn!(
+                "node {node_id}: local date {today} precedes stored month_start {month_start}; keeping current period"
+            );
+            month_start
+        } else {
+            month_start
+        };
+        let today_str = today.to_string();
+        let active_day_start = if day_start.is_empty() || today_str > day_start {
             day_rx = d_rx;
             day_tx = d_tx;
-        }
+            today_str
+        } else if today_str < day_start {
+            tracing::warn!(
+                "node {node_id}: local date {today} precedes stored day_start {day_start}; keeping current day"
+            );
+            day_start
+        } else {
+            day_start
+        };
 
         if let Some((rx, tx)) = counters {
             conn.prepare_cached(
@@ -1444,8 +1496,18 @@ impl Db {
                                 day_start=?12 WHERE node_id=?1",
             )?
             .execute(params![
-                node_id, boot_id, rx, tx, total_rx, total_tx, month_rx, month_tx, period, day_rx, day_tx,
-                today
+                node_id,
+                boot_id,
+                rx,
+                tx,
+                total_rx,
+                total_tx,
+                month_rx,
+                month_tx,
+                active_month_start,
+                day_rx,
+                day_tx,
+                active_day_start
             ])?;
         }
         Ok(Traffic {
@@ -1454,7 +1516,7 @@ impl Db {
             total_tx,
             month_rx,
             month_tx,
-            month_start: period,
+            month_start: active_month_start,
             day_rx,
             day_tx,
         })
@@ -3111,6 +3173,68 @@ mod tests {
             .unwrap();
         db.set_traffic(id, &TrafficPatch { total_rx: Some(130_000), ..Default::default() }).unwrap();
         assert_eq!(db.all_traffic()[&id].month_tx, 0);
+    }
+
+    /// Changing `traffic_reset_day` with `carry_month: false` on an offline
+    /// node must zero the stored month counters immediately so toggling the
+    /// reset day back (or switching two days that clamp to the same short-month
+    /// date) never resurrects cleared usage.
+    #[test]
+    fn offline_reset_day_toggle_back_does_not_resurrect_cleared_month_usage() {
+        let db = db();
+        let id = node(&db, 1);
+        let patch = |v| serde_json::from_value::<NodePatch>(v).unwrap();
+        db.accumulate(id, "boot-a", Some((100, 100))).unwrap();
+        db.accumulate(id, "boot-a", Some((1_100, 600))).unwrap();
+        assert_eq!(db.all_traffic()[&id].month_rx, 1_000);
+
+        // Toggle 1 -> 15 with carry_month=false, then back 15 -> 1 while still offline.
+        db.update_node(id, &patch(serde_json::json!({"traffic_reset_day": 15, "carry_month": false})))
+            .unwrap();
+        assert_eq!(db.all_traffic()[&id].month_rx, 0);
+        db.update_node(id, &patch(serde_json::json!({"traffic_reset_day": 1, "carry_month": false})))
+            .unwrap();
+        assert_eq!(db.all_traffic()[&id].month_rx, 0, "cleared usage must not resurrect");
+        db.update_node(id, &patch(serde_json::json!({"traffic_reset_day": 15, "carry_month": false})))
+            .unwrap();
+        db.update_node(id, &patch(serde_json::json!({"traffic_reset_day": 1, "carry_month": true}))).unwrap();
+        assert_eq!(db.all_traffic()[&id].month_rx, 0, "carrying after clearing stays zero");
+
+        // Next report adds cleanly from zero while lifetime total continues climbing.
+        let t = db.accumulate(id, "boot-a", Some((1_200, 650))).unwrap();
+        assert_eq!((t.month_rx, t.month_tx, t.total_rx), (100, 50, 1_100));
+
+        // Same reset_day sent with another field and omitted carry_month must NOT clear usage.
+        db.update_node(id, &patch(serde_json::json!({"traffic_reset_day": 1, "remark": "keep"}))).unwrap();
+        assert_eq!(db.all_traffic()[&id].month_rx, 100);
+    }
+
+    /// A temporary backward system clock jump across a day/month boundary must
+    /// keep accumulating into the active period rather than resetting twice.
+    #[test]
+    fn backward_clock_jump_across_month_boundary_does_not_reset_twice() {
+        let db = db();
+        let id = node(&db, 1);
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+
+        db.accumulate_on(id, "boot-a", Some((100, 0)), d(2027, 1, 30)).unwrap();
+        let t = db.accumulate_on(id, "boot-a", Some((1_100, 0)), d(2027, 1, 31)).unwrap();
+        assert_eq!((t.total_rx, t.month_rx, t.day_rx), (1_000, 1_000, 1_000));
+
+        // Forward into Feb 1: rolls month and day cleanly.
+        let t = db.accumulate_on(id, "boot-a", Some((1_200, 0)), d(2027, 2, 1)).unwrap();
+        assert_eq!((t.total_rx, t.month_rx, t.day_rx), (1_100, 100, 100));
+        assert_eq!(t.month_start, "2027-02-01");
+
+        // Clock steps back to Jan 31: must keep accumulating into 2027-02-01.
+        let t = db.accumulate_on(id, "boot-a", Some((1_250, 0)), d(2027, 1, 31)).unwrap();
+        assert_eq!((t.total_rx, t.month_rx, t.day_rx), (1_150, 150, 150));
+        assert_eq!(t.month_start, "2027-02-01");
+
+        // Clock recovers to Feb 1: continues accumulating without a second reset.
+        let t = db.accumulate_on(id, "boot-a", Some((1_350, 0)), d(2027, 2, 1)).unwrap();
+        assert_eq!((t.total_rx, t.month_rx, t.day_rx), (1_250, 250, 250));
+        assert_eq!(t.month_start, "2027-02-01");
     }
 
     #[test]

@@ -86,11 +86,11 @@ export function NodeForm({ active, node, onClose, onSaved, onOpenBilling }: {
   // edit and zero a node that has transferred a few MB.
   const pristine = useRef(traffic)
   const set = <K extends keyof Node>(k: K, v: Node[K]) => setForm((f) => ({ ...f, [k]: v }))
+  const parsedResetDay = Math.round(Number(resetDay))
+  const nextResetDay = resetDay.trim() === "" ? 1 : Math.min(31, Math.max(1, parsedResetDay || 1))
 
   async function save() {
     if (!form.name.trim()) return toast.error("请填写服务器名称")
-    const parsedResetDay = Math.round(Number(resetDay))
-    const nextResetDay = resetDay.trim() === "" ? 1 : Math.min(31, Math.max(1, parsedResetDay || 1))
     const patch = changes(node, {
       name: form.name.trim(),
       public: form.public,
@@ -165,7 +165,7 @@ export function NodeForm({ active, node, onClose, onSaved, onOpenBilling }: {
               <Input value={form.group ?? ""} onChange={(e) => set("group", e.target.value)} placeholder="香港" list="node-groups" />
             </Field>
           </div>
-          {Number(resetDay) !== node.traffic_reset_day && (
+          {nextResetDay !== node.traffic_reset_day && (
             <label className="flex items-center gap-2 text-sm"><Switch checked={carry} onCheckedChange={setCarry} />
               保留当前用量（关闭后切换周期会清零，手动校正优先）
             </label>
