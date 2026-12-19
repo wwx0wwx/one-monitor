@@ -1263,7 +1263,7 @@ mod tests {
             [("later", "2026-09-30"), ("soon", "2026-09-20"), ("today", "2026-09-15"), ("gone", "2026-09-14")]
         {
             let id = node(&app, name, false, 0);
-            app.db.set_expiry(id, date).unwrap();
+            app.db.set_expiry(id, date, None).unwrap();
         }
         // A one-time node with an expiry date must be excluded from expiry alerts.
         let once_id = node(&app, "oneoff", false, 0);
@@ -1286,7 +1286,7 @@ mod tests {
         assert!(expiry_digest(&app, at(10)).unwrap().is_none(), "once per day");
 
         let id = node(&app, "added", false, 0);
-        app.db.set_expiry(id, "2026-09-15").unwrap();
+        app.db.set_expiry(id, "2026-09-15", None).unwrap();
         assert!(expiry_digest(&app, at(11)).unwrap().unwrap().title.contains("added"));
         assert!(expiry_digest(&app, at(11)).unwrap().is_none());
 

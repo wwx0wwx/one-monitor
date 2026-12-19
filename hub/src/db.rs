@@ -351,6 +351,45 @@ const TABLES: [&str; 8] =
 /// is taken on its structure alone, as it always was.
 pub const CHECKSUM_KEY: &str = "backup_checksum";
 
+/// Internal setting storing per-node month-end billing anchor days (`29..=31`)
+/// so auto-renewal preserves e.g. Jan 31 → Feb 28 → Mar 31 → Apr 30 → May 31
+/// without requiring a database schema migration.
+const RENEW_ANCHORS_KEY: &str = "renew_anchor_days";
+
+fn read_renew_anchors(conn: &Connection) -> Result<HashMap<i64, u32>> {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM setting WHERE key=?1", [RENEW_ANCHORS_KEY], |r| r.get(0))
+        .optional()?;
+    Ok(raw.and_then(|s| serde_json::from_str::<HashMap<i64, u32>>(&s).ok()).unwrap_or_default())
+}
+
+fn sync_renew_anchor(conn: &Connection, id: i64, anchor_day: Option<u32>) -> Result<()> {
+    let normalized = anchor_day.filter(|&d| (29..=31).contains(&d));
+    let mut anchors = read_renew_anchors(conn)?;
+    let changed = match normalized {
+        Some(day) => anchors.insert(id, day) != Some(day),
+        None => anchors.remove(&id).is_some(),
+    };
+    if !changed {
+        return Ok(());
+    }
+    if anchors.is_empty() {
+        conn.execute("DELETE FROM setting WHERE key=?1", [RENEW_ANCHORS_KEY])?;
+    } else {
+        let encoded = serde_json::to_string(&anchors)?;
+        conn.execute(
+            "INSERT INTO setting (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![RENEW_ANCHORS_KEY, encoded],
+        )?;
+    }
+    Ok(())
+}
+
+fn expiry_anchor_day(expires_at: Option<&str>) -> Option<u32> {
+    expires_at.and_then(|s| s.parse::<NaiveDate>().ok()).map(|d| d.day()).filter(|&d| d >= 29)
+}
+
 /// Every table [`content_checksum`] reads, with the order its rows are read
 /// in: the primary key, so that the reading at backup and the reading at
 /// restore walk the rows the same way however the pages are laid out. The same
@@ -1016,6 +1055,11 @@ impl Db {
             ],
         )?;
         tx.execute("INSERT INTO traffic (node_id) VALUES (?1)", [id])?;
+        if n.billing_cycle != "once" {
+            if let Some(day) = expiry_anchor_day(n.expires_at.as_deref()) {
+                sync_renew_anchor(&tx, id, Some(day))?;
+            }
+        }
         tx.commit()?;
         Ok(id)
     }
@@ -1157,6 +1201,14 @@ impl Db {
                 n.auto_renew
             ],
         )?;
+        if found > 0 && (n.expires_at.is_some() || n.billing_cycle.as_deref() == Some("once")) {
+            let new_anchor = if n.billing_cycle.as_deref() == Some("once") {
+                None
+            } else {
+                expiry_anchor_day(n.expires_at.as_ref().and_then(|v| v.as_deref()))
+            };
+            sync_renew_anchor(&tx, id, new_anchor)?;
+        }
         if let Some(patch) = &n.traffic {
             Self::apply_traffic(&tx, id, patch, today)?;
         }
@@ -1164,8 +1216,16 @@ impl Db {
         Ok(found > 0)
     }
 
-    pub fn set_expiry(&self, id: i64, date: &str) -> Result<()> {
-        self.conn().execute("UPDATE node SET expires_at=?2 WHERE id=?1", params![id, date])?;
+    pub fn renew_anchors(&self) -> Result<HashMap<i64, u32>> {
+        read_renew_anchors(&self.read())
+    }
+
+    pub fn set_expiry(&self, id: i64, date: &str, anchor_day: Option<u32>) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE node SET expires_at=?2 WHERE id=?1", params![id, date])?;
+        sync_renew_anchor(&tx, id, anchor_day)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1202,13 +1262,17 @@ impl Db {
 
     /// False when no node has this id.
     pub fn delete_node(&self, id: i64) -> Result<bool> {
-        let conn = self.conn();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
         // `ping_record` carries no foreign key -- it is WITHOUT ROWID and keyed
         // for the chart query -- so it is cleared explicitly. SQLite reassigns a
         // deleted node's id to the next node created, which would otherwise
         // inherit the removed machine's latency chart.
-        conn.execute("DELETE FROM ping_record WHERE node_id = ?1", [id])?;
-        Ok(conn.execute("DELETE FROM node WHERE id = ?1", [id])? > 0)
+        tx.execute("DELETE FROM ping_record WHERE node_id = ?1", [id])?;
+        let deleted = tx.execute("DELETE FROM node WHERE id = ?1", [id])? > 0;
+        sync_renew_anchor(&tx, id, None)?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// Replaces a node's token, which immediately locks out the old one. False

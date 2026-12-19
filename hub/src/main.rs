@@ -27,7 +27,7 @@ use axum::http::{header, Extensions, HeaderMap, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
-use chrono::{Local, Months, NaiveDate};
+use chrono::{Datelike, Local, Months, NaiveDate};
 use tokio::signal::unix::{signal, SignalKind};
 use tower_http::compression::Predicate;
 use tracing::{info, warn};
@@ -1133,13 +1133,30 @@ fn cycle_months(cycle: &str) -> Option<u32> {
     })
 }
 
+/// Advances `date` by `months`, targeting `anchor_day` clamped to the target
+/// month's final calendar day so month-end billing dates recover after short
+/// months (e.g. Jan 31 → Feb 28 → Mar 31 → Apr 30 → May 31).
+fn add_months_anchored(date: NaiveDate, months: u32, anchor_day: u32) -> Option<NaiveDate> {
+    let shifted = date.checked_add_months(Months::new(months))?;
+    let target_day = anchor_day.max(date.day()).clamp(1, 31);
+    let last = NaiveDate::from_ymd_opt(
+        if shifted.month() == 12 { shifted.year() + 1 } else { shifted.year() },
+        if shifted.month() == 12 { 1 } else { shifted.month() + 1 },
+        1,
+    )?
+    .pred_opt()?
+    .day();
+    NaiveDate::from_ymd_opt(shifted.year(), shifted.month(), target_day.min(last))
+}
+
 /// A node still reporting past its expiry date has been renewed, so the date is
 /// rolled forward by whole cycles until it lies in the future.
-fn renewed(expires: NaiveDate, cycle: &str, today: NaiveDate) -> Option<NaiveDate> {
-    let months = Months::new(cycle_months(cycle)?);
+fn renewed(expires: NaiveDate, cycle: &str, today: NaiveDate, anchor_day: Option<u32>) -> Option<NaiveDate> {
+    let step = cycle_months(cycle)?;
+    let anchor = anchor_day.unwrap_or_else(|| expires.day()).max(expires.day());
     let mut next = expires;
     while next < today {
-        next = next.checked_add_months(months)?;
+        next = add_months_anchored(next, step, anchor)?;
     }
     (next != expires).then_some(next)
 }
@@ -1151,6 +1168,7 @@ pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
     let today = Local::now().date_naive();
     let online: Vec<i64> = app.agents.read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
     let nodes = app.db.nodes()?;
+    let anchors = app.db.renew_anchors()?;
     let mut rolled = Vec::new();
     for node in &nodes {
         // Opt-in per node: a machine still reporting past its plan is as likely
@@ -1161,8 +1179,9 @@ pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
         let Some(expires) = node.expires_at.as_deref().and_then(|d| d.parse::<NaiveDate>().ok()) else {
             continue;
         };
-        let Some(next) = renewed(expires, &node.billing_cycle, today) else { continue };
-        app.db.set_expiry(node.id, &next.to_string())?;
+        let anchor = anchors.get(&node.id).copied().unwrap_or_else(|| expires.day()).max(expires.day());
+        let Some(next) = renewed(expires, &node.billing_cycle, today, Some(anchor)) else { continue };
+        app.db.set_expiry(node.id, &next.to_string(), (anchor >= 29).then_some(anchor))?;
         info!("node {} is still up past {expires}, expiry rolled to {next}", node.name);
         rolled.push((node.name.as_str(), format!("{expires} → {next}")));
     }
@@ -1249,12 +1268,59 @@ mod tests {
     fn an_expired_node_that_is_still_up_rolls_forward_whole_cycles() {
         let d = |s: &str| s.parse::<NaiveDate>().unwrap();
         // One day past a monthly expiry: the next month, clamped to its end.
-        assert_eq!(renewed(d("2026-01-31"), "monthly", d("2026-02-01")), Some(d("2026-02-28")));
+        assert_eq!(renewed(d("2026-01-31"), "monthly", d("2026-02-01"), None), Some(d("2026-02-28")));
+        // Month-end anchor recovers after short months: Jan 31 → Feb 28 → Mar 31 → Apr 30 → May 31.
+        let feb = renewed(d("2027-01-31"), "monthly", d("2027-02-01"), Some(31)).unwrap();
+        assert_eq!(feb, d("2027-02-28"));
+        let mar = renewed(feb, "monthly", d("2027-03-01"), Some(31)).unwrap();
+        assert_eq!(mar, d("2027-03-31"));
+        let apr = renewed(mar, "monthly", d("2027-04-01"), Some(31)).unwrap();
+        assert_eq!(apr, d("2027-04-30"));
+        let may = renewed(apr, "monthly", d("2027-05-01"), Some(31)).unwrap();
+        assert_eq!(may, d("2027-05-31"));
+        // Skipping multiple cycles in one jump also preserves the original anchor day.
+        assert_eq!(renewed(d("2027-01-31"), "monthly", d("2027-05-01"), None), Some(d("2027-05-31")));
+        // Leap-day yearly plans return to Feb 29 on the next leap year.
+        assert_eq!(renewed(d("2024-02-29"), "yearly", d("2028-02-01"), Some(29)), Some(d("2028-02-29")));
         // Years overdue: cycles are added until the date is in the future.
-        assert_eq!(renewed(d("2024-03-10"), "yearly", d("2026-08-28")), Some(d("2027-03-10")));
+        assert_eq!(renewed(d("2024-03-10"), "yearly", d("2026-08-28"), None), Some(d("2027-03-10")));
         // Not yet due, and one-off billing: both left unchanged.
-        assert_eq!(renewed(d("2026-09-01"), "monthly", d("2026-08-28")), None);
-        assert_eq!(renewed(d("2020-01-01"), "once", d("2026-08-28")), None);
+        assert_eq!(renewed(d("2026-09-01"), "monthly", d("2026-08-28"), None), None);
+        assert_eq!(renewed(d("2020-01-01"), "once", d("2026-08-28"), None), None);
+    }
+
+    #[test]
+    fn renewal_anchor_survives_expiry_updates_and_clears_on_manual_override_or_delete() {
+        let app = app("");
+        let id = app
+            .db
+            .create_node(
+                &db::Node {
+                    name: "month-end".into(),
+                    billing_cycle: "monthly".into(),
+                    expires_at: Some("2027-01-31".into()),
+                    auto_renew: true,
+                    ..Default::default()
+                },
+                "tok-anchor",
+            )
+            .unwrap();
+        assert_eq!(app.db.renew_anchors().unwrap().get(&id), Some(&31));
+        // Rolling to Feb 28 keeps the 31-day anchor.
+        app.db.set_expiry(id, "2027-02-28", Some(31)).unwrap();
+        assert_eq!(app.db.renew_anchors().unwrap().get(&id), Some(&31));
+        // Manual edit to the 15th clears the anchor.
+        let patch: db::NodePatch =
+            serde_json::from_value(serde_json::json!({"expires_at": "2027-03-15"})).unwrap();
+        app.db.update_node(id, &patch).unwrap();
+        assert_eq!(app.db.renew_anchors().unwrap().get(&id), None);
+        // Setting back to the 30th records 30, and deleting the node cleans it up.
+        let patch: db::NodePatch =
+            serde_json::from_value(serde_json::json!({"expires_at": "2027-04-30"})).unwrap();
+        app.db.update_node(id, &patch).unwrap();
+        assert_eq!(app.db.renew_anchors().unwrap().get(&id), Some(&30));
+        app.db.delete_node(id).unwrap();
+        assert!(app.db.renew_anchors().unwrap().is_empty());
     }
 
     #[tokio::test]
