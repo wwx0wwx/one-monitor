@@ -32,12 +32,16 @@ export async function loadCities(): Promise<void> {
     for (const [cc, raw] of Object.entries(d.countries)) {
       if (!Array.isArray(raw)) continue
       const list: CityEntry[] = []
-      for (const c of raw as Record<string, unknown>[]) {
-        const en = typeof c.en === 'string' ? c.en : ''
-        const lat = Number(c.lat)
-        const lon = Number(c.lon)
-        if (!en || !Number.isFinite(lat) || !Number.isFinite(lon)) continue
-        list.push({ en, zh: Array.isArray(c.zh) ? c.zh.filter((x): x is string => typeof x === 'string') : [], lat, lon })
+      // compact rows: [en, zh?, lat, lon] — the zh array present only when the
+      // city has a CJK spelling, so the numbers shift along when it is absent
+      for (const c of raw) {
+        if (!Array.isArray(c) || typeof c[0] !== 'string' || !c[0]) continue
+        const zh = Array.isArray(c[1]) ? c[1].filter((x): x is string => typeof x === 'string') : []
+        const at = zh.length ? 2 : 1
+        const lat = Number(c[at])
+        const lon = Number(c[at + 1])
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue
+        list.push({ en: c[0], zh, lat, lon })
       }
       if (list.length) m.set(cc, list)
     }

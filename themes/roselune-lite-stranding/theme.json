@@ -1,10 +1,10 @@
 {
   "name": "Death Stranding",
   "short": "roselune-lite-stranding",
-  "description": "死亡搁浅风格状态页：点阵世界地图、时间雨与开罗尔尘埃、国界与城市三级下钻。",
-  "version": "0.2.0",
-  "author": "wwx0wwx",
-  "url": "https://github.com/wwx0wwx/one-monitor",
+  "description": "Rosélune’s Stranding status page for Monitor, with a live world map, rain and network activity.",
+  "version": "0.1.0",
+  "author": "Dokoyamo-Lisa",
+  "url": "https://github.com/Dokoyamo-Lisa/roselune-lite",
   "config": [
     {
       "key": "hub_country",

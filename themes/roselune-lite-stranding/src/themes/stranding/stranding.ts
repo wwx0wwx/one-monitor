@@ -375,7 +375,11 @@ function mount() {
   window.setInterval(tick, 1000)
   tick()
   void loadMask()
-  void loadCities()
+  // the city list is wanted only inside a country: fetched in the first idle
+  // moment, so it costs the opening page nothing, and again at the first zoom
+  const whenIdle = (cb: () => void) =>
+    typeof window.requestIdleCallback === 'function' ? window.requestIdleCallback(cb, { timeout: 4000 }) : window.setTimeout(cb, 1500)
+  whenIdle(() => void loadCities())
 }
 
 document.addEventListener('keydown', (e) => {
@@ -668,8 +672,10 @@ function drawMap() {
   g.setTransform(dpr, 0, 0, dpr, 0, 0)
   g.clearRect(0, 0, w, ht)
   const span = view.lon1 - view.lon0
-  // lines of latitude and longitude: every 30 degrees on the world, closer when zoomed in
-  const grid = span > 150 ? 30 : span > 60 ? 10 : 5
+  // lines of latitude and longitude: every 30 degrees on the world, closer when
+  // zoomed in — down to a tenth of a degree in a city's view, where a coarser
+  // step would leave the frame without a single line
+  const grid = span > 150 ? 30 : span > 60 ? 10 : span > 6 ? 5 : 0.1
   g.lineWidth = 1
   for (let lon = Math.ceil(view.lon0 / grid) * grid; lon <= view.lon1; lon += grid) {
     g.strokeStyle = lon === 0 ? 'rgba(140, 180, 245, .16)' : 'rgba(140, 180, 245, .07)'
@@ -1227,6 +1233,7 @@ function zoomTo(cc: string) {
   closeDossier()
   void loadCoast()
   void loadBorders()
+  void loadCities()
   zoomCc = cc
   zoomCity = null
   zoomCityName = ''

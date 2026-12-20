@@ -138,12 +138,14 @@ def build_cities(src: Path, dst: Path) -> None:
         }
     countries = {}
     for (cc, _), c in sorted(by_key.items(), key=lambda kv: -kv[1]["pop"]):
-        entry = {"en": c["en"]}
+        # Compact rows rather than objects — the four key names repeated three
+        # thousand times were a quarter of the file: [en, zh?, lat, lon]
+        row = [c["en"]]
         if c["zh"]:
-            entry["zh"] = c["zh"]
-        entry["lat"] = c["lat"]
-        entry["lon"] = c["lon"]
-        countries.setdefault(cc, []).append(entry)
+            row.append(c["zh"])
+        row.append(c["lat"])
+        row.append(c["lon"])
+        countries.setdefault(cc, []).append(row)
     payload = {
         "v": 1,
         "kind": "cities",
@@ -152,7 +154,7 @@ def build_cities(src: Path, dst: Path) -> None:
     }
     dst.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
     total = sum(len(v) for v in countries.values())
-    zh = sum(1 for v in countries.values() for c in v if "zh" in c)
+    zh = sum(1 for v in countries.values() for c in v if len(c) > 3)
     print(f"cities.json: {len(countries)} countries, {total} cities ({zh} with a CJK name), {dst.stat().st_size // 1024} KiB")
 
 
