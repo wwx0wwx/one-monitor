@@ -332,6 +332,64 @@ fn migrate(conn: &Connection, from: i64) -> Result<()> {
     Ok(())
 }
 
+/// Legacy display keys that used to live directly in `setting` for the
+/// `komari-likely` theme before theme settings moved to `theme_config:<short>`.
+const LEGACY_THEME_KEYS: &[&str] = &[
+    "bg_enabled",
+    "bg_desktop",
+    "bg_mobile",
+    "bg_opacity",
+    "bg_blur",
+    "bg_fit",
+    "bg_position",
+    "card_opacity",
+    "card_blur",
+    "content_width",
+    "logo_url",
+    "cost_public",
+    "show_busiest",
+    "show_swap",
+    "show_speed",
+    "show_billing",
+    "ip_capsule",
+    "expiring_group",
+    "region_group",
+    "flags_cdn",
+    "fx_api",
+];
+
+/// Packs any pre-v1.8.0 theme display keys into `theme_config:komari-likely`
+/// without overwriting an existing config, then deletes the legacy keys.
+/// Idempotent and zero-cost once migrated.
+fn migrate_legacy_theme_settings(conn: &Connection) -> Result<()> {
+    let mut legacy = serde_json::Map::new();
+    for key in LEGACY_THEME_KEYS {
+        if let Some(value) = conn
+            .query_row("SELECT value FROM setting WHERE key=?1", [key], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            legacy.insert((*key).to_owned(), serde_json::Value::String(value));
+        }
+    }
+    if legacy.is_empty() {
+        return Ok(());
+    }
+    let has_new = conn
+        .query_row("SELECT 1 FROM setting WHERE key='theme_config:komari-likely'", [], |r| r.get::<_, i64>(0))
+        .optional()?
+        .is_some();
+    if !has_new {
+        conn.execute(
+            "INSERT INTO setting (key, value) VALUES ('theme_config:komari-likely', ?1)",
+            [serde_json::Value::Object(legacy).to_string()],
+        )?;
+    }
+    for key in LEGACY_THEME_KEYS {
+        conn.execute("DELETE FROM setting WHERE key=?1", [key])?;
+    }
+    Ok(())
+}
+
 /// Every table a backup must carry before this build will restore it.
 const TABLES: [&str; 8] =
     ["setting", "node", "traffic", "metric", "ping_task", "ping_node", "ping_record", "session"];
@@ -697,6 +755,18 @@ pub struct Traffic {
     pub day_tx: i64,
 }
 
+impl Traffic {
+    /// Current billing-period bytes counted under `traffic_mode`.
+    pub fn month_used(&self, mode: &str) -> i64 {
+        match mode {
+            "up" => self.month_tx,
+            "down" => self.month_rx,
+            "max" => self.month_rx.max(self.month_tx),
+            _ => self.month_rx.saturating_add(self.month_tx),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PingTask {
     #[serde(default)]
@@ -819,6 +889,7 @@ impl Db {
         conn.execute_batch(SCHEMA)?;
         restrict(path);
         migrate(&conn, if fresh { SCHEMA_VERSION } else { version })?;
+        migrate_legacy_theme_settings(&conn)?;
         // The retention window was one setting until it split in two. Both
         // halves start from the old value so an upgrade keeps the window the
         // operator chose; a fresh database writes nothing and reads defaults.
@@ -1660,9 +1731,10 @@ impl Db {
     /// the seven-day window integrated to 53.69 GB against the 27.52 GB the
     /// minutes hold, while averaging gives 28.02 GB, matching the accumulator.
     ///
-    /// `swap_used`, `tcp`, `udp` and `procs` are stored but not returned, as
-    /// nothing draws them from history. The columns are retained deliberately;
-    /// `load1` was the fifth and has been removed, see `migrate_to_2`.
+    /// All stored metric columns are returned averaged over each bucket alongside
+    /// `minutes` (the number of samples in the bucket) so upstream themes can
+    /// render swap, socket, process and hourly coverage charts without schema
+    /// changes.
     ///
     /// The stamp is the bucket's start rather than a row inside it, so every
     /// series lands on one grid and the probe rows below can be shared.
@@ -1671,7 +1743,10 @@ impl Db {
         let mut stmt = conn.prepare_cached(
             "SELECT (MIN(ts)/?3)*?3, AVG(cpu), CAST(AVG(mem_used) AS INTEGER),
                     CAST(AVG(disk_used) AS INTEGER),
-                    CAST(AVG(net_rx) AS INTEGER), CAST(AVG(net_tx) AS INTEGER)
+                    CAST(AVG(net_rx) AS INTEGER), CAST(AVG(net_tx) AS INTEGER),
+                    CAST(AVG(swap_used) AS INTEGER),
+                    CAST(ROUND(AVG(tcp)) AS INTEGER), CAST(ROUND(AVG(udp)) AS INTEGER),
+                    CAST(ROUND(AVG(procs)) AS INTEGER), COUNT(*)
              FROM metric WHERE node_id=?1 AND ts>=?2 GROUP BY ts/?3 ORDER BY ts/?3",
         )?;
         let rows = stmt.query_map(params![node_id, since, step], |r| {
@@ -1679,6 +1754,9 @@ impl Db {
                 "ts": r.get::<_, i64>(0)?, "cpu": r.get::<_, f64>(1)?,
                 "mem_used": r.get::<_, i64>(2)?, "disk_used": r.get::<_, i64>(3)?,
                 "net_rx": r.get::<_, i64>(4)?, "net_tx": r.get::<_, i64>(5)?,
+                "swap_used": r.get::<_, i64>(6)?, "tcp": r.get::<_, i64>(7)?,
+                "udp": r.get::<_, i64>(8)?, "procs": r.get::<_, i64>(9)?,
+                "minutes": r.get::<_, i64>(10)?,
             }))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -2360,6 +2438,8 @@ impl Db {
                 anyhow::bail!("the file's {table} table is missing {}", missing.join(", "));
             }
         }
+        migrate_legacy_theme_settings(&candidate)?;
+        let _ = candidate.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         Ok(())
     }
 
@@ -3946,5 +4026,69 @@ mod tests {
         assert!(db.consume_totp(10).unwrap());
         assert!(!db.consume_totp(10).unwrap());
         assert!(!db.consume_totp(9).unwrap());
+    }
+
+    #[test]
+    fn metrics_history_includes_swap_sockets_procs_and_sample_minutes() {
+        let db = db();
+        let id = node(&db, 1);
+        db.insert_metric(
+            id,
+            120,
+            &serde_json::json!({
+                "cpu": 20.0, "mem_used": 100, "swap_used": 50, "disk_used": 200,
+                "net_rx": 10, "net_tx": 20, "tcp": 11, "udp": 3, "procs": 80
+            }),
+        )
+        .unwrap();
+        db.insert_metric(
+            id,
+            180,
+            &serde_json::json!({
+                "cpu": 40.0, "mem_used": 300, "swap_used": 150, "disk_used": 400,
+                "net_rx": 30, "net_tx": 40, "tcp": 13, "udp": 5, "procs": 100
+            }),
+        )
+        .unwrap();
+        let rows = db.metrics(id, 0, 120).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["swap_used"], 100);
+        assert_eq!(rows[0]["tcp"], 12);
+        assert_eq!(rows[0]["udp"], 4);
+        assert_eq!(rows[0]["procs"], 90);
+        assert_eq!(rows[0]["minutes"], 2);
+    }
+
+    #[test]
+    fn legacy_theme_settings_migrate_once_into_komari_config_without_overwriting() {
+        let scratch = Scratch::new();
+        let path_str = &scratch.0;
+        {
+            let db = Db::open(path_str).unwrap();
+            db.set("bg_enabled", "on").unwrap();
+            db.set("bg_desktop", "https://img.example/bg.png").unwrap();
+            db.set("flags_cdn", "off").unwrap();
+        }
+        // Reopening migrates legacy keys into theme_config:komari-likely and clears old rows.
+        {
+            let db = Db::open(path_str).unwrap();
+            assert_eq!(db.get("bg_enabled"), None);
+            assert_eq!(db.get("bg_desktop"), None);
+            assert_eq!(db.get("flags_cdn"), None);
+            let saved: serde_json::Value =
+                serde_json::from_str(&db.get("theme_config:komari-likely").unwrap()).unwrap();
+            assert_eq!(saved["bg_enabled"], "on");
+            assert_eq!(saved["bg_desktop"], "https://img.example/bg.png");
+            assert_eq!(saved["flags_cdn"], "off");
+
+            // Existing theme_config must never be overwritten if stray legacy keys reappear.
+            db.set("theme_config:komari-likely", r#"{"bg_enabled":"off"}"#).unwrap();
+            db.set("bg_enabled", "on").unwrap();
+        }
+        let db = Db::open(path_str).unwrap();
+        assert_eq!(db.get("bg_enabled"), None);
+        let saved: serde_json::Value =
+            serde_json::from_str(&db.get("theme_config:komari-likely").unwrap()).unwrap();
+        assert_eq!(saved["bg_enabled"], "off");
     }
 }

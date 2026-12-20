@@ -18,29 +18,6 @@ const READABLE_SETTINGS: &[&str] = &[
     "retention_ping_days",
     "theme",
     "github_proxy",
-    // What the status page shows. Kept beside the theme it decorates so the
-    // panel's theme section owns the whole picture.
-    "bg_enabled",
-    "bg_desktop",
-    "bg_mobile",
-    "bg_opacity",
-    "bg_blur",
-    "bg_fit",
-    "bg_position",
-    "card_opacity",
-    "card_blur",
-    "content_width",
-    "logo_url",
-    "cost_public",
-    "show_busiest",
-    "show_swap",
-    "show_speed",
-    "show_billing",
-    "ip_capsule",
-    "expiring_group",
-    "region_group",
-    "flags_cdn",
-    "fx_api",
 ];
 
 pub async fn settings(_: Admin, State(app): State<Shared>) -> Json<Value> {
@@ -101,30 +78,6 @@ pub async fn settings(_: Admin, State(app): State<Shared>) -> Json<Value> {
     }
     crate::notify::settings(&app, &mut out);
     Json(Value::Object(out))
-}
-
-/// Validates a single HTTPS URL without control characters or whitespace.
-fn valid_https_url(value: &str) -> bool {
-    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
-    }
-    reqwest::Url::parse(value).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some())
-}
-
-/// Validates a `light|dark` background image setting: empty, or 1-2 segments
-/// separated by `|`, where each non-empty segment is a valid `https://` URL.
-fn valid_bg_urls(value: &str) -> bool {
-    if value.is_empty() {
-        return true;
-    }
-    if value.chars().count() > 500 {
-        return false;
-    }
-    let parts: Vec<&str> = value.split('|').collect();
-    if parts.len() > 2 || parts.iter().all(|p| p.is_empty()) {
-        return false;
-    }
-    parts.iter().all(|p| p.is_empty() || valid_https_url(p))
 }
 
 fn valid_github_proxy(value: &str) -> bool {
@@ -204,49 +157,8 @@ pub(super) fn setting_error(app: &App, key: &str, value: &Value) -> Option<Strin
             Some("emergency password must be at least 12 characters, or empty to clear".into())
         }
         "emergency_password" => None,
-        // ---- what the status page shows: the theme's display settings ----
-        "bg_enabled" | "cost_public" | "show_busiest" | "show_swap" | "show_speed" | "show_billing"
-        | "ip_capsule" | "expiring_group" | "region_group" | "trust_private_xff" | "flags_cdn" | "fx_api"
-            if !matches!(value, "on" | "off") =>
-        {
-            Some(format!("{key} must be on or off"))
-        }
-        // The visitor's browser fetches the picture, not the hub, so on an
-        // https page both light and dark links (if `light|dark`) must be https.
-        "bg_desktop" | "bg_mobile" if !valid_bg_urls(value) => {
-            Some("背景图链接必须以 https:// 开头（支持 亮色|暗色）且不超过 500 字符".into())
-        }
-        "bg_opacity" if !value.parse::<u8>().is_ok_and(|v| v <= 100) => {
-            Some("bg_opacity must be a number from 0 to 100".into())
-        }
-        "bg_blur" if !value.parse::<u8>().is_ok_and(|v| v <= 20) => {
-            Some("bg_blur must be a number from 0 to 20".into())
-        }
-        "bg_fit" if !matches!(value, "cover" | "contain") => Some("bg_fit must be cover or contain".into()),
-        // The object-position the picture is fitted from: `cover,top` keeps the
-        // top of a portrait the crop would otherwise take from the middle.
-        "bg_position" if !matches!(value, "center" | "top" | "bottom" | "left" | "right") => {
-            Some("bg_position must be one of center, top, bottom, left, right".into())
-        }
-        // A page narrower than the smallest laptop helps nobody, and wider than
-        // the largest common monitor cannot exist.
-        "content_width" if !value.parse::<u16>().is_ok_and(|v| (1000..=2560).contains(&v)) => {
-            Some("content_width must be a number from 1000 to 2560".into())
-        }
-        // Fetched by the visitor's browser like the background pictures.
-        "logo_url" if !(value.is_empty() || (valid_https_url(value) && value.chars().count() <= 500)) => {
-            Some("Logo 链接必须以 https:// 开头且不超过 500 字符".into())
-        }
-        // The frost sliders' whole span is the operator's call: taken together
-        // a near-zero opacity and blur leave the picture plainly visible
-        // through the cards, which is a look some operators want. The text
-        // still has to sit on something, so only the blur keeps no floor of
-        // its own beyond the panel's own 0.
-        "card_opacity" if !value.parse::<u8>().is_ok_and(|v| v <= 100) => {
-            Some("card_opacity must be a number from 0 to 100".into())
-        }
-        "card_blur" if !value.parse::<u8>().is_ok_and(|v| v <= 64) => {
-            Some("card_blur must be a number from 0 to 64".into())
+        "trust_private_xff" if !matches!(value, "on" | "off") => {
+            Some("trust_private_xff must be on or off".into())
         }
         k if k.starts_with("notify_") => crate::notify::setting_error(k, value),
         k if READABLE_SETTINGS.contains(&k) || k == "geoip_license_key" => None,

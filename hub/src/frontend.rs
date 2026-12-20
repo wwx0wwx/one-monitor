@@ -41,6 +41,11 @@ pub struct Theme {
     pub version: String,
     pub author: String,
     pub url: String,
+    /// The settings form the panel draws for this theme (from `theme.json`'s
+    /// `config` field). Passed through unparsed so a malformed field only costs
+    /// that single field rather than hiding the theme, and omitted when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
     #[serde(default)]
     pub selected: bool,
     /// Set only for the copy embedded in the binary. Never read from a manifest:
@@ -204,7 +209,7 @@ fn read_inside(root: &Path, relative: &str) -> Option<Vec<u8>> {
 /// name and anything carrying a path separator. `default` is admitted: an
 /// installed copy of the built-in theme takes that name and is served in its
 /// place, leaving the embedded one as the fallback beneath it.
-fn valid_short(short: &str) -> bool {
+pub fn valid_short(short: &str) -> bool {
     !short.is_empty() && short.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 

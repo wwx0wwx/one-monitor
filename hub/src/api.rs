@@ -153,6 +153,9 @@ fn node_view(node: &Node, current: Option<&Agent>, traffic: &Traffic, full: bool
     let live = |key: &str, stored: i64| {
         current.and_then(|a| a.metrics.get(key).and_then(serde_json::Value::as_i64)).unwrap_or(stored)
     };
+    let last_seen = current.map(|a| a.last_seen).filter(|t| *t > 0).unwrap_or(node.last_seen);
+    let now_ts = Utc::now().timestamp();
+    let today_local = Local::now().date_naive();
     let mut view = json!({
         "id": node.id,
         "name": node.name,
@@ -161,8 +164,9 @@ fn node_view(node: &Node, current: Option<&Agent>, traffic: &Traffic, full: bool
         // address it was derived from remains behind the panel.
         "country": node.country,
         // Semicolon-separated badges and the filter group, both shown on the
-        // public card on purpose.
+        // public card on purpose. `public_remark` mirrors `tag` for upstream themes.
         "tag": node.tag,
+        "public_remark": node.tag,
         "group": node.node_group,
         "sort": node.sort,
         "public": node.public,
@@ -171,7 +175,10 @@ fn node_view(node: &Node, current: Option<&Agent>, traffic: &Traffic, full: bool
         // The live entry while connected, the stored one afterwards. Zero means
         // connected but not yet reporting, which is not a timestamp, so it falls
         // back to the stored value and "offline since" survives the gap.
-        "last_seen": current.map(|a| a.last_seen).filter(|t| *t > 0).unwrap_or(node.last_seen),
+        "last_seen": last_seen,
+        // Relative age on the hub's clock (null for a node never seen) so visitor
+        // clock skew cannot distort offline durations in upstream themes.
+        "last_seen_ago": (last_seen > 0).then(|| (now_ts - last_seen).max(0)),
         "metrics": current.map(|a| a.metrics.clone()).unwrap_or(Value::Null),
         "os": node.os,
         "kernel": node.kernel,
@@ -187,13 +194,23 @@ fn node_view(node: &Node, current: Option<&Agent>, traffic: &Traffic, full: bool
         "currency": node.currency,
         "billing_cycle": node.billing_cycle,
         "expires_at": node.expires_at,
+        // Whole days until expiry on the hub's local calendar, matching renewal
+        // and daily expiry notifications; stripped alongside `expires_at` when
+        // public billing is disabled.
+        "expires_in": node
+            .expires_at
+            .as_deref()
+            .and_then(|d| d.parse::<chrono::NaiveDate>().ok())
+            .map(|d| (d - today_local).num_days()),
         "traffic_limit": node.traffic_limit,
+        "traffic_base": 1024,
         "traffic_mode": node.traffic_mode,
         "traffic_reset_day": node.traffic_reset_day,
         "total_rx": traffic.total_rx,
         "total_tx": traffic.total_tx,
         "month_rx": traffic.month_rx,
         "month_tx": traffic.month_tx,
+        "month_used": traffic.month_used(&node.traffic_mode),
         "month_start": traffic.month_start,
         // Of the same nature as the month and lifetime figures beside it, which
         // the public page already shows, so this one is public as well.
@@ -252,7 +269,7 @@ fn visible_nodes(app: &App, full: bool) -> Result<Vec<Value>, anyhow::Error> {
             let mut view = node_view(n, agents.get(&n.id), traffic.get(&n.id).unwrap_or(&none), full);
             if !billing {
                 if let Some(object) = view.as_object_mut() {
-                    for key in ["price", "currency", "billing_cycle", "expires_at"] {
+                    for key in ["price", "currency", "billing_cycle", "expires_at", "expires_in"] {
                         object.remove(key);
                     }
                     object.insert("billing_hidden".into(), json!(true));
@@ -700,48 +717,6 @@ fn expiry_error(expires: Option<&str>) -> Option<&'static str> {
         .then_some("expiry date must be a day, YYYY-MM-DD, or empty for none")
 }
 
-/// The display settings a theme may read anonymously, defaulted: a key the
-/// operator never touched reads as the page the theme ships with, so an older
-/// theme meeting a newer hub simply never looks at what it does not know.
-///
-/// Of the settings as they stand, read in one query: there are over twenty of
-/// these, and one row at a time made them one database round trip each.
-fn theme_display(settings: &std::collections::HashMap<String, String>) -> Value {
-    let get = |key: &str, fallback: &str| settings.get(key).cloned().unwrap_or_else(|| fallback.to_owned());
-    json!({
-        "bg_enabled": get("bg_enabled", "off"),
-        "bg_desktop": get("bg_desktop", ""),
-        "bg_mobile": get("bg_mobile", ""),
-        "bg_opacity": get("bg_opacity", "100"),
-        "bg_blur": get("bg_blur", "0"),
-        "bg_fit": get("bg_fit", "cover"),
-        "bg_position": get("bg_position", "center"),
-        "card_opacity": get("card_opacity", "70"),
-        "card_blur": get("card_blur", "64"),
-        "content_width": get("content_width", "1400"),
-        "logo_url": get("logo_url", ""),
-        "cost_public": get("cost_public", "off"),
-        "show_busiest": get("show_busiest", "on"),
-        "show_swap": get("show_swap", "on"),
-        "show_speed": get("show_speed", "on"),
-        "show_billing": get("show_billing", "on"),
-        // Off by default: on, the theme's IP capsule sends every visitor's
-        // address to api.ip.sb -- a disclosure the operator must choose to
-        // make, not one a fresh install makes for them. The value here, not
-        // the theme's fallback, is what decides: this map materialises every
-        // key, so a theme-side default never runs.
-        "ip_capsule": get("ip_capsule", "off"),
-        "expiring_group": get("expiring_group", "on"),
-        "region_group": get("region_group", "on"),
-        // On by default, as the page has always been: the theme asks jsDelivr
-        // for its flag pictures, and jsDelivr and open.er-api.com for the day's
-        // exchange table. A site that would rather not have its visitors talked
-        // to switches them off.
-        "flags_cdn": get("flags_cdn", "on"),
-        "fx_api": get("fx_api", "on"),
-    })
-}
-
 /// How long the site's facts are read once for.
 const FACTS_TTL_MS: i64 = 1_000;
 
@@ -812,21 +787,21 @@ fn site_facts(app: &App) -> Value {
                 return json!({
                     "site_name": "Monitor",
                     "site_description": "",
-                    "theme": theme_display(&std::collections::HashMap::from([
-                        ("flags_cdn".into(), "off".into()),
-                        ("fx_api".into(), "off".into()),
-                    ])),
+                    "retention_metrics_days": 7,
                 });
             }
         };
+        let retention = settings
+            .get("retention_metrics_days")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(7)
+            .clamp(1, 3_650);
         *cache = (
             now,
             json!({
                 "site_name": settings.get("site_name").cloned().unwrap_or_else(|| "Monitor".into()),
                 "site_description": settings.get("site_description").cloned().unwrap_or_default(),
-                // What the status page renders is the operator's call, kept here so
-                // every visitor sees the same picture rather than each browser its own.
-                "theme": theme_display(&settings),
+                "retention_metrics_days": retention,
             }),
         );
     }
@@ -844,17 +819,22 @@ pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Json<Value> {
         "can_provision": provisioning_allowed(&app, &headers),
     });
     // With the status page closed, the site is closed too: its name, its
-    // description, how its page is to look and its public address are the
-    // operator's, and a caller who is nobody gets none of them. The sign-in
-    // page needs no more than it is closed and whether a code is asked for.
+    // description, its history window and its public address are the operator's,
+    // and a caller who is nobody gets none of them. The sign-in page needs no
+    // more than it is closed and whether a code is asked for.
     if authed {
         me["initial_password_active"] = json!(app.db.get("initial_password_active").as_deref() == Some("on"));
     }
     if authed || public_page {
         let facts = site_facts(&app);
-        for (key, value) in facts.as_object().into_iter().flatten() {
-            me[key] = value.clone();
-        }
+        me["site_name"] = facts["site_name"].clone();
+        me["site_description"] = facts["site_description"].clone();
+        // How far back a chart may reach for this caller, clamped to the exact
+        // ceiling `metrics()` enforces so themes offer only windows the hub
+        // answers in full.
+        let max_days = if authed { ADMIN_HOURS / 24 } else { PUBLIC_HOURS / 24 };
+        let retention = facts["retention_metrics_days"].as_i64().unwrap_or(7);
+        me["history_days"] = json!(retention.min(max_days));
         // The hub's own public URL when one was given, which is what belongs in an
         // install command -- not whichever address this browser used, which
         // behind a proxy may be a loopback port. Empty by default, in which case
@@ -865,7 +845,6 @@ pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Json<Value> {
     } else {
         me["site_name"] = json!("");
         me["site_description"] = json!("");
-        me["theme"] = json!({});
         me["site"] = json!("");
     }
     Json(me)
@@ -1913,6 +1892,53 @@ pub async fn delete_theme(_: Admin, State(app): State<Shared>, Path(short): Path
     match crate::frontend::remove(&app.themes, &short) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => bad(&format!("{e:#}")),
+    }
+}
+
+// ---- theme configuration: standard Monitor theme ecosystem contract ----
+
+/// Stored in `setting` rather than beside the theme directory so reinstalls,
+/// upgrades, delete-and-reinstall cycles and database backups preserve it.
+fn theme_config_key(short: &str) -> String {
+    format!("theme_config:{short}")
+}
+
+/// Returns a theme's saved configuration JSON object (or `{}` when unset).
+/// Anonymous access follows the exact same gate as `/api/nodes`.
+pub async fn theme_config(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Path(short): Path<String>,
+) -> Response {
+    if !authed(&app, &headers) && !app.public_page() {
+        return (StatusCode::UNAUTHORIZED, "sign-in required").into_response();
+    }
+    if !crate::frontend::valid_short(&short) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match app.db.checked_setting(&theme_config_key(&short)) {
+        Ok(saved) => {
+            let body = saved.unwrap_or_else(|| "{}".into());
+            ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+        }
+        Err(e) => fail_public(e),
+    }
+}
+
+/// Replaces a theme's saved configuration. Values are not schema-validated by
+/// the hub: each theme validates what it reads so old/new versions stay decoupled.
+pub async fn save_theme_config(
+    _: Admin,
+    State(app): State<Shared>,
+    Path(short): Path<String>,
+    Json(values): Json<serde_json::Map<String, Value>>,
+) -> Response {
+    if !crate::frontend::valid_short(&short) || !crate::frontend::selectable(&app, &short) {
+        return bad("主题没有安装");
+    }
+    match app.db.set(&theme_config_key(&short), &Value::Object(values).to_string()) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => fail_public(e),
     }
 }
 
@@ -3311,20 +3337,9 @@ mod tests {
         .await;
         assert_eq!(cjk.status(), StatusCode::BAD_REQUEST);
 
-        // Background light|dark URLs must validate BOTH segments as https://.
-        assert!(setting_error(
-            &app,
-            "bg_desktop",
-            &json!("https://ok.example/a.png|http://bad.example/b.png")
-        )
-        .is_some());
-        assert!(setting_error(
-            &app,
-            "bg_desktop",
-            &json!("https://ok.example/a.png|https://ok.example/b.png")
-        )
-        .is_none());
         assert!(setting_error(&app, "github_proxy", &json!("https://100.100.100.200/")).is_some());
+        // Removed legacy per-theme display keys are no longer accepted by /api/settings.
+        assert!(setting_error(&app, "bg_desktop", &json!("https://ok.example/a.png")).is_some());
     }
 
     /// Housekeeping clamps whatever it finds, so an unparsable value is not an
@@ -3536,27 +3551,30 @@ mod tests {
         for key in ["site_name", "site_description", "site"] {
             assert_eq!(closed[key], "", "{key} is not told");
         }
-        assert_eq!(closed["theme"], json!({}), "nor how the page is to look");
+        assert!(closed.get("history_days").is_none(), "closed site omits history_days");
+        assert!(closed.get("theme").is_none(), "me no longer exposes legacy theme map");
 
         // Signed in, the same request is whole again.
         let token = random_token();
         app.db.create_session(&sha256(&token), Utc::now().timestamp() + 3_600, "").unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, format!("monitor_session={token}").parse().unwrap());
+        app.db.set("retention_metrics_days", "30").unwrap();
+        invalidate_snapshot(&app);
         let signed = me(State(app.clone()), headers).await.0;
         assert_eq!(signed["authed"], true);
         assert_eq!(signed["site_name"], "A Private Fleet");
         assert_eq!(signed["site"], "https://monitor.example.com");
+        assert_eq!(signed["history_days"], 30, "admin sees full retention up to ADMIN_HOURS");
 
-        // And for everyone once the page is open.
+        // And for everyone once the page is open, clamped to PUBLIC_HOURS (7 days).
         app.db.set("public_page", "on").unwrap();
         invalidate_snapshot(&app);
         let open = me(State(app), HeaderMap::new()).await.0;
         assert_eq!(open["site_name"], "A Private Fleet");
         assert_eq!(open["site_description"], "and where it lives");
         assert_eq!(open["site"], "https://monitor.example.com");
-        assert_eq!(open["theme"]["flags_cdn"], "on");
-        assert_eq!(open["theme"]["fx_api"], "on");
+        assert_eq!(open["history_days"], 7, "anonymous history_days is clamped to PUBLIC_HOURS");
     }
 
     /// The facts of the site are read once a second, not once a request -- and
@@ -3598,16 +3616,90 @@ mod tests {
         assert_eq!(after.expires_at, None);
     }
 
-    /// The two requests the theme itself makes can be switched off, and take
-    /// nothing but on or off.
+    #[tokio::test]
+    async fn theme_config_reads_writes_and_respects_public_page_gate() {
+        let app = std::sync::Arc::new(app());
+        // Unset default theme returns {}.
+        let empty = theme_config(State(app.clone()), HeaderMap::new(), Path("default".into())).await;
+        assert_eq!(empty.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(empty.into_body(), 4096).await.unwrap();
+        assert_eq!(body.as_ref(), b"{}");
+
+        // Invalid short is 404 on GET and 400 on PUT; uninstalled short is 400 on PUT.
+        assert_eq!(
+            theme_config(State(app.clone()), HeaderMap::new(), Path("../etc".into())).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let mut vals = serde_json::Map::new();
+        vals.insert("hub_country".into(), json!("JP"));
+        assert_eq!(
+            save_theme_config(Admin, State(app.clone()), Path("not-installed".into()), Json(vals.clone()))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Save config for installed default theme, then read it back.
+        assert_eq!(
+            save_theme_config(Admin, State(app.clone()), Path("default".into()), Json(vals)).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        let read = theme_config(State(app.clone()), HeaderMap::new(), Path("default".into())).await;
+        assert_eq!(read.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(read.into_body(), 4096).await.unwrap();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["hub_country"], "JP");
+
+        // Closed public page blocks anonymous reads but still serves signed-in admin.
+        app.db.set("public_page", "off").unwrap();
+        assert_eq!(
+            theme_config(State(app.clone()), HeaderMap::new(), Path("default".into())).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let token = random_token();
+        app.db.create_session(&sha256(&token), Utc::now().timestamp() + 3_600, "").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, format!("monitor_session={token}").parse().unwrap());
+        assert_eq!(
+            theme_config(State(app.clone()), headers, Path("default".into())).await.status(),
+            StatusCode::OK
+        );
+    }
+
     #[test]
-    fn the_two_requests_the_theme_makes_take_only_on_or_off() {
+    fn upstream_node_fields_and_billing_redaction_hold() {
         let app = app();
-        for key in ["flags_cdn", "fx_api"] {
-            assert_eq!(setting_error(&app, key, &json!("on")), None);
-            assert_eq!(setting_error(&app, key, &json!("off")), None);
-            assert!(setting_error(&app, key, &json!("maybe")).is_some(), "{key}");
-        }
+        let tomorrow = (Local::now().date_naive() + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        let id = app
+            .db
+            .create_node(
+                &Node {
+                    name: "up".into(),
+                    public: true,
+                    tag: "edge;10G".into(),
+                    traffic_mode: "max".into(),
+                    expires_at: Some(tomorrow),
+                    ..Default::default()
+                },
+                "tok-up",
+            )
+            .unwrap();
+        app.db.accumulate(id, "b1", Some((0, 0))).unwrap();
+        app.db.accumulate(id, "b1", Some((100, 400))).unwrap();
+
+        // Public billing off by default: `expires_in` MUST be stripped with `expires_at`.
+        let hidden = visible_nodes(&app, false).unwrap();
+        assert_eq!(hidden[0]["public_remark"], "edge;10G");
+        assert_eq!(hidden[0]["traffic_base"], 1024);
+        assert_eq!(hidden[0]["month_used"], 400);
+        assert!(hidden[0]["last_seen_ago"].is_null(), "never-seen node reports null last_seen_ago");
+        assert!(hidden[0].get("expires_at").is_none());
+        assert!(hidden[0].get("expires_in").is_none(), "expires_in must not leak when billing is hidden");
+
+        // When billing is visible (admin or billing_public=on), `expires_in` matches local calendar.
+        app.db.set("billing_public", "on").unwrap();
+        let shown = visible_nodes(&app, false).unwrap();
+        assert_eq!(shown[0]["expires_in"], 1);
     }
 
     #[test]
