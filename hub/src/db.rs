@@ -383,6 +383,12 @@ fn migrate_legacy_theme_settings(conn: &Connection) -> Result<()> {
             "INSERT INTO setting (key, value) VALUES ('theme_config:komari-likely', ?1)",
             [serde_json::Value::Object(legacy).to_string()],
         )?;
+    } else {
+        tracing::warn!(
+            "found {} legacy theme setting key(s) alongside existing theme_config:komari-likely; \
+             keeping the newer theme_config and removing the legacy keys",
+            legacy.len()
+        );
     }
     for key in LEGACY_THEME_KEYS {
         conn.execute("DELETE FROM setting WHERE key=?1", [key])?;
@@ -1012,6 +1018,38 @@ impl Db {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// Atomically replaces a theme config row in `setting` when `expected_rev`
+    /// (if provided) matches the SHA-256 hex digest of the stored JSON (or
+    /// `"{}"` when absent). Returns `Ok(Some(new_rev))` on commit, or
+    /// `Ok(None)` on conflict so concurrent tabs cannot silently overwrite each
+    /// other.
+    pub fn set_theme_config(
+        &self,
+        key: &str,
+        value: &str,
+        expected_rev: Option<&str>,
+    ) -> Result<Option<String>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if let Some(expected) = expected_rev {
+            let current = tx
+                .query_row("SELECT value FROM setting WHERE key=?1", [key], |r| r.get::<_, String>(0))
+                .optional()?
+                .unwrap_or_else(|| "{}".into());
+            let current_rev = crate::auth::sha256(&current);
+            if expected != "*" && !expected.eq_ignore_ascii_case(&current_rev) {
+                return Ok(None);
+            }
+        }
+        tx.execute(
+            "INSERT INTO setting (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        tx.commit()?;
+        Ok(Some(crate::auth::sha256(value)))
     }
 
     /// The id for a new row of `table`: one past every id this hub has ever

@@ -1897,13 +1897,36 @@ pub async fn delete_theme(_: Admin, State(app): State<Shared>, Path(short): Path
 
 // ---- theme configuration: standard Monitor theme ecosystem contract ----
 
+/// Custom revision header carried alongside standard `ETag` / `If-Match` so
+/// compression layers and reverse proxies that rewrite or strip `ETag` cannot
+/// silently disable optimistic concurrency control.
+const THEME_CONFIG_REV: &str = "x-theme-config-revision";
+
 /// Stored in `setting` rather than beside the theme directory so reinstalls,
 /// upgrades, delete-and-reinstall cycles and database backups preserve it.
 fn theme_config_key(short: &str) -> String {
     format!("theme_config:{short}")
 }
 
-/// Returns a theme's saved configuration JSON object (or `{}` when unset).
+/// Extracts an optimistic-concurrency revision from either
+/// `X-Theme-Config-Revision` (returns `(rev, CONFLICT)`) or `If-Match` (returns
+/// `(rev, PRECONDITION_FAILED)`). Returns `None` when neither header is sent,
+/// preserving unconditional PUT compatibility for upstream themes and `curl`.
+fn expected_theme_config_rev(headers: &HeaderMap) -> Option<(String, StatusCode)> {
+    if let Some(raw) = headers.get(THEME_CONFIG_REV) {
+        let rev = raw.to_str().unwrap_or("").trim().to_owned();
+        return Some((rev, StatusCode::CONFLICT));
+    }
+    if let Some(raw) = headers.get(header::IF_MATCH) {
+        let trimmed = raw.to_str().unwrap_or("").trim();
+        let cleaned = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim().trim_matches('"').to_owned();
+        return Some((cleaned, StatusCode::PRECONDITION_FAILED));
+    }
+    None
+}
+
+/// Returns a theme's saved configuration JSON object (or `{}` when unset),
+/// stamped with both `ETag` and `X-Theme-Config-Revision`.
 /// Anonymous access follows the exact same gate as `/api/nodes`.
 pub async fn theme_config(
     State(app): State<Shared>,
@@ -1919,7 +1942,17 @@ pub async fn theme_config(
     match app.db.checked_setting(&theme_config_key(&short)) {
         Ok(saved) => {
             let body = saved.unwrap_or_else(|| "{}".into());
-            ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+            let rev = crate::auth::sha256(&body);
+            let etag = format!("\"{rev}\"");
+            (
+                [
+                    (header::CONTENT_TYPE, "application/json".to_owned()),
+                    (header::ETAG, etag),
+                    (header::HeaderName::from_static(THEME_CONFIG_REV), rev),
+                ],
+                body,
+            )
+                .into_response()
         }
         Err(e) => fail_public(e),
     }
@@ -1927,17 +1960,38 @@ pub async fn theme_config(
 
 /// Replaces a theme's saved configuration. Values are not schema-validated by
 /// the hub: each theme validates what it reads so old/new versions stay decoupled.
+/// When `X-Theme-Config-Revision` or `If-Match` is supplied, the write is
+/// performed as an atomic compare-and-swap so concurrent tabs cannot clobber
+/// each other.
 pub async fn save_theme_config(
     _: Admin,
     State(app): State<Shared>,
+    headers: HeaderMap,
     Path(short): Path<String>,
     Json(values): Json<serde_json::Map<String, Value>>,
 ) -> Response {
     if !crate::frontend::valid_short(&short) || !crate::frontend::selectable(&app, &short) {
         return bad("主题没有安装");
     }
-    match app.db.set(&theme_config_key(&short), &Value::Object(values).to_string()) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+    let expected = expected_theme_config_rev(&headers);
+    let body = Value::Object(values).to_string();
+    match app.db.set_theme_config(
+        &theme_config_key(&short),
+        &body,
+        expected.as_ref().map(|(rev, _)| rev.as_str()),
+    ) {
+        Ok(Some(new_rev)) => (
+            StatusCode::NO_CONTENT,
+            [
+                (header::ETAG, format!("\"{new_rev}\"")),
+                (header::HeaderName::from_static(THEME_CONFIG_REV), new_rev),
+            ],
+        )
+            .into_response(),
+        Ok(None) => {
+            let status = expected.map(|(_, s)| s).unwrap_or(StatusCode::CONFLICT);
+            (status, "主题设置已在其他页面更新，请重新加载后再编辑").into_response()
+        }
         Err(e) => fail_public(e),
     }
 }
@@ -3622,6 +3676,11 @@ mod tests {
         // Unset default theme returns {}.
         let empty = theme_config(State(app.clone()), HeaderMap::new(), Path("default".into())).await;
         assert_eq!(empty.status(), StatusCode::OK);
+        let initial_rev = empty.headers().get(THEME_CONFIG_REV).unwrap().to_str().unwrap().to_owned();
+        assert_eq!(
+            empty.headers().get(header::ETAG).unwrap().to_str().unwrap(),
+            format!("\"{initial_rev}\"")
+        );
         let body = axum::body::to_bytes(empty.into_body(), 4096).await.unwrap();
         assert_eq!(body.as_ref(), b"{}");
 
@@ -3633,22 +3692,93 @@ mod tests {
         let mut vals = serde_json::Map::new();
         vals.insert("hub_country".into(), json!("JP"));
         assert_eq!(
-            save_theme_config(Admin, State(app.clone()), Path("not-installed".into()), Json(vals.clone()))
-                .await
-                .status(),
+            save_theme_config(
+                Admin,
+                State(app.clone()),
+                HeaderMap::new(),
+                Path("not-installed".into()),
+                Json(vals.clone()),
+            )
+            .await
+            .status(),
             StatusCode::BAD_REQUEST
         );
 
-        // Save config for installed default theme, then read it back.
+        // Save config for installed default theme using matching revision header.
+        let mut h1 = HeaderMap::new();
+        h1.insert(header::HeaderName::from_static(THEME_CONFIG_REV), initial_rev.parse().unwrap());
+        let saved =
+            save_theme_config(Admin, State(app.clone()), h1, Path("default".into()), Json(vals.clone()))
+                .await;
+        assert_eq!(saved.status(), StatusCode::NO_CONTENT);
+        let rev1 = saved.headers().get(THEME_CONFIG_REV).unwrap().to_str().unwrap().to_owned();
+        assert_ne!(rev1, initial_rev);
+
+        // Second tab still holding `initial_rev` is rejected with 409 Conflict (and 412 for If-Match)
+        // without clobbering the first tab's write.
+        let mut stale_vals = serde_json::Map::new();
+        stale_vals.insert("show_swap".into(), json!("off"));
+        let mut h_stale = HeaderMap::new();
+        h_stale.insert(header::HeaderName::from_static(THEME_CONFIG_REV), initial_rev.parse().unwrap());
         assert_eq!(
-            save_theme_config(Admin, State(app.clone()), Path("default".into()), Json(vals)).await.status(),
+            save_theme_config(
+                Admin,
+                State(app.clone()),
+                h_stale,
+                Path("default".into()),
+                Json(stale_vals.clone())
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
+        );
+        let mut h_if_match_stale = HeaderMap::new();
+        h_if_match_stale.insert(header::IF_MATCH, format!("W/\"{initial_rev}\"").parse().unwrap());
+        assert_eq!(
+            save_theme_config(
+                Admin,
+                State(app.clone()),
+                h_if_match_stale,
+                Path("default".into()),
+                Json(stale_vals)
+            )
+            .await
+            .status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+
+        // Matching weak ETag via If-Match succeeds, and unconditional PUT (no header) stays compatible.
+        let mut h_if_match_ok = HeaderMap::new();
+        h_if_match_ok.insert(header::IF_MATCH, format!("W/\"{rev1}\"").parse().unwrap());
+        let mut merged = vals.clone();
+        merged.insert("show_swap".into(), json!("off"));
+        assert_eq!(
+            save_theme_config(Admin, State(app.clone()), h_if_match_ok, Path("default".into()), Json(merged))
+                .await
+                .status(),
             StatusCode::NO_CONTENT
         );
+
         let read = theme_config(State(app.clone()), HeaderMap::new(), Path("default".into())).await;
         assert_eq!(read.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(read.into_body(), 4096).await.unwrap();
         let parsed: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed["hub_country"], "JP");
+        assert_eq!(parsed["show_swap"], "off");
+
+        // Unconditional PUT (no revision header) remains allowed for curl / third-party themes.
+        assert_eq!(
+            save_theme_config(
+                Admin,
+                State(app.clone()),
+                HeaderMap::new(),
+                Path("default".into()),
+                Json(vals)
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
 
         // Closed public page blocks anonymous reads but still serves signed-in admin.
         app.db.set("public_page", "off").unwrap();
