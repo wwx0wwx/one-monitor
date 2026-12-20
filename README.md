@@ -1,6 +1,6 @@
 # one-monitor
 
-**稳定版 [v1.7.0](https://github.com/wwx0wwx/one-monitor/releases/tag/v1.7.0)** · [部署与恢复](hub/README.md) · [升级清单和兼容性](docs/v1.7.0.md) · [验证方法](hub/e2e/README.md)
+**稳定版 [v1.7.3](https://github.com/wwx0wwx/one-monitor/releases/tag/v1.7.3)** · [部署与恢复](hub/README.md) · [升级清单与运维](docs/v1.7.3.md) · [验证方法](hub/e2e/README.md)
 
 新节点默认私有。已公开节点沿用原有开关。访客账单读取默认关闭。升级前请先从面板导出备份，并单独保留主题目录、反向代理和服务配置。
 
@@ -15,8 +15,8 @@ agent (Linux)  ──WebSocket / JSON-RPC 2.0──▶  hub (axum + SQLite)  ─
 |---|---|---|
 | [`hub/`](hub/) | monitor-hub | Rust + axum + SQLite。后台、API、公开页宿主，默认主题 vendor 内嵌 |
 | [`agent/`](agent/) | monitor-agent | Rust 单文件静态链接，直读 /proc 上报 hub |
-| [`themes/default/`](themes/default/) | 默认主题 | React + Vite，黑白配色；后续主题 a/b/c 各占 `themes/<short>/`，均为完整独立包 |
-| [`themes/komari-likely/`](themes/komari-likely/) | komari 风格主题 | 默认主题的完整独立副本改造：三色用量条、国旗与系统图标、已过期、七天内到期和洲筛选、剩余价值（实时汇率）、访客 IP 胶囊等，详见其 README |
+| [`themes/default/`](themes/default/) | 默认主题（1.3.2） | React + Vite，黑白配色，支持卡片/紧凑表格自动切换、搜索排序与 100+ 节点渲染优化 |
+| [`themes/komari-likely/`](themes/komari-likely/) | komari 风格主题（1.3.3） | 默认主题的完整独立副本改造：三色用量条、国旗与系统图标、紧凑表格、到期/洲筛选、剩余价值（实时汇率）、访客 IP 胶囊等，详见其 README |
 
 ## 部署
 
@@ -28,13 +28,13 @@ curl -fsSL https://raw.githubusercontent.com/wwx0wwx/one-monitor/main/hub/instal
 sudo sh install-hub.sh
 sudo cat /opt/monitor/data/initial-password            # 初始密码文件（0600，首次登录后删除文件，改密前原密码仍有效）
 
-# 2. 节点：面板「服务器」→ 添加，复制生成的命令到目标 VPS 执行
+# 2. 节点：面板「服务器」→ 添加，复制生成的命令到目标 VPS 执行（精简系统无 curl 时 install.sh 自动回退 wget）
 curl -fsSL https://hub.example.com/install.sh | sh -s -- --server https://hub.example.com --token <TOKEN>
 
-# 3. 主题：后台「主题」上传 release 里的 theme.tar.gz 并启用（也可命令行，见 hub/README）
+# 3. 主题：后台「主题」上传 release 里的 theme.tar.gz 并启用（如 theme-komari-likely-v1.3.3，也可命令行，见 hub/README）
 ```
 
-升级同样一条命令：`sudo sh install-hub.sh --version vX.Y.Z --yes`（没写的参数沿用上一次的）。
+升级同样一条命令：`sudo sh install-hub.sh --version v1.7.3 --yes`（省略 `--version` 默认装最新稳定版；没写的参数沿用上一次的）。
 
 ## tag 纪律
 

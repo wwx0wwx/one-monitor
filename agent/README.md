@@ -22,8 +22,8 @@
 curl -fsSL https://your-hub/install.sh | sh -s -- --server https://your-hub --token <token>
 ```
 
-安装脚本识别 systemd 与 OpenRC，二进制装到 `/opt/monitor/monitor-agent`，token 写入
-`/opt/monitor/agent.env`（0600）——和 hub 同一个目录，那台机器上只有这一处要看。
+安装脚本识别 systemd 与 OpenRC（Alpine/LXC 使用 `start-stop-daemon` 并在启动前归属 `/var/log/monitor-agent.log`），精简系统未安装 `curl` 时自动回退 `wget`。二进制装到 `/opt/monitor/monitor-agent`，token 写入
+`/opt/monitor/agent.env`（0600）——和 hub 同一个目录，那台机器上只有这一处要看。当前 agent 仅支持 Linux（x86_64 / aarch64，直读 `/proc` 与 `statvfs`）。
 
 ## 运行
 
