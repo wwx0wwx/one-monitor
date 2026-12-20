@@ -451,19 +451,35 @@ fn dispatch(app: &App, node_id: i64, session: u64, ip: &str, text: &str) -> Resu
 /// time is recorded. The cost is that a node genuinely changing address within
 /// the hour waits for its next hello to acquire a badge, and an empty column is
 /// already a permitted state.
-const LOCATE_RETRY: Duration = Duration::from_secs(3_600);
+/// Minimum interval between GeoIP lookups for the same node.
+///
+/// Slightly shorter than the 60-minute housekeeping pass so any node whose
+/// initial lookup failed (e.g. HTTP 429 during a mass reconnect) is eligible to
+/// self-heal on the very next hourly sweep even while its WebSocket stays up.
+const LOCATE_RETRY: Duration = Duration::from_secs(3_000);
 
-/// Resolves the address a node connects from to a country, at most once per hour
-/// per node.
+/// Retries country resolution for any node that has a public connection IP but
+/// still lacks a country badge (e.g. after a transient rate limit or outage),
+/// so persistently connected agents self-heal without needing to reconnect.
+pub fn retry_missing_countries(app: &Shared) {
+    let Ok(nodes) = app.db.nodes() else { return };
+    for node in nodes {
+        if node.country.is_empty() && !node.ip.is_empty() && !crate::api::is_private_ip(&node.ip) {
+            locate(app.clone(), node.id, node.ip);
+        }
+    }
+}
+
+/// Resolves the address a node connects from to a country.
 ///
-/// The answer comes from a third party and appears on the public page, so only
-/// two ASCII letters are ever stored. Anything else -- a private address where
-/// agent and hub share a network, an outage, a rate limit -- leaves the column
-/// empty and the badge hidden.
-///
-/// ponytail: no backoff beyond that one window, and the record is per process. A
-/// hub restart repeats the lookup once per node.
+/// The answer comes from a third party (or a local .mmdb) and appears on the
+/// public page, so only two ASCII letters are ever stored. Online `ipinfo.io`
+/// calls are cached per IP, paced globally to avoid 429 storms on mass
+/// reconnects, and backed off exponentially when rate-limited.
 fn locate(app: Shared, node_id: i64, ip: String) {
+    if ip.is_empty() || crate::api::is_private_ip(&ip) {
+        return;
+    }
     let mut asked = app.geo_asked.lock().unwrap_or_else(|e| e.into_inner());
     if asked.get(&node_id).is_some_and(|at| at.elapsed() < LOCATE_RETRY) {
         return;
@@ -480,13 +496,50 @@ fn locate(app: Shared, node_id: i64, ip: String) {
             crate::geo::Lookup::Found(cc) => cc,
             crate::geo::Lookup::Miss => return debug!("node {node_id}: local GeoIP missed {ip}"),
             crate::geo::Lookup::Online => {
-                let lookup = async {
-                    let url = format!("https://ipinfo.io/{ip}/country");
-                    anyhow::Ok(app.http.get(url).send().await?.error_for_status()?.text().await?)
-                };
-                match lookup.await {
-                    Ok(body) => body.trim().to_ascii_uppercase(),
-                    Err(e) => return debug!("node {node_id}: no country for {ip}: {e:#}"),
+                if let Some(hit) = app.geo_online.cached(&ip) {
+                    hit
+                } else {
+                    if !app.geo_online.acquire_slot(&app.shutdown).await {
+                        return debug!(
+                            "node {node_id}: deferred GeoIP lookup for {ip} (cooldown or shutdown)"
+                        );
+                    }
+                    // Another queued lookup for the same egress IP may have populated the cache while waiting.
+                    if let Some(hit) = app.geo_online.cached(&ip) {
+                        hit
+                    } else {
+                        let url = format!("https://ipinfo.io/{ip}/country");
+                        match app.http.get(&url).send().await {
+                            Ok(res) if res.status() == StatusCode::TOO_MANY_REQUESTS => {
+                                app.geo_online.record_rate_limited(&ip).await;
+                                return;
+                            }
+                            Ok(res) => match res.error_for_status() {
+                                Ok(ok) => match ok.text().await {
+                                    Ok(body) => {
+                                        app.geo_online.record_success().await;
+                                        let code = body.trim().to_ascii_uppercase();
+                                        if code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase()) {
+                                            app.geo_online.remember(&ip, &code);
+                                        }
+                                        code
+                                    }
+                                    Err(e) => {
+                                        warn!("node {node_id}: reading GeoIP ipinfo response for {ip} failed: {e:#}");
+                                        return;
+                                    }
+                                },
+                                Err(e) => {
+                                    warn!("node {node_id}: GeoIP ipinfo lookup for {ip} failed: {e:#}");
+                                    return;
+                                }
+                            },
+                            Err(e) => {
+                                warn!("node {node_id}: GeoIP ipinfo request for {ip} failed: {e:#}");
+                                return;
+                            }
+                        }
+                    }
                 }
             }
         };

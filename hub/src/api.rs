@@ -88,6 +88,54 @@ pub(crate) const PUBLIC_METRICS: [&str; 18] = [
     "month_tx",
 ];
 
+/// Returns true for non-globally-routable IPv4/IPv6 addresses (RFC1918, CGNAT
+/// 100.64/10, link-local, loopback, unspecified, and IPv6 ULA fc00::/7).
+pub(crate) fn is_private_ip(raw: &str) -> bool {
+    let Ok(addr) = raw.trim().parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match addr {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let [a, b, ..] = v4.octets();
+                return v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || (a == 100 && (64..=127).contains(&b));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// True when the agent's reported interface address is behind NAT (private or
+/// CGNAT IPv4, or private/ULA IPv6 when no IPv4 is reported).
+fn is_nat_node(node: &Node) -> bool {
+    if !node.ipv4.is_empty() {
+        is_private_ip(&node.ipv4)
+    } else if !node.ipv6.is_empty() {
+        is_private_ip(&node.ipv6)
+    } else {
+        false
+    }
+}
+
 /// One node as the UI consumes it: stored config, live metrics and the hub's
 /// accumulated traffic in a single object.
 fn node_view(node: &Node, current: Option<&Agent>, traffic: &Traffic, full: bool) -> Value {
@@ -119,6 +167,7 @@ fn node_view(node: &Node, current: Option<&Agent>, traffic: &Traffic, full: bool
         "sort": node.sort,
         "public": node.public,
         "online": current.is_some(),
+        "nat": is_nat_node(node),
         // The live entry while connected, the stored one afterwards. Zero means
         // connected but not yet reporting, which is not a timestamp, so it falls
         // back to the stored value and "offline since" survives the gap.
@@ -165,10 +214,22 @@ fn node_view(node: &Node, current: Option<&Agent>, traffic: &Traffic, full: bool
     // root is handed to an open dialog rather than living in every frame and
     // every list response, however short the panel's own session.
     if full {
+        // For NAT nodes whose interface holds only a private address (RFC1918,
+        // CGNAT, or IPv6 ULA), fall back the same-family display field to the
+        // public peer address observed on the agent connection.
+        let peer_ip = node.ip.trim().parse::<std::net::IpAddr>().ok().filter(|_| !is_private_ip(&node.ip));
+        let display_v4 = match peer_ip {
+            Some(std::net::IpAddr::V4(_)) if node.ipv4.is_empty() || is_private_ip(&node.ipv4) => &node.ip,
+            _ => &node.ipv4,
+        };
+        let display_v6 = match peer_ip {
+            Some(std::net::IpAddr::V6(_)) if node.ipv6.is_empty() || is_private_ip(&node.ipv6) => &node.ip,
+            _ => &node.ipv6,
+        };
         view["hostname"] = json!(node.hostname);
         view["ip"] = json!(node.ip);
-        view["ipv4"] = json!(node.ipv4);
-        view["ipv6"] = json!(node.ipv6);
+        view["ipv4"] = json!(display_v4);
+        view["ipv6"] = json!(display_v6);
         view["remark"] = json!(node.remark);
         view["notify"] = json!(node.notify);
         view["auto_renew"] = json!(node.auto_renew);
@@ -707,7 +768,18 @@ fn node_fields_error(
         return Some("currency must be 1 to 8 uppercase ASCII letters (e.g. USD, CNY)");
     }
     if billing_cycle.is_some_and(|c| {
-        !matches!(c, "monthly" | "quarterly" | "semiannual" | "yearly" | "biennial" | "triennial" | "once")
+        !matches!(
+            c,
+            "monthly"
+                | "quarterly"
+                | "semiannual"
+                | "yearly"
+                | "biennial"
+                | "triennial"
+                | "quadrennial"
+                | "quinquennial"
+                | "once"
+        )
     }) {
         return Some("unknown billing_cycle");
     }
@@ -817,7 +889,6 @@ pub async fn create_node(
     }
     if node.billing_cycle == "once" {
         node.auto_renew = false;
-        node.expires_at = None;
     }
     node.name = crate::db::reported_text(node.name.trim(), 64).trim().to_owned();
     if node.name.is_empty() {
@@ -1402,6 +1473,7 @@ pub async fn db_restore(
                 app.agents.write().unwrap_or_else(|e| e.into_inner()).clear();
                 app.minutes.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 app.geo_asked.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                app.geo_online.clear_cache();
                 app.node_gates.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 crate::geo::forget();
                 invalidate_snapshot(&app);
@@ -3535,6 +3607,79 @@ mod tests {
             assert_eq!(setting_error(&app, key, &json!("on")), None);
             assert_eq!(setting_error(&app, key, &json!("off")), None);
             assert!(setting_error(&app, key, &json!("maybe")).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn nat_nodes_flag_private_interfaces_and_fallback_admin_ips_to_peer() {
+        assert!(is_private_ip("10.10.20.23"));
+        assert!(is_private_ip("172.22.104.5"));
+        assert!(is_private_ip("100.64.0.9"));
+        assert!(is_private_ip("fd10::1"));
+        assert!(is_private_ip("fe80::1"));
+        assert!(!is_private_ip("159.195.171.8"));
+        assert!(!is_private_ip("2a0e:97c0::5"));
+
+        let mut nat_node = Node {
+            id: 1,
+            name: "nceos".into(),
+            ip: "159.195.171.8".into(),
+            ipv4: "172.22.104.5".into(),
+            ipv6: "fd10::1".into(),
+            ..Default::default()
+        };
+
+        let admin_view = node_view(&nat_node, None, &Traffic::default(), true);
+        assert_eq!(admin_view["nat"], json!(true));
+        assert_eq!(admin_view["ipv4"], json!("159.195.171.8"));
+        assert_eq!(admin_view["ip"], json!("159.195.171.8"));
+
+        // Public view keeps `nat` without leaking any IP field.
+        let pub_view = node_view(&nat_node, None, &Traffic::default(), false);
+        assert_eq!(pub_view["nat"], json!(true));
+        assert!(
+            pub_view.get("ip").is_none() && pub_view.get("ipv4").is_none() && pub_view.get("ipv6").is_none()
+        );
+
+        // IPv6 peer fallback for ULA interface.
+        nat_node.ip = "2a0e:97c0::9".into();
+        let v6_view = node_view(&nat_node, None, &Traffic::default(), true);
+        assert_eq!(v6_view["ipv6"], json!("2a0e:97c0::9"));
+    }
+
+    #[tokio::test]
+    async fn once_preserves_optional_expiry_and_supports_four_and_five_year_cycles() {
+        let app = std::sync::Arc::new(app());
+        let made = create_node(
+            Admin,
+            State(app.clone()),
+            domain_headers(),
+            Ok(Json(
+                serde_json::from_value(json!({
+                    "name": "buyout",
+                    "billing_cycle": "once",
+                    "expires_at": "2031-07-27",
+                    "auto_renew": true
+                }))
+                .unwrap(),
+            )),
+        )
+        .await;
+        assert_eq!(made.status(), StatusCode::OK);
+        let found = app.db.nodes().unwrap().into_iter().find(|n| n.name == "buyout").unwrap();
+        assert_eq!(found.billing_cycle, "once");
+        assert_eq!(found.expires_at.as_deref(), Some("2031-07-27"));
+        assert!(!found.auto_renew, "once never auto-renews");
+
+        for cycle in ["quadrennial", "quinquennial"] {
+            let res = update_node(
+                Admin,
+                State(app.clone()),
+                Path(found.id),
+                Ok(Json(serde_json::from_value(json!({ "billing_cycle": cycle })).unwrap())),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::OK, "cycle {cycle} must be accepted");
         }
     }
 }

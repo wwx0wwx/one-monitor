@@ -1173,7 +1173,7 @@ impl Db {
             "UPDATE node SET name=COALESCE(?2,name), sort=COALESCE(?3,sort), public=COALESCE(?4,public),
                              price=COALESCE(?5,price), currency=COALESCE(?6,currency),
                              billing_cycle=COALESCE(?7,billing_cycle),
-                             expires_at=CASE WHEN COALESCE(?7,billing_cycle)='once' THEN NULL WHEN ?8 THEN ?9 ELSE expires_at END,
+                             expires_at=CASE WHEN ?8 THEN ?9 ELSE expires_at END,
                              remark=COALESCE(?10,remark), traffic_limit=COALESCE(?11,traffic_limit),
                              traffic_mode=COALESCE(?12,traffic_mode),
                              traffic_reset_day=COALESCE(?13,traffic_reset_day),
@@ -3270,7 +3270,7 @@ mod tests {
         let traffic = db.all_traffic();
         assert_eq!((traffic[&id].month_tx, traffic[&id].month_rx), (5_000_000_001, 123));
         let n = db.node(id).unwrap().unwrap();
-        assert!(!n.auto_renew && n.expires_at.is_none());
+        assert!(!n.auto_renew && n.expires_at.as_deref() == Some("2030-01-02"));
     }
 
     #[test]

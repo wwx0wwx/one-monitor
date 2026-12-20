@@ -151,6 +151,31 @@ else
 	exit 1
 fi
 
+if command -v curl >/dev/null 2>&1; then
+	HTTP_CLIENT=curl
+elif command -v wget >/dev/null 2>&1; then
+	HTTP_CLIENT=wget
+else
+	echo "curl or wget is required; install curl or wget and try again" >&2
+	exit 1
+fi
+
+http_download() {
+	if [ "$HTTP_CLIENT" = curl ]; then
+		curl -fsSL --connect-timeout 15 --max-time 180 "$1" -o "$2"
+	else
+		wget -q -T 30 -O "$2" "$1"
+	fi
+}
+
+http_register() {
+	if [ "$HTTP_CLIENT" = curl ]; then
+		curl -fsS --max-time 30 -H "Authorization: Bearer $1" --data-binary "$2" "$3"
+	else
+		wget -q -T 30 -O - --header="Authorization: Bearer $1" --post-data="$2" "$3"
+	fi
+}
+
 # The service user the unit below runs as, created before the download and the
 # registration, so a host where this fails keeps the agent it already runs and
 # spends no registration key. The agent needs no privilege it would lose: it
@@ -183,7 +208,7 @@ TMP="$(mktemp)"
 trap 'rm -f "$TMP"' EXIT
 
 echo "downloading monitor-agent ($ARCH)"
-curl -fsSL --connect-timeout 15 --max-time 180 "$URL" -o "$TMP"
+http_download "$URL" "$TMP"
 
 # Downloaded before the registration below, because that step spends a node: the
 # key returns a token and the panel gains a row, while the env file recording it
@@ -215,8 +240,7 @@ if [ -z "$TOKEN" ]; then
 	# a hostname may contain, so nothing unexpected travels in the body.
 	NAME=$(hostname 2>/dev/null | tr -cd 'A-Za-z0-9._-' | cut -c1-64)
 	echo "registering $NAME with the hub"
-	TOKEN=$(curl -fsS --max-time 30 -H "Authorization: Bearer $REGISTER" \
-		--data-binary "$NAME" "${SERVER%/}/api/agent/register") || {
+	TOKEN=$(http_register "$REGISTER" "$NAME" "${SERVER%/}/api/agent/register") || {
 		echo "the hub refused the registration key: the window may have closed," >&2
 		echo "the key may be wrong, or it has registered enough nodes already." >&2
 		echo "open a new one from the panel's node list." >&2
@@ -338,13 +362,9 @@ if [ "$INIT" = openrc ]; then
 description="monitor agent"
 command="$BIN"
 command_args="--interval $INTERVAL${INSECURE:+ --insecure}"
-# The supervisor and this script's own start_pre run as root; only the agent
-# drops privileges. The token reaches it through the environment sourced below,
-# which survives the setuid -- the log files above are likewise opened by the
-# root supervisor and inherited, so the service user needs no write anywhere.
 command_user="monitor-agent"
-supervisor="supervise-daemon"
-respawn_delay=5
+command_background="yes"
+pidfile="/run/\${RC_SVCNAME}.pid"
 output_log="/var/log/monitor-agent.log"
 error_log="/var/log/monitor-agent.log"
 
@@ -352,8 +372,17 @@ depend() {
 	need net
 }
 
-# The token stays in the root-only env file rather than the service script.
+# Pre-create the log file owned by monitor-agent before start-stop-daemon drops
+# privileges (Alpine OpenRC opens output_log/error_log after setuid), and load
+# the root-only env file so the token never lives in this world-readable script.
 start_pre() {
+	if command -v checkpath >/dev/null 2>&1; then
+		checkpath -f -m 0640 -o monitor-agent "\$output_log"
+	elif [ ! -L "\$output_log" ]; then
+		: >>"\$output_log"
+		chown monitor-agent "\$output_log"
+		chmod 0640 "\$output_log"
+	fi
 	set -a
 	. $ENV_FILE
 	set +a

@@ -32,7 +32,24 @@ if [ "$1" = -d ]; then for target do :; done; mkdir -p "$target"; exit; fi
 if [ "$FAULT" = write ]; then exit 1; fi
 cp "$3" "$4"
 """)
-        stub("curl", """
+        if fault == "wget":
+            stub("wget", """
+echo download >> calls
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -O) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "$out" = "-" ]; then
+  printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+else
+  printf NEW >"$out"
+fi
+""")
+        elif fault != "no_http":
+            stub("curl", """
 case "$*" in
   *api/me*) [ "$FAULT" != health ] || grep -q OLD "$BIN"; exit ;;
 esac
@@ -97,8 +114,14 @@ exit 0
                               "PATH": str(tools), "BIN": str(binary), "DBFILE": str(dbfile),
                               "SHA": hashlib.sha256(b"NEW").hexdigest()})
         result = proc.stdout + proc.stderr
-        if fault == "success":
+        if fault in ("success", "wget"):
             assert proc.returncode == 0 and binary.read_text() == "NEW" and "OLD" not in unit.read_text(), result
+            if kind == "openrc":
+                rc = unit.read_text()
+                assert 'command_background="yes"' in rc and 'pidfile="/run/${RC_SVCNAME}.pid"' in rc and "supervise-daemon" not in rc, rc
+                assert 'checkpath -f -m 0640 -o monitor-agent "$output_log"' in rc, rc
+        elif fault == "no_http":
+            assert proc.returncode != 0 and "curl or wget is required" in result and not (root / "calls").exists(), result
         else:
             assert proc.returncode != 0 and all(p.read_text() == v for p, v in files.items()), result
             if fault in ("invalid", "carried"):
@@ -121,3 +144,6 @@ for manager in ("hub", "systemd", "openrc"):
         scenario(manager, "reload")
 for case in ("invalid", "carried", "schema"):
     scenario("hub", case)
+scenario("systemd", "wget")
+scenario("openrc", "wget")
+scenario("systemd", "no_http")

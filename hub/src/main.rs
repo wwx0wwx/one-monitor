@@ -93,6 +93,8 @@ pub struct App {
     /// Per-node GeoIP lookup rate limit, kept per `App` instance rather than
     /// process-global so delete/restore and parallel tests stay isolated.
     pub geo_asked: Mutex<HashMap<i64, std::time::Instant>>,
+    /// Shared pacing, 429 backoff, and IP cache for online `ipinfo.io` lookups.
+    pub geo_online: geo::OnlineGeo,
     /// Caps concurrent Argon2 verification per hub instance (avoids OOM floods
     /// in production without cross-test contention in parallel unit tests).
     pub confirmations: confirmation::Tickets,
@@ -132,6 +134,7 @@ impl App {
             agent_db_gate: Arc::new(tokio::sync::Semaphore::new(4)),
             minutes: Mutex::default(),
             geo_asked: Mutex::default(),
+            geo_online: geo::OnlineGeo::default(),
             confirmations: Default::default(),
             password_gate: auth::password_gate(),
             shutdown,
@@ -1179,6 +1182,8 @@ fn cycle_months(cycle: &str) -> Option<u32> {
         "yearly" => 12,
         "biennial" => 24,
         "triennial" => 36,
+        "quadrennial" => 48,
+        "quinquennial" => 60,
         _ => return None,
     })
 }
@@ -1283,6 +1288,7 @@ async fn housekeeping(
             if let Err(e) = renew_online_nodes(&app_bg) {
                 warn!("rolling expiry dates failed: {e:#}");
             }
+            agent_ws::retry_missing_countries(&app_bg);
         })
         .await;
     }

@@ -663,10 +663,6 @@ pub fn expiry_digest(app: &App, now: DateTime<Local>) -> Result<Option<Note>> {
         .nodes()?
         .into_iter()
         .filter_map(|n| {
-            // One-time purchases do not expire or renew.
-            if n.billing_cycle == "once" {
-                return None;
-            }
             let date = n.expires_at.as_deref()?.parse::<NaiveDate>().ok()?;
             ((0..=days).contains(&(date - today).num_days()) && sent.insert((n.id, date)))
                 .then_some((date, n.name))
@@ -1312,11 +1308,19 @@ mod tests {
             let id = node(&app, name, false, 0);
             app.db.set_expiry(id, date, None).unwrap();
         }
-        // A one-time node with an expiry date must be excluded from expiry alerts.
-        let once_id = node(&app, "oneoff", false, 0);
+        // A one-time node without an expiry date is skipped, while a one-time
+        // node with an explicit expiry date still participates in reminders.
+        let once_perm_id = node(&app, "oneoff-perm", false, 0);
         app.db
             .update_node(
-                once_id,
+                once_perm_id,
+                &NodePatch { billing_cycle: Some("once".into()), ..Default::default() },
+            )
+            .unwrap();
+        let once_dated_id = node(&app, "oneoff-dated", false, 0);
+        app.db
+            .update_node(
+                once_dated_id,
                 &NodePatch {
                     billing_cycle: Some("once".into()),
                     expires_at: Some(Some("2026-09-15".into())),
@@ -1328,8 +1332,11 @@ mod tests {
         assert!(expiry_digest(&app, at(9)).unwrap().is_none(), "no channel, and the day is not spent");
         with_channel(&app);
         let note = expiry_digest(&app, at(9)).unwrap().unwrap();
-        assert_eq!(note.title, "⏳ 2 台节点即将到期");
-        assert_eq!(note.message, "today · 2026-09-15 今天到期\nsoon · 2026-09-20 还剩 5 天");
+        assert_eq!(note.title, "⏳ 3 台节点即将到期");
+        assert_eq!(
+            note.message,
+            "oneoff-dated · 2026-09-15 今天到期\ntoday · 2026-09-15 今天到期\nsoon · 2026-09-20 还剩 5 天"
+        );
         assert!(expiry_digest(&app, at(10)).unwrap().is_none(), "once per day");
 
         let id = node(&app, "added", false, 0);

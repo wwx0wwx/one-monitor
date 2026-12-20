@@ -14,15 +14,119 @@
 //! by hand: the manual update button is deliberate, so an operator on a
 //! metered link decides when the few megabytes are spent.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use chrono::{Datelike, Local};
 use maxminddb::Reader;
+use tracing::warn;
 
 use crate::App;
+
+/// Minimum spacing between outbound `ipinfo.io` requests so a burst of 100+
+/// reconnecting agents drains smoothly without tripping rate limits.
+const ONLINE_SPACING: Duration = Duration::from_millis(1_100);
+/// Base and ceiling cooldown when `ipinfo.io` answers HTTP 429.
+const ONLINE_BACKOFF_BASE: Duration = Duration::from_secs(60);
+const ONLINE_BACKOFF_MAX: Duration = Duration::from_secs(600);
+/// How long an online `ipinfo.io` lookup result is cached per IP.
+const ONLINE_CACHE_TTL: Duration = Duration::from_secs(86_400);
+const ONLINE_CACHE_MAX: usize = 2_048;
+
+struct OnlineGate {
+    next_at: Instant,
+    streak_429: u32,
+}
+
+impl Default for OnlineGate {
+    fn default() -> Self {
+        Self { next_at: Instant::now(), streak_429: 0 }
+    }
+}
+
+/// Process-local pacing, 429 exponential backoff, and IP cache for `ipinfo.io`.
+/// Held on [`App`] so parallel tests and restarts stay isolated.
+pub struct OnlineGeo {
+    gate: tokio::sync::Mutex<OnlineGate>,
+    cache: Mutex<HashMap<String, (String, Instant)>>,
+    spacing: Duration,
+}
+
+impl Default for OnlineGeo {
+    fn default() -> Self {
+        Self::with_spacing(ONLINE_SPACING)
+    }
+}
+
+impl OnlineGeo {
+    pub(crate) fn with_spacing(spacing: Duration) -> Self {
+        Self { gate: tokio::sync::Mutex::new(OnlineGate::default()), cache: Mutex::default(), spacing }
+    }
+
+    /// Returns a fresh cached country code for `ip`, if present.
+    pub fn cached(&self, ip: &str) -> Option<String> {
+        let map = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (cc, at) = map.get(ip)?;
+        (at.elapsed() < ONLINE_CACHE_TTL).then(|| cc.clone())
+    }
+
+    /// Stores a verified two-letter country code for `ip` in the bounded cache.
+    pub fn remember(&self, ip: &str, cc: &str) {
+        let mut map = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= ONLINE_CACHE_MAX {
+            map.retain(|_, (_, at)| at.elapsed() < ONLINE_CACHE_TTL);
+            if map.len() >= ONLINE_CACHE_MAX {
+                map.clear();
+            }
+        }
+        map.insert(ip.to_owned(), (cc.to_owned(), Instant::now()));
+    }
+
+    /// Clears the IP cache (e.g. on provider switch or database restore).
+    pub fn clear_cache(&self) {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Waits for the next paced outbound slot. Returns `false` if shutdown was
+    /// requested or if `ipinfo.io` is currently in a 429 backoff window (in which
+    /// case callers yield and let the hourly sweep retry once cooldown ends).
+    pub async fn acquire_slot(&self, shutdown: &tokio::sync::watch::Receiver<bool>) -> bool {
+        let mut gate = self.gate.lock().await;
+        let now = Instant::now();
+        if gate.streak_429 > 0 && now < gate.next_at {
+            return false;
+        }
+        if now < gate.next_at {
+            let wait = gate.next_at.saturating_duration_since(now);
+            tokio::select! {
+                biased;
+                _ = crate::wait_shutdown(shutdown.clone()) => return false,
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+        gate.next_at = Instant::now() + self.spacing;
+        true
+    }
+
+    pub async fn record_success(&self) {
+        let mut gate = self.gate.lock().await;
+        gate.streak_429 = 0;
+    }
+
+    pub async fn record_rate_limited(&self, ip: &str) -> Duration {
+        let mut gate = self.gate.lock().await;
+        gate.streak_429 = gate.streak_429.saturating_add(1).min(4);
+        let mult = 1u32 << (gate.streak_429 - 1);
+        let delay = (ONLINE_BACKOFF_BASE.saturating_mul(mult)).min(ONLINE_BACKOFF_MAX);
+        gate.next_at = Instant::now() + delay;
+        warn!("GeoIP ipinfo rate-limited (429) for {ip}, backing off {}s", delay.as_secs());
+        delay
+    }
+}
 
 /// The selected provider, `ipinfo` when none is stored.
 pub fn provider(app: &App) -> &'static str {
@@ -370,5 +474,28 @@ mod tests {
         assert!(matches!(lookup(&app, "1.1.1.1"), Lookup::Miss));
         app.db.set("geoip_provider", "dbip").unwrap();
         assert!(matches!(lookup(&app, "1.1.1.1"), Lookup::Miss));
+    }
+
+    #[tokio::test]
+    async fn online_geo_caches_ips_paces_requests_and_backs_off_on_429() {
+        let geo = OnlineGeo::with_spacing(Duration::from_millis(25));
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+
+        assert_eq!(geo.cached("1.1.1.1"), None);
+        geo.remember("1.1.1.1", "US");
+        assert_eq!(geo.cached("1.1.1.1").as_deref(), Some("US"));
+
+        let t0 = Instant::now();
+        assert!(geo.acquire_slot(&rx).await);
+        assert!(geo.acquire_slot(&rx).await);
+        assert!(t0.elapsed() >= Duration::from_millis(20), "second slot must be paced");
+
+        let d1 = geo.record_rate_limited("203.0.113.1").await;
+        assert_eq!(d1, Duration::from_secs(60));
+        assert!(!geo.acquire_slot(&rx).await, "requests yield during active 429 cooldown");
+
+        let d2 = geo.record_rate_limited("203.0.113.2").await;
+        assert_eq!(d2, Duration::from_secs(120));
+        geo.record_success().await;
     }
 }
