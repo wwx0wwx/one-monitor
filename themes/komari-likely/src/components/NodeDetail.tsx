@@ -474,7 +474,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
               : "免费"}
           />
           <Fact label="剩余价值" value={remainingValue(node, fx.rate)} title={fxNote} />
-          <Fact label="到期时间" value={node.billing_cycle === "once" ? "一次性（无到期日）" : (node.expires_at ?? FOREVER)} />
+          <Fact label="到期时间" value={node.expires_at ?? (node.billing_cycle === "once" ? "一次性（无到期日）" : FOREVER)} />
           </>}
         </dl>
 

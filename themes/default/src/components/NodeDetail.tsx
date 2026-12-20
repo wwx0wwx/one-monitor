@@ -433,7 +433,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
             node.price > 0
               ? `${money(node.price, node.currency)} / ${CYCLES[node.billing_cycle] ?? node.billing_cycle}`
               : "免费",
-            node.billing_cycle === "once" ? "无到期日" : node.expires_at ? `${node.expires_at} 到期` : FOREVER,
+            node.expires_at ? `${node.expires_at} 到期` : node.billing_cycle === "once" ? "无到期日" : FOREVER,
           ].join(" · ")}
         />}
       </dl>

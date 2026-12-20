@@ -282,7 +282,7 @@ export default function App() {
     return () => removeEventListener("keydown", back)
   }, [open, go])
   const groups = [...new Set(sorted.map((n) => n.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"))
-  const expiry = (n: Node) => n.billing_hidden || n.billing_cycle === "once" ? null : daysUntil(n.expires_at)
+  const expiry = (n: Node) => (n.billing_hidden ? null : daysUntil(n.expires_at))
   const expiring = sorted.filter((n) => {
     const left = expiry(n)
     return left !== null && left >= 0 && left <= 7

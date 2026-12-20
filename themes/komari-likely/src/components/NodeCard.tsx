@@ -108,13 +108,16 @@ function trafficFoot(node: Node) {
     : `${bytes(monthUsage(node))} / ${FOREVER}`
 }
 
-// No date or a one-time purchase means nothing expires. A blank corner asserts neither.
+// A dated one-time purchase still counts down to its expiry date; only an
+// undated one-time purchase shows 「一次性」.
 function Expiry({ node }: { node: Node }) {
-  if (node.billing_cycle === "once") {
-    return <span className="tnum text-xs text-muted-foreground" title="一次性付费，无到期日">一次性</span>
-  }
   const days = daysUntil(node.expires_at)
-  if (days === null) return <span className="tnum text-xs text-muted-foreground" title="永不到期">{FOREVER}</span>
+  if (days === null) {
+    if (node.billing_cycle === "once") {
+      return <span className="tnum text-xs text-muted-foreground" title="一次性付费，无到期日">一次性</span>
+    }
+    return <span className="tnum text-xs text-muted-foreground" title="永不到期">{FOREVER}</span>
+  }
   // 12px small text needs >= 4.5:1 on both light and dark surfaces: -700 on light, -400 on dark.
   const tone = days < 0
     ? "text-red-700 dark:text-red-400"
@@ -178,9 +181,25 @@ function sameNodeCard(a: NodeCardProps, b: NodeCardProps): boolean {
   )
 }
 
+function fmtPct(v: number) {
+  const clamped = Math.min(100, Math.max(0, v))
+  return `${clamped < 10 ? clamped.toFixed(1) : clamped.toFixed(0)}%`
+}
+
 function NodeCardImpl({ node, onOpen, show = SHOW_ALL, authed = false }: NodeCardProps) {
   const m = node.metrics
   const offline = !node.online && deployed(node)
+  const statusText = node.online ? "在线" : offline ? "离线" : "未接入"
+  const days = show.billing && !node.billing_hidden ? daysUntil(node.expires_at) : null
+  const expiryLabel = days === null ? "" : days < 0 ? `已过期 ${-days} 天` : `${days} 天后到期`
+  const cardLabel = [
+    node.name,
+    statusText,
+    m ? `CPU ${fmtPct(m.cpu)}` : "",
+    m ? `内存 ${fmtPct(percent(m.mem_used, m.mem_total))}` : "",
+    m ? `硬盘 ${fmtPct(percent(m.disk_used, m.disk_total))}` : "",
+    expiryLabel,
+  ].filter(Boolean).join("，")
 
   return (
     <Card
@@ -194,6 +213,7 @@ function NodeCardImpl({ node, onOpen, show = SHOW_ALL, authed = false }: NodeCar
         offline && "opacity-75 hover:opacity-100",
       )}
       role="button"
+      aria-label={cardLabel}
       tabIndex={0}
       onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen(node.id))}
     >

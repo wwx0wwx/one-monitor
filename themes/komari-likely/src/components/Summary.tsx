@@ -4,6 +4,7 @@ import { Activity, ArrowDown, ArrowDownUp, ArrowUp, Clock, Coins, Gauge, Server 
 import { deployed } from "@/components/NodeCard"
 import { Card } from "@/components/ui/card"
 import { speedSeriesFor, type Node } from "@/lib/api"
+import { pickBusiest } from "@/lib/filter"
 import { bytes, percent, rate } from "@/lib/format"
 import { cnyPer, summarizeCost, useCnyTable } from "@/lib/fx"
 import { cn } from "@/lib/utils"
@@ -111,12 +112,9 @@ export function Summary({ offset, nodes, showCost, showBusiest = true, offlineOn
   const omitted = [...new Set(nodes.filter((n) => n.price > 0 && n.billing_cycle !== "once"
     && n.currency !== "CNY" && cnyPer(n.currency, rates) === null).map((n) => n.currency))]
 
-  // The busiest node rather than the average: one machine at 95% is what matters,
-  // and a fleet of idle ones would average it away.
-  const busiest = online.reduce<Node | null>(
-    (top, n) => (n.metrics && (!top || n.metrics.cpu > top.metrics!.cpu) ? n : top),
-    null,
-  )
+  // The busiest node rather than the average: skips NAT nodes whose shared
+  // host CPU readings dominate the slot, falling back if every online node is NAT.
+  const { node: busiest, skippedNat } = pickBusiest(nodes)
   const cpu = busiest?.metrics?.cpu ?? 0
   // Computed for the currently visible `nodes` slice so group/region filters
   // reflect only the filtered servers' throughput and sparkline.
@@ -171,7 +169,11 @@ export function Summary({ offset, nodes, showCost, showBusiest = true, offlineOn
       </Tile>
 
       {showBusiest && (
-        <Tile icon={Activity} label="最忙服务器 · 按 CPU" title="按当前 CPU 占用最高的在线服务器选出">
+        <Tile
+          icon={Activity}
+          label="最忙服务器 · 按 CPU"
+          title={skippedNat ? "按当前 CPU 占用最高的在线服务器选出（已跳过 NAT 机器）" : "按当前 CPU 占用最高的在线服务器选出"}
+        >
           {/* What "busiest" meant, spread two to a row like the traffic tile --
               the two boards, then the disk and the wire (down and up summed) --
               then who it was. */}

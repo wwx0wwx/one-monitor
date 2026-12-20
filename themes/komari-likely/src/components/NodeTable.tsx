@@ -29,11 +29,13 @@ function MiniBar({ pct, title }: { pct: number | null; title?: string }) {
 }
 
 function ExpiryCell({ node }: { node: Node }) {
-  if (node.billing_cycle === "once") {
-    return <span className="text-xs text-muted-foreground">一次性</span>
-  }
   const days = daysUntil(node.expires_at)
-  if (days === null) return <span className="text-xs text-muted-foreground">{FOREVER}</span>
+  if (days === null) {
+    if (node.billing_cycle === "once") {
+      return <span className="text-xs text-muted-foreground">一次性</span>
+    }
+    return <span className="text-xs text-muted-foreground">{FOREVER}</span>
+  }
   const tone = days < 0
     ? "text-red-700 dark:text-red-400"
     : days <= 7

@@ -77,9 +77,27 @@ export function sortNodes(nodes: readonly Node[], sort: SortKey): Node[] {
     return list.sort((a, b) => ratio(b) - ratio(a) || billedMonthUsage(b) - billedMonthUsage(a) || tie(a, b))
   }
   const exp = (n: Node) => {
-    if (n.billing_hidden || n.billing_cycle === "once") return Number.POSITIVE_INFINITY
+    if (n.billing_hidden) return Number.POSITIVE_INFINITY
     const d = daysUntil(n.expires_at)
     return d === null ? Number.POSITIVE_INFINITY : d
   }
   return list.sort((a, b) => exp(a) - exp(b) || tie(a, b))
+}
+
+/**
+ * Picks the online server with highest CPU, skipping NAT nodes (whose shared
+ * host /proc readings permanently dominate the slot) whenever at least one
+ * non-NAT server is online. Falls back to all online nodes if every online
+ * machine is behind NAT.
+ */
+export function pickBusiest(nodes: readonly Node[]): { node: Node | null; skippedNat: boolean } {
+  const online = nodes.filter((n) => n.online && n.metrics)
+  const nonNat = online.filter((n) => !n.nat)
+  const skippedNat = nonNat.length > 0 && nonNat.length < online.length
+  const pool = nonNat.length > 0 ? nonNat : online
+  const node = pool.reduce<Node | null>(
+    (top, n) => (!top || n.metrics!.cpu > top.metrics!.cpu ? n : top),
+    null,
+  )
+  return { node, skippedNat }
 }

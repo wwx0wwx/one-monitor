@@ -21,16 +21,17 @@ export function Meter({ label, pct, foot, empty = "—" }: Props) {
   // than reporting 0%. What replaces the percentage depends on the reason:
   // unknown for a node with no metrics, ∞ for a plan with no limit.
   const filled = pct === null ? 0 : Math.min(100, Math.max(0, pct))
+  const text = pct === null ? null : `${filled < 10 ? filled.toFixed(1) : filled.toFixed(0)}%`
   return (
     // role="meter": the colour of the bar carries the state visually, and the
-    // percentage beside it is plain text; the role plus these values let a
-    // screen reader announce 「内存 42%」 as a measurement rather than loose
-    // numbers. No valuenow when there is no ceiling -- ∞ and unknown are not
-    // points on the 0-100 scale the bar draws.
+    // percentage beside it is plain text; rounding aria-valuenow and setting
+    // aria-valuetext prevents unformatted 17-digit floats from leaking into an
+    // ancestor button's accessible name.
     <div
       role="meter"
       aria-label={typeof label === "string" ? label : undefined}
-      aria-valuenow={pct === null ? undefined : filled}
+      aria-valuenow={pct === null ? undefined : Math.round(filled)}
+      aria-valuetext={text ?? undefined}
       aria-valuemin={0}
       aria-valuemax={100}
       className="min-w-0"
@@ -38,7 +39,7 @@ export function Meter({ label, pct, foot, empty = "—" }: Props) {
       <div className="flex items-baseline justify-between gap-2">
         <span className="truncate text-xs text-muted-foreground">{label}</span>
         <span className="tnum text-xs font-medium">
-          {pct === null ? empty : `${filled < 10 ? filled.toFixed(1) : filled.toFixed(0)}%`}
+          {text ?? empty}
         </span>
       </div>
       <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-muted">

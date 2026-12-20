@@ -4,6 +4,7 @@ import { Card } from "@/components/ui/card"
 import { deployed } from "@/components/NodeCard"
 import { speedSeriesFor, type Node } from "@/lib/api"
 import { bytes, rate } from "@/lib/format"
+import { pickBusiest } from "@/lib/view"
 import { cn } from "@/lib/utils"
 
 function Tile({ icon: Icon, label, title, children }: {
@@ -80,12 +81,9 @@ export function Summary({ offset, nodes, offlineOnly = false, onToggleOffline, o
   const never = nodes.length - online.length - offline
   const sum = (pick: (n: Node) => number) => nodes.reduce((total, n) => total + pick(n), 0)
 
-  // The busiest node rather than the average: one machine at 95% is what matters,
-  // and a fleet of idle ones would average it away.
-  const busiest = online.reduce<Node | null>(
-    (top, n) => (n.metrics && (!top || n.metrics.cpu > top.metrics!.cpu) ? n : top),
-    null,
-  )
+  // The busiest node rather than the average: skips NAT nodes whose shared
+  // host CPU readings dominate the slot, falling back if every online node is NAT.
+  const { node: busiest, skippedNat } = pickBusiest(nodes)
   const cpu = busiest?.metrics?.cpu ?? 0
   // Computed for the currently visible `nodes` slice so group filters reflect
   // only the filtered servers' live throughput and sparkline.
@@ -127,7 +125,11 @@ export function Summary({ offset, nodes, offlineOnly = false, onToggleOffline, o
         </div>
       </Tile>
 
-      <Tile icon={Activity} label="最忙服务器 · 按 CPU" title="按当前 CPU 占用最高的在线服务器选出">
+      <Tile
+        icon={Activity}
+        label="最忙服务器 · 按 CPU"
+        title={skippedNat ? "按当前 CPU 占用最高的在线服务器选出（已跳过 NAT 机器）" : "按当前 CPU 占用最高的在线服务器选出"}
+      >
         <div className="tnum mt-1 text-xl font-semibold">{busiest ? `${cpu.toFixed(1)}%` : "—"}</div>
         {busiest && onOpenNode ? (
           <button

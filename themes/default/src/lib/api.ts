@@ -30,6 +30,8 @@ export type Node = {
   sort: number
   public: boolean
   online: boolean
+  /** True when the agent's reported interface address is private/NAT. */
+  nat?: boolean
   /** ISO 3166-1 alpha-2, or empty when the hub could not locate the address. */
   country: string
   /** Semicolon-separated badges the operator files the server under. */
