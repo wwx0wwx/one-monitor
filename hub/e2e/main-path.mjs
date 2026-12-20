@@ -105,8 +105,11 @@ try {
   })
   // The agent stream and the live stream both ride the same upgrade.
   proxy.on("upgrade", (req, socket, head) => {
+    socket.on("error", () => {})
     const upstream = http.request({ ...forward, path: req.url, method: req.method, headers: req.headers })
+    upstream.on("error", () => socket.destroy())
     upstream.on("upgrade", (ur, usock) => {
+      usock.on("error", () => {})
       const head2 = [
         `HTTP/1.1 101 Switching Protocols`,
         ...Object.entries(ur.headers).map(([k, v]) => `${k}: ${v}`),
@@ -155,15 +158,20 @@ try {
   if (source) {
     await page.evaluate(async (theme) => {
       const res = await fetch("/api/settings", {method:"PUT", headers:{"Content-Type":"application/json"},
-        body: JSON.stringify({theme, site_name:"我的全球服务器资产监控中心体验版",
-          bg_enabled:"on", bg_desktop:location.origin + "/favicon.svg", fx_api:"off", flags_cdn:"off"})})
+        body: JSON.stringify({theme, site_name:"我的全球服务器资产监控中心体验版"})})
       if (!res.ok) throw Error("theme selection failed")
+      if (theme === "komari-likely") {
+        const cfgRes = await fetch("/api/themes/komari-likely/config", {method:"PUT", headers:{"Content-Type":"application/json"},
+          body: JSON.stringify({bg_enabled:"on", bg_desktop:location.origin + "/favicon.svg", fx_api:"off", flags_cdn:"off"})})
+        if (!cfgRes.ok) throw Error("komari-likely config save failed")
+      }
     }, source)
     await page.goto(ORIGIN + "/?visitor=1", {waitUntil:"networkidle"})
     await page.setViewportSize({ width: 375, height: 812 })
     check("visitor preview omits the active admin session", (await page.innerText("body")).includes("访客预览") && await page.locator("header").getByText("登录").isVisible())
     check("long site name fits 375px", await page.evaluate(() => document.documentElement.scrollWidth <= 375))
-    if (source === "default") check("default theme renders the configured background", await page.locator("picture img").count() === 1)
+    if (source === "default") check("default theme stays monochrome without background overlay", await page.locator("picture img").count() === 0)
+    if (source === "komari-likely") check("komari-likely loads background from /api/themes/komari-likely/config", await page.locator('img[src$="/favicon.svg"]').count() === 1)
     await page.goto(ORIGIN + "/admin/nodes", {waitUntil:"networkidle"})
   }
 
@@ -243,11 +251,9 @@ try {
     // The public API omits these fields when billing is hidden. A cached FX
     // table used to crash detail during render even with no external network.
     const hidden = { ...common, billing_hidden: true }
-    for (const key of ["currency", "price", "billing_cycle", "expires_at"]) delete hidden[key]
+    for (const key of ["currency", "price", "billing_cycle", "expires_at", "expires_in"]) delete hidden[key]
     await guest.route("**/api/nodes", route => route.fulfill({json: {admin: false, nodes: [hidden]}}))
-    const me = await guest.evaluate(async () => (await fetch("/api/me", {credentials: "omit"})).json())
-    me.theme.fx_api = "on"
-    await guest.route("**/api/me", route => route.fulfill({json: me}))
+    await guest.route("**/api/themes/komari-likely/config", route => route.fulfill({json: {fx_api: "on", flags_cdn: "off"}}))
     await guest.evaluate(() => localStorage.setItem("fx", JSON.stringify({
       fetchedAt: Date.now(), date: "2026-01-01", usd: { cny: 7, usd: 1 },
     })))

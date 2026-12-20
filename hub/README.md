@@ -85,7 +85,7 @@ agent 装在节点的 `/opt/monitor/monitor-agent`，token 写在 0600 的 `/opt
 （以 [Releases](https://github.com/wwx0wwx/one-monitor/releases) 里 `theme-komari-likely-v*` 的最新 tag 为准）：
 
 ```text
-https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.3.3/theme.tar.gz
+https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.3.4/theme.tar.gz
 ```
 
 命令行安装需要 Bash、curl 和 jq。请在可信终端运行，将域名换成自己的 HTTPS 站点。登录与上传前确认使用同一会话。开启两步验证时还需提供动态码。
@@ -103,7 +103,7 @@ read -rp "动态码（未启用请回车） " code
 printf '%s' "$password" | jq -Rs --arg code "$code" '{password:., code:$code}' |
   curl -fsS -c cj -H 'Content-Type: application/json' --data-binary @- "$site/api/auth/login" >/dev/null
 curl -fSL -o theme.tar.gz \
-  https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.3.3/theme.tar.gz
+  https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.3.4/theme.tar.gz
 size=$(stat -c%s theme.tar.gz)
 ticket=$(printf '%s' "$password" | jq -Rs '{current_password:.,scope:"theme"}' |
   curl -fsS -b cj -H 'Content-Type: application/json' --data-binary @- "$site/api/auth/confirm" | jq -er .ticket)
@@ -116,7 +116,7 @@ curl -fsS -b cj -X PUT -H 'Content-Type: application/json' \
 
 单次请求上限 8 MiB，主题包上限 32 MiB。上例适用于单片上传。多片上传请使用后台或参考 `web-admin/src/lib/api.ts`，每次传输使用唯一的 32 位十六进制 `X-Upload-Id`，各片沿用相同编号、登录会话与总长度，偏移量逐片递增。浏览器支持时还会校验各片的 `X-Chunk-SHA256`。确认票据有效期五分钟，限当前会话和指定操作。
 
-两套官方主题均支持后台「主题」页的背景图。komari-likely 额外提供「访客显示设置」，可在状态页右上角调整透明度、模糊等效果。本机深浅色只影响当前浏览器。后台「设置」的公开账单开关决定访客能否读取账单字段。可从主题页打开「访客预览」检查公开结果。
+默认主题为纯黑白极简设计。`komari-likely` 在状态页右上角提供「访客显示设置」抽屉（含背景图、透明度、模糊度、外部请求等，存放在标准 `GET/PUT /api/themes/komari-likely/config`）。任何遵循上游 Monitor 规范、在 `theme.json` 中声明了 `config` 数组的第三方主题，均会在后台「主题」卡片上自动出现「配置」按钮。本机深浅色只影响当前浏览器；后台「设置」的公开账单开关决定访客能否读取账单字段。可从主题页打开「访客预览」检查公开结果。
 每个键的含义与默认值见主题自己的 README（如 [komari-likely](../themes/komari-likely/README.md)）。
 
 **主题是代码，不是数据**：它的 HTML/JS 与后台同源运行，能读取管理会话、调用全部管理 API，
@@ -128,7 +128,7 @@ curl -fsS -b cj -X PUT -H 'Content-Type: application/json' \
 
 ```bash
 docker run -d --name monitor -p 127.0.0.1:28080:28080 -v monitor-data:/data \
-  ghcr.io/wwx0wwx/one-monitor:1.7.3
+  ghcr.io/wwx0wwx/one-monitor:1.8.0
 ```
 
 数据在卷 `monitor-data` 的 `/data`（数据库 + 主题目录）；初始密码在容器里：`docker exec monitor cat /data/initial-password`（首次登录后自删）。
@@ -140,10 +140,10 @@ docker run -d --name monitor -p 127.0.0.1:28080:28080 -v monitor-data:/data \
 
 ## 升级
 
-请先阅读[升级清单与运维](../docs/v1.7.3.md)并按下文导出备份。重新下载安装器并运行，省略的端口与 `--site` 会沿用旧值。校验失败不替换程序。新服务启动或本机 HTTP 检查失败时，脚本尝试恢复原程序及服务文件，数据库不会自动回退。
+请先阅读[升级清单与运维](../docs/v1.8.0.md)并按下文导出备份。重新下载安装器并运行，省略的端口与 `--site` 会沿用旧值。校验失败不替换程序。新服务启动或本机 HTTP 检查失败时，脚本尝试恢复原程序及服务文件，数据库不会自动回退。
 
 ```bash
-sudo sh install-hub.sh --version v1.7.3 --yes    # 平时省略 --version，装脚本内置的最新 hub tag
+sudo sh install-hub.sh --version v1.8.0 --yes    # 平时省略 --version，装脚本内置的最新 hub tag
 ```
 
 主题升级可在后台「主题」点击检查更新，核对当前版本和目标版本，确认升级或降级。也可重新上传受信任的包。两者均无需重启 hub。
@@ -253,7 +253,7 @@ ingress:
 
 - **添加节点被 403 拒绝**：正常部署不需要 `--site`——配好反代、用 https 域名进面板就自动对了。仍被拒按序检查：浏览器地址是不是 https 域名（IP 直连不行）→ 反代是否透传 Host 与 `X-Forwarded-Proto` → hub 启动参数 `--site` 是否被误设（必须是 `https://域名`，不能是 IP、不能带路径，配错时启动日志有警告）。
 - **端口**：默认 28080，且只听本机回环。换端口用 `--port`，升级不会冲掉。
-- **主题图片必须 https**：背景图与 Logo 的链接必须以 `https://` 开头（http 图在 https 页面会被浏览器拦掉，保存时 hub 也会拒绝）。
+- **主题图片必须 https**：`komari-likely` 的背景图与 Logo 链接必须以 `https://` 开头（http 图在 https 页面会被浏览器按混合内容拦截，主题保存时会拒绝）。
 - **初始密码**只在数据库首次创建时写一次（`data/initial-password`，0600，首次登录即删），改密入口在后台「安全」。
 - **延迟探测**：首启不预置任何任务（v1.6.2 起不再默认建浙江运营商探测），在后台「延迟」里按需添加；「设置」里的「新添加的服务器自动加入全部延迟检测任务」默认关。
 
