@@ -111,6 +111,14 @@ async function fetchWithTimeout(path: string, init?: RequestInit): Promise<Respo
   }
 }
 
+function readRevision(res: Response): string | null {
+  const rev = res.headers.get("x-theme-config-revision")?.trim()
+  if (rev) return rev
+  const etag = res.headers.get("etag")?.trim()
+  if (!etag) return null
+  return etag.replace(/^W\//, "").trim().replace(/^"|"$/g, "") || null
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetchWithTimeout(`/api${path}`, {
     ...init,
@@ -121,6 +129,16 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   // as no error to every caller that checks for one.
   if (!res.ok) throw new ApiError(res.status, (await res.text()) || res.statusText || `HTTP ${res.status}`)
   return res.status === 204 ? (undefined as T) : res.json()
+}
+
+export async function apiWithRev<T>(path: string, init?: RequestInit): Promise<{ data: T; rev: string | null }> {
+  const res = await fetchWithTimeout(`/api${path}`, {
+    ...init,
+    headers: init?.body ? { "content-type": "application/json", ...init?.headers } : init?.headers,
+  })
+  if (!res.ok) throw new ApiError(res.status, (await res.text()) || res.statusText || `HTTP ${res.status}`)
+  const data = res.status === 204 ? (undefined as T) : await res.json()
+  return { data, rev: readRevision(res) }
 }
 
 /**

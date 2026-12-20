@@ -9,7 +9,7 @@ import { IpCapsule } from "@/components/IpCapsule"
 import { BackgroundLayer, ThemeSettingsButton } from "@/components/ThemeSettings"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
-import { api, preview, useNodes, type Node } from "@/lib/api"
+import { api, ApiError, apiWithRev, preview, useNodes, type Node } from "@/lib/api"
 import { CONTINENT_ORDER, continentOf, type ContinentKey } from "@/lib/continents"
 import { DisplayContext, parseThemeSettings, themeConfigOverrides } from "@/lib/display"
 import {
@@ -132,12 +132,25 @@ function useTheme() {
 
 function setTitle(value: string) { document.title = value }
 
+// When the theme config request fails (e.g. transient 502), keep the page
+// readable while failing closed on third-party requests so a site that turned
+// off external flags/FX never leaks traffic during an error.
+const FAIL_CLOSED_CONFIG: Record<string, unknown> = { flags_cdn: "off", fx_api: "off" }
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v)
+}
+
 export default function App() {
   const [dark, toggleTheme] = useTheme()
   const [me, setMe] = useState<Me | null>(null)
   const [meError, setMeError] = useState("")
   const [themeConfig, setThemeConfig] = useState<Record<string, unknown>>({})
+  const [configState, setConfigState] = useState<"loading" | "ready" | "error">("loading")
+  const [configError, setConfigError] = useState("")
   const themeConfigRef = useRef<Record<string, unknown>>({})
+  const themeRevRef = useRef<string | null>(null)
+  const configReadyRef = useRef(false)
   const { nodes, error, closed, identity } = useNodes()
   const [open, go, missing] = useNodeRoute()
   const [search, setSearch] = useState("")
@@ -160,25 +173,67 @@ export default function App() {
     }
   }
 
+  const applyLoadedConfig = useCallback((raw: unknown, rev: string | null) => {
+    if (!isPlainObject(raw)) {
+      configReadyRef.current = false
+      themeRevRef.current = null
+      setThemeConfig(FAIL_CLOSED_CONFIG)
+      setConfigState("error")
+      setConfigError("服务器返回的主题配置格式无效")
+      return false
+    }
+    themeConfigRef.current = raw
+    themeRevRef.current = rev
+    configReadyRef.current = true
+    setThemeConfig(raw)
+    setConfigState("ready")
+    setConfigError("")
+    return true
+  }, [])
+
+  const markConfigError = useCallback((message: string) => {
+    configReadyRef.current = false
+    themeRevRef.current = null
+    setThemeConfig(FAIL_CLOSED_CONFIG)
+    setConfigState("error")
+    setConfigError(message || "主题配置加载失败")
+  }, [])
+
+  const reloadConfig = useCallback(async (): Promise<boolean> => {
+    try {
+      const { data, rev } = await apiWithRev<Record<string, unknown>>("/themes/komari-likely/config")
+      return applyLoadedConfig(data, rev)
+    } catch (e) {
+      markConfigError(e instanceof Error ? e.message : "主题配置加载失败")
+      return false
+    }
+  }, [applyLoadedConfig, markConfigError])
+
   const loadMe = useCallback(() => {
     // `|| "..."` because an empty message reads as no error: api() falls back to
     // res.statusText, which HTTP/2 and HTTP/3 removed, so a bodiless 502 from a
     // proxy arrives as "". The check below would then take the loading branch and
     // the retry button would never render.
-    return Promise.all([
+    return Promise.allSettled([
       api<Me>("/me"),
-      api<Record<string, unknown>>("/themes/komari-likely/config").catch(() => ({})),
-    ])
-      .then(([next, cfg]) => {
-        const clean: Record<string, unknown> =
-          cfg && typeof cfg === "object" && !Array.isArray(cfg) ? (cfg as Record<string, unknown>) : {}
-        themeConfigRef.current = clean
-        setThemeConfig(clean)
-        setMe(next)
-        setMeError("")
-      })
-      .catch((e: Error) => setMeError(e.message || "网络错误"))
-  }, [])
+      apiWithRev<Record<string, unknown>>("/themes/komari-likely/config"),
+    ]).then(([meRes, cfgRes]) => {
+      if (meRes.status === "rejected") {
+        setMeError(meRes.reason instanceof Error ? meRes.reason.message || "网络错误" : "网络错误")
+        return
+      }
+      const next = meRes.value
+      setMe(next)
+      setMeError("")
+      // Closed site redirecting to /admin/: a 401 on theme config is expected.
+      if (!next.public_page && !next.authed) return
+      if (cfgRes.status === "fulfilled") {
+        applyLoadedConfig(cfgRes.value.data, cfgRes.value.rev)
+      } else {
+        markConfigError(cfgRes.reason instanceof Error ? cfgRes.reason.message : "主题配置加载失败")
+      }
+    })
+  }, [applyLoadedConfig, markConfigError])
 
   useEffect(() => {
     loadMe()
@@ -235,31 +290,50 @@ export default function App() {
   // cannot wedge every later one behind it; the caller's promise keeps the
   // rejection so the panel can still show it.
   const saveQueue = useRef(Promise.resolve())
+  const putConfig = useCallback(
+    async (next: Record<string, unknown>) => {
+      if (!configReadyRef.current) {
+        throw new Error("当前配置未成功加载，已暂停保存以免覆盖原有设置，请先重新读取配置")
+      }
+      const headers = themeRevRef.current ? { "X-Theme-Config-Revision": themeRevRef.current } : undefined
+      try {
+        const { rev } = await apiWithRev<void>("/themes/komari-likely/config", {
+          method: "PUT",
+          headers,
+          body: JSON.stringify(next),
+        })
+        themeConfigRef.current = next
+        if (rev) themeRevRef.current = rev
+        setThemeConfig(next)
+      } catch (e) {
+        if (e instanceof ApiError && (e.status === 409 || e.status === 412)) {
+          const ok = await reloadConfig()
+          throw new Error(
+            ok
+              ? "主题设置已在其他页面更新，已为你重新加载最新设置，请核对后再修改"
+              : "主题设置已在其他页面更新，且重新加载失败，请稍后重试",
+          )
+        }
+        throw e
+      }
+    },
+    [reloadConfig],
+  )
   const saveSettings = useCallback(
     (patch: Record<string, string>) => {
-      const doSave = () => {
-        const next = themeConfigOverrides(themeConfigRef.current, patch)
-        return api("/themes/komari-likely/config", { method: "PUT", body: JSON.stringify(next) }).then(() => {
-          themeConfigRef.current = next
-          setThemeConfig(next)
-        })
-      }
+      const doSave = () => putConfig(themeConfigOverrides(themeConfigRef.current, patch))
       const p = saveQueue.current.then(doSave)
       saveQueue.current = p.catch(() => {})
       return p
     },
-    [],
+    [putConfig],
   )
   const resetSettings = useCallback(() => {
-    const doReset = () =>
-      api("/themes/komari-likely/config", { method: "PUT", body: "{}" }).then(() => {
-        themeConfigRef.current = {}
-        setThemeConfig({})
-      })
+    const doReset = () => putConfig({})
     const p = saveQueue.current.then(doReset)
     saveQueue.current = p.catch(() => {})
     return p
-  }, [])
+  }, [putConfig])
 
   // What is alive above what is not -- komari's order -- then the order the
   // operator set in the panel.
@@ -442,7 +516,16 @@ export default function App() {
                 <span>{me.authed ? "后台" : "登录"}</span>
               </a>
             </Button>
-            {me.authed && <ThemeSettingsButton settings={ts} onSave={saveSettings} onReset={resetSettings} />}
+            {me.authed && (
+              <ThemeSettingsButton
+                settings={ts}
+                configState={configState}
+                configError={configError}
+                onReloadConfig={reloadConfig}
+                onSave={saveSettings}
+                onReset={resetSettings}
+              />
+            )}
             <Button
               variant="ghost"
               size="icon"
@@ -458,6 +541,21 @@ export default function App() {
       </header>
 
       <main className="mx-auto max-w-[var(--content-w,1400px)] space-y-5 px-4 py-4 sm:px-6">
+        {me.authed && configState === "error" && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
+          >
+            <span>主题配置加载失败（{configError}），当前按安全默认值显示并已暂停保存，避免覆盖原设置。</span>
+            <button
+              type="button"
+              onClick={() => void reloadConfig()}
+              className="shrink-0 font-medium underline underline-offset-2 hover:opacity-80"
+            >
+              重新加载配置
+            </button>
+          </div>
+        )}
         {error && <p className="text-sm text-destructive">{error}</p>}
 
         {missing ? (

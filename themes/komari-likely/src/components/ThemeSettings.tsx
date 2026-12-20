@@ -192,17 +192,23 @@ function Section({ title, children }: { title: string; children: React.ReactNode
  *  background and the display toggles, all of it saved to the hub so every
  *  visitor sees the same picture. Every control applies as it is moved; what
  *  the hub refuses shows as a line of red rather than a silent nothing. */
-export function ThemeSettingsButton({ settings, onSave, onReset }: {
+export function ThemeSettingsButton({ settings, configState, configError, onReloadConfig, onSave, onReset }: {
   settings: ThemeSettings
+  configState: "loading" | "ready" | "error"
+  configError?: string
+  onReloadConfig: () => Promise<boolean>
   onSave: (patch: Record<string, string>) => Promise<void>
   onReset: () => Promise<void>
 }) {
   const [open, setOpen] = useState(() => new URLSearchParams(location.search).get("appearance") === "1")
   const [error, setError] = useState("")
+  const [reloading, setReloading] = useState(false)
   // Between the press on 「恢复默认」 and the one that means it.
   const [confirming, setConfirming] = useState(false)
+  const canEdit = configState === "ready"
   const dismiss = () => { setOpen(false); setConfirming(false) }
   const save = (patch: Record<string, string>) => {
+    if (!canEdit) return Promise.resolve()
     const invalid = validateThemePatch(patch)
     if (invalid) {
       setError(invalid)
@@ -211,8 +217,15 @@ export function ThemeSettingsButton({ settings, onSave, onReset }: {
     return onSave(patch).then(() => setError(""), (e: Error) => setError(e.message || "保存失败"))
   }
   const restore = () => {
+    if (!canEdit) return
     setConfirming(false)
     onReset().then(() => setError(""), (e: Error) => setError(e.message || "保存失败"))
+  }
+  const retryLoad = () => {
+    setReloading(true)
+    void onReloadConfig()
+      .then((ok) => { if (ok) setError("") })
+      .finally(() => setReloading(false))
   }
 
   // Esc closes the panel no matter where focus sits: the panel is often opened
@@ -239,13 +252,16 @@ export function ThemeSettingsButton({ settings, onSave, onReset }: {
         variant="ghost"
         size="icon"
         onClick={() => setOpen((o) => !o)}
-        title="访客显示设置"
+        title={configState === "error" ? "访客显示设置（配置加载失败，已暂停保存）" : "访客显示设置"}
         aria-label="访客显示设置"
         aria-expanded={open}
         aria-haspopup="dialog"
-        className="max-sm:size-11"
+        className="relative max-sm:size-11"
       >
         <Settings2 />
+        {configState === "error" && (
+          <span className="absolute top-1.5 right-1.5 size-2 rounded-full bg-red-600" aria-hidden />
+        )}
       </Button>
       {open && (
         <>
@@ -269,6 +285,24 @@ export function ThemeSettingsButton({ settings, onSave, onReset }: {
               </p>
             </div>
 
+            {configState === "error" && (
+              <div
+                role="alert"
+                className="space-y-2 rounded-md border border-red-500/40 bg-red-500/10 p-2 text-xs text-red-700 dark:text-red-300"
+              >
+                <p>无法读取当前配置（{configError || "网络错误"}）。为避免覆盖原有设置，已暂停修改。</p>
+                <button
+                  type="button"
+                  disabled={reloading}
+                  onClick={retryLoad}
+                  className="font-medium underline underline-offset-2 hover:opacity-80 disabled:opacity-50"
+                >
+                  {reloading ? "正在重新加载…" : "重新加载配置"}
+                </button>
+              </div>
+            )}
+
+            <fieldset disabled={!canEdit} className={cn("space-y-3", !canEdit && "opacity-50")}>
             <Section title="背景图">
               <Toggle
                 label="启用背景图"
@@ -433,7 +467,6 @@ export function ThemeSettingsButton({ settings, onSave, onReset }: {
               />
             </Section>
 
-            {error && <p role="alert" className="text-xs text-red-600">{error}</p>}
             {confirming ? (
               /* One press used to put every setting back at once, background
                  links included, with nothing to undo it by. */
@@ -457,6 +490,8 @@ export function ThemeSettingsButton({ settings, onSave, onReset }: {
                 恢复默认
               </button>
             )}
+            </fieldset>
+            {error && <p role="alert" className="text-xs text-red-600">{error}</p>}
           </div>
         </>
       )}
