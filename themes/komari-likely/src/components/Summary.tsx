@@ -85,10 +85,13 @@ function Spark({ series }: { series: { values: number[]; className: string }[] }
   )
 }
 
-export function Summary({ offset, nodes, showCost, showBusiest = true }: {
+export function Summary({ offset, nodes, showCost, showBusiest = true, offlineOnly = false, onToggleOffline, onOpenNode }: {
   offset?: string; nodes: Node[]
   showCost?: boolean
   showBusiest?: boolean
+  offlineOnly?: boolean
+  onToggleOffline?: () => void
+  onOpenNode?: (id: number) => void
 }) {
   const online = nodes.filter((n) => n.online)
   // A machine that has never reported is not down -- it was never up. Counted
@@ -139,7 +142,31 @@ export function Summary({ offset, nodes, showCost, showBusiest = true }: {
           {online.length} / {nodes.length}
         </div>
         <div className="mt-auto pt-1 text-xs text-muted-foreground">
-          {[offline > 0 ? `${offline} 个离线` : "", never > 0 ? `${never} 个未接入` : ""].filter(Boolean).join("、") || (nodes.length ? "全部在线" : "尚无节点")}
+          {offline > 0 || never > 0 ? (
+            <>
+              {offline > 0 && (
+                onToggleOffline ? (
+                  <button
+                    type="button"
+                    onClick={onToggleOffline}
+                    title={offlineOnly ? "点击取消仅看离线" : "点击仅看离线服务器"}
+                    className={cn(
+                      "cursor-pointer text-red-700 hover:underline dark:text-red-400",
+                      offlineOnly && "font-medium underline",
+                    )}
+                  >
+                    {offline} 个离线
+                  </button>
+                ) : (
+                  <span>{offline} 个离线</span>
+                )
+              )}
+              {offline > 0 && never > 0 && "、"}
+              {never > 0 && <span>{never} 个未接入</span>}
+            </>
+          ) : (
+            nodes.length ? "全部在线" : "尚无节点"
+          )}
         </div>
       </Tile>
 
@@ -162,9 +189,23 @@ export function Summary({ offset, nodes, showCost, showBusiest = true }: {
           ) : (
             <div className="mt-1 text-xs text-muted-foreground">无在线服务器</div>
           )}
-          <div className={cn("mt-auto truncate pt-1 text-xs", cpu >= 85 ? "font-medium text-foreground" : "text-muted-foreground")}>
-            {busiest?.name ?? "—"}
-          </div>
+          {busiest && onOpenNode ? (
+            <button
+              type="button"
+              onClick={() => onOpenNode(busiest.id)}
+              title={`查看「${busiest.name}」详情`}
+              className={cn(
+                "mt-auto block max-w-full cursor-pointer truncate pt-1 text-left text-xs hover:underline",
+                cpu >= 85 ? "font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {busiest.name}
+            </button>
+          ) : (
+            <div className={cn("mt-auto truncate pt-1 text-xs", cpu >= 85 ? "font-medium text-foreground" : "text-muted-foreground")}>
+              {busiest?.name ?? "—"}
+            </div>
+          )}
         </Tile>
       )}
 

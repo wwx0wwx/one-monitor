@@ -1,3 +1,4 @@
+import { memo } from "react"
 import { Badge } from "@/components/ui/badge"
 import { Card } from "@/components/ui/card"
 import { Flag } from "@/components/Flag"
@@ -143,32 +144,65 @@ export type CardShow = { swap: boolean; speed: boolean; billing: boolean }
 
 const SHOW_ALL: CardShow = { swap: true, speed: true, billing: true }
 
-export function NodeCard({ node, onOpen, show = SHOW_ALL, authed = false }: {
+type NodeCardProps = {
   node: Node
-  onOpen: () => void
+  onOpen: (id: number) => void
   show?: CardShow
   authed?: boolean
-}) {
+}
+
+function sameNodeCard(a: NodeCardProps, b: NodeCardProps): boolean {
+  if (a.authed !== b.authed || a.onOpen !== b.onOpen) return false
+  if (a.show?.swap !== b.show?.swap || a.show?.speed !== b.show?.speed || a.show?.billing !== b.show?.billing) return false
+  const na = a.node
+  const nb = b.node
+  if (na === nb) return true
+  if (
+    na.id !== nb.id || na.name !== nb.name || na.online !== nb.online || na.last_seen !== nb.last_seen ||
+    na.country !== nb.country || na.tag !== nb.tag || na.os !== nb.os ||
+    na.cpu_cores !== nb.cpu_cores || na.mem_total !== nb.mem_total || na.swap_total !== nb.swap_total || na.disk_total !== nb.disk_total ||
+    na.month_rx !== nb.month_rx || na.month_tx !== nb.month_tx || na.traffic_limit !== nb.traffic_limit || na.traffic_mode !== nb.traffic_mode ||
+    na.price !== nb.price || na.currency !== nb.currency || na.billing_cycle !== nb.billing_cycle || na.expires_at !== nb.expires_at ||
+    na.billing_hidden !== nb.billing_hidden
+  ) return false
+  const ma = na.metrics
+  const mb = nb.metrics
+  if (ma === mb) return true
+  if (!ma || !mb) return false
+  return (
+    ma.cpu === mb.cpu && ma.uptime === mb.uptime &&
+    ma.mem_used === mb.mem_used && ma.mem_total === mb.mem_total &&
+    ma.swap_used === mb.swap_used && ma.disk_used === mb.disk_used && ma.disk_total === mb.disk_total &&
+    ma.net_rx === mb.net_rx && ma.net_tx === mb.net_tx &&
+    ma.load[0] === mb.load[0] && ma.load[1] === mb.load[1] && ma.load[2] === mb.load[2]
+  )
+}
+
+function NodeCardImpl({ node, onOpen, show = SHOW_ALL, authed = false }: NodeCardProps) {
   const m = node.metrics
+  const offline = !node.online && deployed(node)
 
   return (
     <Card
-      onClick={onOpen}
+      onClick={() => onOpen(node.id)}
       // min-w-0: a grid item sizes to its content unless told otherwise, and the
       // name and badges inside do not wrap, so on a phone the card would grow
       // past its column and scroll the page sideways. The truncate inside only
       // takes effect once the card is allowed to be narrower.
-      className="h-full min-w-0 cursor-pointer gap-0 p-4 transition-all duration-200 hover:scale-[1.02] hover:shadow-lg"
+      className={cn(
+        "card-auto-vis h-full min-w-0 cursor-pointer gap-0 p-4 transition-all duration-200 hover:-translate-y-0.5 hover:border-foreground/20 hover:shadow-md",
+        offline && "opacity-75 hover:opacity-100",
+      )}
       role="button"
       tabIndex={0}
-      onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen())}
+      onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen(node.id))}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex min-w-0 items-center gap-1.5">
             <Flag country={node.country} />
             <OsIcon os={node.os} />
-            <h3 className="truncate font-medium">{node.name}</h3>
+            <h3 className="truncate font-medium" title={node.name}>{node.name}</h3>
           </div>
           {/* Where the OS line was: the operator's own badges carry the line,
               held mid-way between the name and the numbers. The version and
@@ -269,3 +303,5 @@ export function NodeCard({ node, onOpen, show = SHOW_ALL, authed = false }: {
     </Card>
   )
 }
+
+export const NodeCard = memo(NodeCardImpl, sameNodeCard)

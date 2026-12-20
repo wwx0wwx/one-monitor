@@ -1,7 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
-import { Moon, Sun, Wrench } from "lucide-react"
+import { LayoutGrid, List, Moon, Search, Sun, Wrench, X } from "lucide-react"
 
 import { NodeCard } from "@/components/NodeCard"
+import { NodeTable } from "@/components/NodeTable"
 import { Summary } from "@/components/Summary"
 import { RegionPicker, UNKNOWN_REGION } from "@/components/RegionPicker"
 import { IpCapsule } from "@/components/IpCapsule"
@@ -11,7 +12,16 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { api, preview, useNodes, type Node } from "@/lib/api"
 import { CONTINENT_ORDER, continentOf, type ContinentKey } from "@/lib/continents"
 import { DisplayContext, parseThemeSettings } from "@/lib/display"
-import { appliedFilter } from "@/lib/filter"
+import {
+  appliedFilter,
+  defaultViewMode,
+  isOfflineNode,
+  matchesSearch,
+  sortNodes,
+  VIEW_MODE_KEY,
+  type SortKey,
+  type ViewMode,
+} from "@/lib/filter"
 import { daysUntil } from "@/lib/format"
 import { chosenDark, THEME_CHOICE } from "@/lib/theme"
 
@@ -50,22 +60,20 @@ function useNodeRoute() {
     addEventListener("popstate", sync)
     return () => removeEventListener("popstate", sync)
   }, [])
-  return [
-    route.id,
-    (next: number | null) => {
-      // The query rides along, so a filtered list that opens a node returns to
-      // itself rather than to every machine again.
-      if (next === null && history.state?.fromList) {
-        history.back()
-        return
-      }
-      if (next === null) history.replaceState({}, "", "/" + location.search)
-      else history.pushState({ fromList: route.id === null && !route.missing }, "", "/node/" + next + location.search)
-      setRoute({ id: next, missing: false })
-      scrollTo(0, 0)
-    },
-    route.missing,
-  ] as const
+  const navigate = useCallback((next: number | null) => {
+    // The query rides along, so a filtered list that opens a node returns to
+    // itself rather than to every machine again.
+    if (next === null && history.state?.fromList) {
+      history.back()
+      return
+    }
+    const cur = read()
+    if (next === null) history.replaceState({}, "", "/" + location.search)
+    else history.pushState({ fromList: cur.id === null && !cur.missing }, "", "/node/" + next + location.search)
+    setRoute({ id: next, missing: false })
+    scrollTo(0, 0)
+  }, [])
+  return [route.id, navigate, route.missing] as const
 }
 
 function useTheme() {
@@ -131,6 +139,25 @@ export default function App() {
   const [meError, setMeError] = useState("")
   const { nodes, error, closed, identity } = useNodes()
   const [open, go, missing] = useNodeRoute()
+  const [search, setSearch] = useState("")
+  const [offlineOnly, setOfflineOnly] = useState(false)
+  const [sortBy, setSortBy] = useState<SortKey>("default")
+  const [savedView, setSavedView] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(VIEW_MODE_KEY)
+    } catch {
+      return null
+    }
+  })
+
+  const setViewMode = (mode: ViewMode) => {
+    setSavedView(mode)
+    try {
+      localStorage.setItem(VIEW_MODE_KEY, mode)
+    } catch {
+      // Private/read-only storage: keep selection for this tab.
+    }
+  }
 
   const loadMe = useCallback(() => {
     // `|| "..."` because an empty message reads as no error: api() falls back to
@@ -344,11 +371,28 @@ export default function App() {
     ? (group === "soon" ? expiring : expired).includes(n)
     : kind === "group" ? n.group === group : kind === "country" ? n.country === group : matchesRegion(n, group)
   const shown = group ? sorted.filter(inGroup) : sorted
+  const offlineInShown = shown.filter(isOfflineNode).length
+  const displayed = sortNodes(
+    shown.filter((n) => (!offlineOnly || isOfflineNode(n)) && matchesSearch(n, search)),
+    sortBy,
+  )
+  const viewMode = defaultViewMode(savedView, sorted.length)
+  const exitPreviewUrl = (() => {
+    if (!preview) return "/"
+    const url = new URL(location.href)
+    url.searchParams.delete("visitor")
+    return `${url.pathname}${url.search}${url.hash}` || "/"
+  })()
 
   return (
     <DisplayContext value={ts.display}>
     <div className="relative isolate min-h-svh">
-      {preview && <p className="bg-secondary p-2 text-center text-sm">访客预览 · 不使用管理员登录信息</p>}
+      {preview && (
+        <div className="flex flex-wrap items-center justify-center gap-3 bg-secondary px-4 py-2 text-center text-sm">
+          <span>访客预览 · 不使用管理员登录信息</span>
+          <a href={exitPreviewUrl} className="underline hover:opacity-80">退出预览</a>
+        </div>
+      )}
       <BackgroundLayer bg={ts.bg} dark={dark} />
       <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur">
         <div className="mx-auto max-w-[var(--content-w,1400px)] px-4 py-3 sm:px-6">
@@ -419,7 +463,15 @@ export default function App() {
           <>
             {requested.key && !group && <p className="text-sm text-muted-foreground">原筛选已不可用，已显示全部节点。<button className="underline" onClick={() => pick("")}>清除筛选</button></p>}
             {group && kind === "country" && <button className={pill(true)} onClick={() => pick("")}>国家或地区 · {group} ×</button>}
-            <Summary offset={me.hub_offset} nodes={shown} showCost={me.authed || (ts.display.costPublic && shown.some((n) => !n.billing_hidden))} showBusiest={ts.display.busiest} />
+            <Summary
+              offset={me.hub_offset}
+              nodes={shown}
+              showCost={me.authed || (ts.display.costPublic && shown.some((n) => !n.billing_hidden))}
+              showBusiest={ts.display.busiest}
+              offlineOnly={offlineOnly}
+              onToggleOffline={() => setOfflineOnly((v) => !v)}
+              onOpenNode={go}
+            />
             {(groups.length > 0 || (ts.display.expiring && (expiring.length + expired.length > 0)) || (ts.display.region && regions.length > 0)) && (
               <div className="flex flex-wrap items-center gap-1.5">
                 <button onClick={() => pick("")} className={pill(group === "")}>
@@ -451,15 +503,113 @@ export default function App() {
                 )}
               </div>
             )}
+            {sorted.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative min-w-0 flex-1 sm:max-w-xs">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <input
+                    type="text"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="搜索名称、标签、分组、地区…"
+                    aria-label="搜索服务器"
+                    className="frost-chip h-9 w-full min-w-0 rounded-md border bg-transparent pr-8 pl-8 text-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                  />
+                  {search && (
+                    <button
+                      type="button"
+                      onClick={() => setSearch("")}
+                      aria-label="清空搜索"
+                      className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="size-3.5" />
+                    </button>
+                  )}
+                </div>
+                {(offlineInShown > 0 || offlineOnly) && (
+                  <button
+                    type="button"
+                    onClick={() => setOfflineOnly((v) => !v)}
+                    aria-pressed={offlineOnly}
+                    className={`frost-chip inline-flex h-9 items-center gap-1 rounded-md border px-2.5 text-xs transition-colors ${
+                      offlineOnly
+                        ? "border-red-600/60 bg-red-500/15 font-medium text-red-700 dark:text-red-300"
+                        : "border-red-600/30 text-red-700 hover:bg-red-500/10 dark:text-red-400"
+                    }`}
+                  >
+                    仅看离线 <span className="tnum">{offlineInShown}</span>
+                  </button>
+                )}
+                <div className="ml-auto flex items-center gap-2">
+                  <select
+                    aria-label="排序方式"
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value as SortKey)}
+                    className="frost-chip h-9 rounded-md border bg-background px-2.5 text-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                  >
+                    <option value="default">默认顺序</option>
+                    <option value="offline">离线优先</option>
+                    <option value="cpu">CPU 降序</option>
+                    <option value="mem">内存降序</option>
+                    <option value="traffic">流量占比降序</option>
+                    <option value="expiry">即将到期</option>
+                  </select>
+                  <div className="frost-chip inline-flex h-9 items-center rounded-md border p-0.5" role="group" aria-label="视图切换">
+                    <button
+                      type="button"
+                      onClick={() => setViewMode("cards")}
+                      aria-pressed={viewMode === "cards"}
+                      aria-label="卡片视图"
+                      title="卡片视图"
+                      className={`inline-flex h-full items-center gap-1 rounded-sm px-2 text-xs transition-colors ${
+                        viewMode === "cards" ? "bg-secondary font-medium text-foreground" : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <LayoutGrid className="size-3.5" />
+                      <span className="hidden sm:inline">卡片</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode("table")}
+                      aria-pressed={viewMode === "table"}
+                      aria-label="表格视图"
+                      title="紧凑表格视图"
+                      className={`inline-flex h-full items-center gap-1 rounded-sm px-2 text-xs transition-colors ${
+                        viewMode === "table" ? "bg-secondary font-medium text-foreground" : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <List className="size-3.5" />
+                      <span className="hidden sm:inline">表格</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
             {shown.length === 0 ? (
               <div className="py-16 text-center text-sm text-muted-foreground">
-              <p>还没有服务器</p>
-              <p className="mt-1 text-xs">{me.authed ? <a className="underline" href="/admin/nodes">添加第一台服务器</a> : "管理员可从右上角登录并添加服务器"}</p>
-            </div>
+                <p>还没有服务器</p>
+                <p className="mt-1 text-xs">{me.authed ? <a className="underline" href="/admin/nodes">添加第一台服务器</a> : "管理员可从右上角登录并添加服务器"}</p>
+              </div>
+            ) : displayed.length === 0 ? (
+              <div className="py-16 text-center text-sm text-muted-foreground">
+                <p>没有匹配的服务器</p>
+                <button
+                  type="button"
+                  className="mt-2 text-xs underline hover:text-foreground"
+                  onClick={() => {
+                    setSearch("")
+                    setOfflineOnly(false)
+                  }}
+                >
+                  清除筛选
+                </button>
+              </div>
+            ) : viewMode === "table" ? (
+              <NodeTable nodes={displayed} onOpen={go} show={ts.display} />
             ) : (
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                {shown.map((n: Node) => (
-                  <NodeCard key={n.id} node={n} onOpen={() => go(n.id)} show={ts.display} authed={me.authed} />
+                {displayed.map((n: Node) => (
+                  <NodeCard key={n.id} node={n} onOpen={go} show={ts.display} authed={me.authed} />
                 ))}
               </div>
             )}

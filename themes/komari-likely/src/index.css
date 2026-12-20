@@ -155,3 +155,9 @@
 .bg-on .frost-chip:not(.bg-secondary):not(.bg-primary) {
   background-color: oklch(from var(--card) l c h / 30%);
 }
+
+/* Skip off-screen card layout & paint on 100+ node fleets while keeping scroll height stable. */
+.card-auto-vis {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 270px;
+}
