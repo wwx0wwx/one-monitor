@@ -85,7 +85,7 @@ agent 装在节点的 `/opt/monitor/monitor-agent`，token 写在 0600 的 `/opt
 （以 [Releases](https://github.com/wwx0wwx/one-monitor/releases) 里 `theme-komari-likely-v*` 的最新 tag 为准）：
 
 ```text
-https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.3.4/theme.tar.gz
+https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.3.5/theme.tar.gz
 ```
 
 命令行安装需要 Bash、curl 和 jq。请在可信终端运行，将域名换成自己的 HTTPS 站点。登录与上传前确认使用同一会话。开启两步验证时还需提供动态码。
@@ -103,7 +103,7 @@ read -rp "动态码（未启用请回车） " code
 printf '%s' "$password" | jq -Rs --arg code "$code" '{password:., code:$code}' |
   curl -fsS -c cj -H 'Content-Type: application/json' --data-binary @- "$site/api/auth/login" >/dev/null
 curl -fSL -o theme.tar.gz \
-  https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.3.4/theme.tar.gz
+  https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.3.5/theme.tar.gz
 size=$(stat -c%s theme.tar.gz)
 ticket=$(printf '%s' "$password" | jq -Rs '{current_password:.,scope:"theme"}' |
   curl -fsS -b cj -H 'Content-Type: application/json' --data-binary @- "$site/api/auth/confirm" | jq -er .ticket)
@@ -128,7 +128,7 @@ curl -fsS -b cj -X PUT -H 'Content-Type: application/json' \
 
 ```bash
 docker run -d --name monitor -p 127.0.0.1:28080:28080 -v monitor-data:/data \
-  ghcr.io/wwx0wwx/one-monitor:1.8.0
+  ghcr.io/wwx0wwx/one-monitor:1.8.1
 ```
 
 数据在卷 `monitor-data` 的 `/data`（数据库 + 主题目录）；初始密码在容器里：`docker exec monitor cat /data/initial-password`（首次登录后自删）。
@@ -140,10 +140,10 @@ docker run -d --name monitor -p 127.0.0.1:28080:28080 -v monitor-data:/data \
 
 ## 升级
 
-请先阅读[升级清单与运维](../docs/v1.8.0.md)并按下文导出备份。重新下载安装器并运行，省略的端口与 `--site` 会沿用旧值。校验失败不替换程序。新服务启动或本机 HTTP 检查失败时，脚本尝试恢复原程序及服务文件，数据库不会自动回退。
+请先阅读[升级清单与运维](../docs/v1.8.1.md)并按下文导出备份。重新下载安装器并运行，省略的端口与 `--site` 会沿用旧值。校验失败不替换程序。新服务启动或本机 HTTP 检查失败时，脚本尝试恢复原程序及服务文件，数据库不会自动回退。
 
 ```bash
-sudo sh install-hub.sh --version v1.8.0 --yes    # 平时省略 --version，装脚本内置的最新 hub tag
+sudo sh install-hub.sh --version v1.8.1 --yes    # 平时省略 --version，装脚本内置的最新 hub tag
 ```
 
 主题升级可在后台「主题」点击检查更新，核对当前版本和目标版本，确认升级或降级。也可重新上传受信任的包。两者均无需重启 hub。
