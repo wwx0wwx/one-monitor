@@ -41,8 +41,8 @@ VERSION_REQ="$VERSION"
 # release's own sums file is the check, as it always was. Bumping VERSION in a
 # release PR resets both to empty; the workflow refills them after publishing.
 PIN_VERSION="$VERSION"
-PIN_amd64=""
-PIN_arm64=""
+PIN_amd64="794b03876d75e0a0866c76271b678d74e20be049d99e8fa7d0fdf5a74aa86748"
+PIN_arm64="89b001526a21e77024135d4a5a57a46f0b56121507fe9b7553abafc501daa2dc"
 SERVICE="monitor-hub"
 UNIT="/etc/systemd/system/monitor-hub.service"
 # Everything but the unit lives under one directory: the two binaries at the top,
