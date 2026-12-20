@@ -129,7 +129,7 @@ impl App {
             notes,
             delivery: Default::default(),
             node_gates: Mutex::default(),
-            agent_db_gate: Arc::new(tokio::sync::Semaphore::new(16)),
+            agent_db_gate: Arc::new(tokio::sync::Semaphore::new(4)),
             minutes: Mutex::default(),
             geo_asked: Mutex::default(),
             confirmations: Default::default(),

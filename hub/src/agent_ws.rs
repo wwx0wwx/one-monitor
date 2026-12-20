@@ -266,6 +266,7 @@ async fn serve(app: Shared, node_id: i64, ip: String, mut socket: WebSocket) -> 
     if let Some(seen) = release(&app, node_id, session) {
         info!("node {node_id} went offline");
         if seen > 0 {
+            let _slot = app.agent_db_gate.acquire().await.expect("agent db gate open");
             let app2 = app.clone();
             if let Err(e) = tokio::task::spawn_blocking(move || app2.db.touch_seen(node_id, seen))
                 .await

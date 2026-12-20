@@ -1887,7 +1887,12 @@ pub async fn delete_session(_: Admin, State(app): State<Shared>, Path(id): Path<
 
 /// Recompute existing addresses using only the selected local file.
 pub async fn geoip_recalculate(_: Admin, State(app): State<Shared>) -> Response {
-    match tokio::task::block_in_place(|| crate::geo::recalculate(&app)) {
+    let app_bg = app.clone();
+    match tokio::task::spawn_blocking(move || crate::geo::recalculate(&app_bg))
+        .await
+        .map_err(|e| anyhow::anyhow!(e))
+        .and_then(|r| r)
+    {
         Ok((found, missed)) => {
             invalidate_snapshot(&app);
             Json(json!({"found":found,"missed":missed})).into_response()
