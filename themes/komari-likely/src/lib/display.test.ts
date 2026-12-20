@@ -1,61 +1,57 @@
 import { expect, test } from "vitest"
-import { apartFromExternalRequests, knowsExternalRequests, parseThemeSettings } from "./display.ts"
+import { parseThemeSettings, themeConfigOverrides, validateThemePatch, validBgUrls } from "./display.ts"
 
 // The visitor-IP capsule is off unless the operator asks for it: on, the
-// theme's browser tells api.ip.sb every visitor's address. The default is
-// tested from a missing key -- what a fresh hub sends -- because that is the
-// path the hub's own default decides, and from an explicit choice, because
-// that is the path the operator's toggle writes.
+// theme's browser tells api.ip.sb every visitor's address.
 test("the visitor-IP capsule is off unless the operator asks for it", () => {
-  expect(parseThemeSettings({}).display.ipCapsule).toBe(false) // a missing key is off
-  expect(parseThemeSettings({ ip_capsule: "on" }).display.ipCapsule).toBe(true) // an explicit on stays on
-  expect(parseThemeSettings({ ip_capsule: "off" }).display.ipCapsule).toBe(false) // an explicit off stays off
+  expect(parseThemeSettings({}).display.ipCapsule).toBe(false)
+  expect(parseThemeSettings({ ip_capsule: "on" }).display.ipCapsule).toBe(true)
+  expect(parseThemeSettings({ ip_capsule: "off" }).display.ipCapsule).toBe(false)
+  expect(parseThemeSettings({ ip_capsule: true }).display.ipCapsule).toBe(true)
 })
 
 // Clamp guards for the numeric display keys, so a hand-edited row cannot push
 // a slider's value outside the range the slider itself enforces.
 test("numeric display keys clamp to the range their slider enforces", () => {
   const clamped = parseThemeSettings({ bg_opacity: "500", card_blur: "-40", content_width: "99999" })
-  expect(clamped.bg.opacity).toBe(1) // bg_opacity clamps to at most 100%
-  expect(clamped.bg.cardBlur).toBe(0) // card_blur clamps to at least 0
-  expect(clamped.layout.contentWidth).toBe(2560) // content_width clamps to its ceiling
+  expect(clamped.bg.opacity).toBe(1)
+  expect(clamped.bg.cardBlur).toBe(0)
+  expect(clamped.layout.contentWidth).toBe(2560)
 })
 
-// The hub sends unset keys as empty strings, and `Number("")` is 0 -- without
-// the guard, an unfilled slider reads as one deliberately set to its floor.
-// The same test pins the other half: a real "0" is a choice and stands.
+// Empty strings fall back to defaults rather than reading as Number("") = 0,
+// while explicit 0 / "0" stands.
 test("an empty value falls back to the default rather than reading as 0", () => {
   const blank = parseThemeSettings({ card_blur: "", bg_opacity: "   ", content_width: "" })
-  expect(blank.bg.cardBlur).toBe(64) // 空串走默认，而不是 Number("") 的 0
-  expect(blank.bg.opacity).toBe(1) // 纯空白同样视为未填
+  expect(blank.bg.cardBlur).toBe(64)
+  expect(blank.bg.opacity).toBe(1)
   expect(blank.layout.contentWidth).toBe(1400)
-  expect(parseThemeSettings({ card_blur: "0" }).bg.cardBlur).toBe(0) // 显式的 0 仍然成立
+  expect(parseThemeSettings({ card_blur: "0" }).bg.cardBlur).toBe(0)
+  expect(parseThemeSettings({ card_blur: 0 }).bg.cardBlur).toBe(0)
 })
 
-// Two things on the page ask someone other than the hub: the flag pictures
-// (jsDelivr) and the day's exchange table (jsDelivr, open.er-api.com). Both
-// stay on unless the operator switches them off -- the page as it has always
-// been -- and off stays off.
+// Third-party requests stay on by default and can be toggled off.
 test("the flag pictures and the exchange table can be kept from asking a third party", () => {
-  expect(parseThemeSettings({}).display.flags).toBe(true) // a missing key is on
+  expect(parseThemeSettings({}).display.flags).toBe(true)
   expect(parseThemeSettings({ flags_cdn: "off" }).display.flags).toBe(false)
   expect(parseThemeSettings({}).display.fx).toBe(true)
   expect(parseThemeSettings({ fx_api: "off" }).display.fx).toBe(false)
 })
 
-// The hub answers every key it has, set or not; one missing is one it would
-// refuse along with the whole request carrying it.
-test("a hub is known not to read a key it never answers", () => {
-  expect(knowsExternalRequests({ flags_cdn: "on", fx_api: "on" })).toBe(true)
-  expect(knowsExternalRequests({ flags_cdn: "on" })).toBe(false) // one of the two is not enough
-  expect(knowsExternalRequests({})).toBe(false)
-  expect(knowsExternalRequests(undefined)).toBe(false)
+test("background light|dark URLs and logo validate strictly as https://", () => {
+  expect(validBgUrls("")).toBe(true)
+  expect(validBgUrls("https://ok.example/a.png|https://ok.example/b.png")).toBe(true)
+  expect(validBgUrls("https://ok.example/a.png|http://bad.example/b.png")).toBe(false)
+  expect(validBgUrls("javascript:alert(1)")).toBe(false)
+  expect(validateThemePatch({ bg_desktop: "http://bad.example/a.png" })).not.toBeNull()
+  expect(validateThemePatch({ logo_url: "https://ok.example/logo.svg" })).toBeNull()
+  expect(parseThemeSettings({ bg_desktop: "javascript:alert(1)", logo_url: "http://bad.example/l.png" }).bg.desktop).toBe("")
+  expect(parseThemeSettings({ logo_url: "http://bad.example/l.png" }).layout.logo).toBe("")
 })
 
-// 「恢复默认」 on a hub that has never heard of the two keys: the rest of the
-// request must not be refused with them.
-test("the defaults split into what every hub reads and the two from v1.6.14 on", () => {
-  const { earlier, later } = apartFromExternalRequests({ bg_enabled: "off", flags_cdn: "on", logo_url: "", fx_api: "on" })
-  expect(earlier).toEqual({ bg_enabled: "off", logo_url: "" })
-  expect(later).toEqual({ flags_cdn: "on", fx_api: "on" })
+test("themeConfigOverrides persists only non-default values", () => {
+  const first = themeConfigOverrides({}, { bg_enabled: "on", bg_desktop: "https://ok.example/a.png", bg_opacity: "100" })
+  expect(first).toEqual({ bg_enabled: "on", bg_desktop: "https://ok.example/a.png" })
+  const back = themeConfigOverrides(first, { bg_enabled: "off" })
+  expect(back).toEqual({ bg_desktop: "https://ok.example/a.png" })
 })

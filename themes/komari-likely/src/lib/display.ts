@@ -1,9 +1,8 @@
 import { createContext } from "react"
 
-/** What the status page shows, as the operator set it on the hub. /api/me
- *  carries the keys as raw strings; this is the shape the page renders from,
- *  with the defaults of a hub that never heard of any of them -- which is also
- *  what the page looked like before any of this existed. */
+/** What the status page shows, loaded from `GET /api/themes/komari-likely/config`.
+ *  Any unset key falls back to this theme's defaults so `{}` renders the clean
+ *  out-of-the-box layout. */
 export type Bg = {
   enabled: boolean
   desktop: string
@@ -15,8 +14,7 @@ export type Bg = {
   position: "center" | "top" | "bottom" | "left" | "right"
   /** How solid the frosted panels are while the picture is on: 100 is an
    *  opaque card, and at the bottom of the range the picture reads plainly
-   *  through -- the operator's call, paired with `cardBlur` for how smeared
-   *  what shows through is. */
+   *  through -- paired with `cardBlur` for how smeared what shows through is. */
   cardOpacity: number
   cardBlur: number
 }
@@ -47,42 +45,132 @@ export type Layout = {
 
 export type ThemeSettings = { bg: Bg; display: Display; layout: Layout }
 
-const flag = (raw: Record<string, string> | undefined, key: string, fallback: boolean) =>
-  (raw?.[key] ?? (fallback ? "on" : "off")) === "on"
+/** Every display key this theme persists under `/api/themes/komari-likely/config`. */
+export const THEME_DEFAULTS: Record<string, string> = {
+  bg_enabled: "off",
+  bg_desktop: "",
+  bg_mobile: "",
+  bg_opacity: "100",
+  bg_blur: "0",
+  bg_fit: "cover",
+  bg_position: "center",
+  card_opacity: "70",
+  card_blur: "64",
+  content_width: "1400",
+  logo_url: "",
+  cost_public: "off",
+  show_busiest: "on",
+  show_swap: "on",
+  show_speed: "on",
+  show_billing: "on",
+  ip_capsule: "off",
+  expiring_group: "on",
+  region_group: "on",
+  flags_cdn: "on",
+  fx_api: "on",
+}
 
-/** A raw string as a number, defaulting only on absence or nonsense -- `||`
- *  would be wrong here because 0 is a setting the operator can deliberately
- *  choose, and falsy 0 would fall to the default instead of standing.
- *  An empty string is absence too: the hub sends unset keys as "", and
- *  `Number("")` is 0, which would quietly turn 「not filled in」 into a
- *  deliberate 0. */
-const num = (raw: Record<string, string> | undefined, key: string, fallback: number) => {
+/** Validates a single `https://` URL without control characters or whitespace. */
+export function validHttpsUrl(value: string): boolean {
+  if (!value || /\s/.test(value)) return false
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return false
+  }
+  try {
+    const u = new URL(value)
+    return u.protocol === "https:" && Boolean(u.hostname)
+  } catch {
+    return false
+  }
+}
+
+/** Validates an empty string or a `light|dark` background URL string (max 500 chars). */
+export function validBgUrls(value: string): boolean {
+  if (value === "") return true
+  if (Array.from(value).length > 500) return false
+  const parts = value.split("|")
+  if (parts.length > 2 || parts.every((p) => p === "")) return false
+  return parts.every((p) => p === "" || validHttpsUrl(p))
+}
+
+/** Validates URL fields in a settings patch before saving to theme_config. */
+export function validateThemePatch(patch: Record<string, string>): string | null {
+  for (const key of ["bg_desktop", "bg_mobile"]) {
+    if (key in patch && !validBgUrls(patch[key])) {
+      return "背景图链接必须以 https:// 开头（支持 亮色|暗色）且不超过 500 字符"
+    }
+  }
+  if ("logo_url" in patch) {
+    const v = patch.logo_url
+    if (v !== "" && (!validHttpsUrl(v) || Array.from(v).length > 500)) {
+      return "Logo 链接必须以 https:// 开头且不超过 500 字符"
+    }
+  }
+  return null
+}
+
+/** Merges `patch` into `current` and strips keys that match `THEME_DEFAULTS`
+ *  so stored theme_config JSON stays minimal. */
+export function themeConfigOverrides(
+  current: Record<string, unknown>,
+  patch: Record<string, string>,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...current }
+  for (const [k, v] of Object.entries(patch)) {
+    if (k in THEME_DEFAULTS && v === THEME_DEFAULTS[k]) delete next[k]
+    else next[k] = v
+  }
+  return next
+}
+
+const str = (raw: Record<string, unknown> | undefined, key: string): string | undefined => {
   const v = raw?.[key]
-  if (v === undefined || v.trim() === "") return fallback
+  if (typeof v === "string") return v
+  if (typeof v === "number" && Number.isFinite(v)) return String(v)
+  return undefined
+}
+
+const flag = (raw: Record<string, unknown> | undefined, key: string, fallback: boolean) => {
+  const v = raw?.[key]
+  if (typeof v === "boolean") return v
+  if (typeof v === "string") return v === "on"
+  return fallback
+}
+
+/** A raw value as a number, defaulting only on absence or nonsense -- `||`
+ *  would be wrong here because 0 is a setting the operator can deliberately
+ *  choose, and an empty string must fall back rather than becoming Number("") = 0. */
+const num = (raw: Record<string, unknown> | undefined, key: string, fallback: number) => {
+  const v = raw?.[key]
+  if (typeof v === "number") return Number.isFinite(v) ? v : fallback
+  if (typeof v !== "string" || v.trim() === "") return fallback
   const n = Number(v)
   return Number.isFinite(n) ? n : fallback
 }
 
-export function parseThemeSettings(raw?: Record<string, string>): ThemeSettings {
+export function parseThemeSettings(raw?: Record<string, unknown>): ThemeSettings {
+  const desktop = str(raw, "bg_desktop") ?? ""
+  const mobile = str(raw, "bg_mobile") ?? ""
+  const logo = str(raw, "logo_url") ?? ""
+  const pos = str(raw, "bg_position")
   return {
     bg: {
-      enabled: (raw?.bg_enabled ?? "off") === "on",
-      desktop: raw?.bg_desktop ?? "",
-      mobile: raw?.bg_mobile ?? "",
+      enabled: flag(raw, "bg_enabled", false),
+      desktop: validBgUrls(desktop) ? desktop : "",
+      mobile: validBgUrls(mobile) ? mobile : "",
       opacity: Math.min(1, Math.max(0, num(raw, "bg_opacity", 100) / 100)),
       blur: Math.min(20, Math.max(0, num(raw, "bg_blur", 0))),
-      fit: raw?.bg_fit === "contain" ? "contain" : "cover",
-      position: (["center", "top", "bottom", "left", "right"] as const).includes(
-          raw?.bg_position as never,
-        )
-        ? (raw?.bg_position as Bg["position"])
+      fit: str(raw, "bg_fit") === "contain" ? "contain" : "cover",
+      position: (["center", "top", "bottom", "left", "right"] as const).includes(pos as never)
+        ? (pos as Bg["position"])
         : "center",
       cardOpacity: Math.min(100, Math.max(0, num(raw, "card_opacity", 70))),
       cardBlur: Math.min(64, Math.max(0, num(raw, "card_blur", 64))),
     },
     layout: {
       contentWidth: Math.min(2560, Math.max(1000, num(raw, "content_width", 1400))),
-      logo: raw?.logo_url ?? "",
+      logo: validHttpsUrl(logo) && Array.from(logo).length <= 500 ? logo : "",
     },
     display: {
       costPublic: flag(raw, "cost_public", false),
@@ -99,35 +187,7 @@ export function parseThemeSettings(raw?: Record<string, string>): ThemeSettings 
   }
 }
 
-/** The keys a hub from v1.6.14 on reads: the switches for the flag pictures
- *  and the exchange table. Whether the hub knows them is read from what it
- *  answers -- it sends every key it has, set or not, so one it leaves out is
- *  one it would refuse, and it refuses a whole request for one unknown key,
- *  changing nothing else in it either. */
-export const EXTERNAL_REQUEST_KEYS = ["flags_cdn", "fx_api"]
-
-export function knowsExternalRequests(raw?: Record<string, string>): boolean {
-  return EXTERNAL_REQUEST_KEYS.every((key) => key in (raw ?? {}))
-}
-
-/** 「恢复默认」 as two requests: every key but the two, and then the two, so
- *  that on a hub which has never heard of them the first still goes through
- *  and restores the rest. */
-export function apartFromExternalRequests(defaults: Record<string, string>): {
-  earlier: Record<string, string>
-  later: Record<string, string>
-} {
-  const earlier: Record<string, string> = {}
-  const later: Record<string, string> = {}
-  for (const [key, value] of Object.entries(defaults)) {
-    const part = EXTERNAL_REQUEST_KEYS.includes(key) ? later : earlier
-    part[key] = value
-  }
-  return { earlier, later }
-}
-
 /** The display settings in force, for the pieces that render far from the root
  *  -- a flag beside a node's name, a price in a card -- and would otherwise
- *  take them as a prop through every layer between. Outside a provider it is
- *  what the hub's own defaults render. */
+ *  take them as a prop through every layer between. */
 export const DisplayContext = createContext<Display>(parseThemeSettings(undefined).display)

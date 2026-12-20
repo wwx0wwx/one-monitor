@@ -17,7 +17,7 @@ import {
   type ViewMode,
 } from "@/lib/view"
 
-type Me = { hub_offset?: string; theme?: Record<string, string>; authed: boolean; site_name: string; site_description: string; public_page: boolean }
+type Me = { hub_offset?: string; authed: boolean; site_name: string; site_description: string; public_page: boolean }
 
 // Split out because recharts is most of this bundle and the list page draws no
 // chart. The landing page is 242 kB rather than 629 kB (77 kB gzipped against
@@ -239,12 +239,6 @@ export default function App() {
   if (!me.public_page && !me.authed) return preview ? <p className="p-6">访客预览 · 公开状态页已关闭</p> : null
   if (identity !== null && identity !== me.authed) return null
 
-  const picture = (input = "") => {
-    const [light, night] = input.split("|")
-    return dark ? night || light : light
-  }
-  const desktop = picture(me.theme?.bg_desktop)
-  const mobile = picture(me.theme?.bg_mobile)
   return (
     <div className="relative isolate min-h-svh">
       {preview && (
@@ -252,17 +246,6 @@ export default function App() {
           <span>访客预览 · 不使用管理员登录信息</span>
           <a href={exitPreviewUrl} className="underline hover:opacity-80">退出预览</a>
         </div>
-      )}
-      {me.theme?.bg_enabled === "on" && (desktop || mobile) && (
-        <picture className="pointer-events-none fixed inset-0 -z-10" aria-hidden="true">
-          {mobile && <source media="(max-width: 639px)" srcSet={mobile} />}
-          <img className="h-full w-full" src={desktop || mobile} alt="" style={{
-            objectFit: me.theme.bg_fit === "contain" ? "contain" : "cover",
-            objectPosition: me.theme.bg_position || "center",
-            opacity: Number(me.theme.bg_opacity ?? 100) / 100,
-            filter: "blur(" + Number(me.theme.bg_blur ?? 0) + "px)",
-          }} />
-        </picture>
       )}
       <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur">
         <div className="mx-auto max-w-[1400px] px-4 py-3 sm:px-6">

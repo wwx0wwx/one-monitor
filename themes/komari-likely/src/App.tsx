@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { api, preview, useNodes, type Node } from "@/lib/api"
 import { CONTINENT_ORDER, continentOf, type ContinentKey } from "@/lib/continents"
-import { DisplayContext, parseThemeSettings } from "@/lib/display"
+import { DisplayContext, parseThemeSettings, themeConfigOverrides } from "@/lib/display"
 import {
   appliedFilter,
   defaultViewMode,
@@ -25,13 +25,12 @@ import {
 import { daysUntil } from "@/lib/format"
 import { chosenDark, THEME_CHOICE } from "@/lib/theme"
 
-type Me = { hub_offset?: string;
+type Me = {
+  hub_offset?: string
   authed: boolean
   site_name: string
   site_description: string
   public_page: boolean
-  /** Display settings the hub hands every visitor, raw strings. */
-  theme?: Record<string, string>
 }
 
 // Split out because recharts is most of this bundle and the list page draws no
@@ -137,6 +136,8 @@ export default function App() {
   const [dark, toggleTheme] = useTheme()
   const [me, setMe] = useState<Me | null>(null)
   const [meError, setMeError] = useState("")
+  const [themeConfig, setThemeConfig] = useState<Record<string, unknown>>({})
+  const themeConfigRef = useRef<Record<string, unknown>>({})
   const { nodes, error, closed, identity } = useNodes()
   const [open, go, missing] = useNodeRoute()
   const [search, setSearch] = useState("")
@@ -164,8 +165,18 @@ export default function App() {
     // res.statusText, which HTTP/2 and HTTP/3 removed, so a bodiless 502 from a
     // proxy arrives as "". The check below would then take the loading branch and
     // the retry button would never render.
-    return api<Me>("/me")
-      .then((next) => { setMe(next); setMeError("") })
+    return Promise.all([
+      api<Me>("/me"),
+      api<Record<string, unknown>>("/themes/komari-likely/config").catch(() => ({})),
+    ])
+      .then(([next, cfg]) => {
+        const clean: Record<string, unknown> =
+          cfg && typeof cfg === "object" && !Array.isArray(cfg) ? (cfg as Record<string, unknown>) : {}
+        themeConfigRef.current = clean
+        setThemeConfig(clean)
+        setMe(next)
+        setMeError("")
+      })
       .catch((e: Error) => setMeError(e.message || "网络错误"))
   }, [])
 
@@ -226,16 +237,29 @@ export default function App() {
   const saveQueue = useRef(Promise.resolve())
   const saveSettings = useCallback(
     (patch: Record<string, string>) => {
-      const doSave = () =>
-        api("/settings", { method: "PUT", body: JSON.stringify(patch) }).then(() => {
-          setMe((old) => (old ? { ...old, theme: { ...(old.theme ?? {}), ...patch } } : old))
+      const doSave = () => {
+        const next = themeConfigOverrides(themeConfigRef.current, patch)
+        return api("/themes/komari-likely/config", { method: "PUT", body: JSON.stringify(next) }).then(() => {
+          themeConfigRef.current = next
+          setThemeConfig(next)
         })
+      }
       const p = saveQueue.current.then(doSave)
       saveQueue.current = p.catch(() => {})
       return p
     },
     [],
   )
+  const resetSettings = useCallback(() => {
+    const doReset = () =>
+      api("/themes/komari-likely/config", { method: "PUT", body: "{}" }).then(() => {
+        themeConfigRef.current = {}
+        setThemeConfig({})
+      })
+    const p = saveQueue.current.then(doReset)
+    saveQueue.current = p.catch(() => {})
+    return p
+  }, [])
 
   // What is alive above what is not -- komari's order -- then the order the
   // operator set in the panel.
@@ -317,13 +341,12 @@ export default function App() {
   // into the card and popover alphas. This must run even on the error and
   // loading shapes below.
   useEffect(() => {
-    const t = me?.theme
-    document.documentElement.classList.toggle("bg-on", !!t && t.bg_enabled === "on" && !!(t.bg_desktop || t.bg_mobile))
-    const bg = parseThemeSettings(t).bg
-    document.documentElement.style.setProperty("--card-opacity", `${bg.cardOpacity}%`)
-    document.documentElement.style.setProperty("--card-blur", `${bg.cardBlur}px`)
-    document.documentElement.style.setProperty("--content-w", `${parseThemeSettings(t).layout.contentWidth}px`)
-  }, [me?.theme])
+    const parsed = parseThemeSettings(themeConfig)
+    document.documentElement.classList.toggle("bg-on", parsed.bg.enabled && !!(parsed.bg.desktop || parsed.bg.mobile))
+    document.documentElement.style.setProperty("--card-opacity", `${parsed.bg.cardOpacity}%`)
+    document.documentElement.style.setProperty("--card-blur", `${parsed.bg.cardBlur}px`)
+    document.documentElement.style.setProperty("--content-w", `${parsed.layout.contentWidth}px`)
+  }, [themeConfig])
 
   // The description the operator wrote is both page copy and the meta a crawler
   // reads; the page keeps its own copy current with whatever /me reported.
@@ -352,8 +375,8 @@ export default function App() {
   if (!me.public_page && !me.authed) return preview ? <p className="p-6">访客预览 · 公开状态页已关闭</p> : null
   if (identity !== null && identity !== me.authed) return null
 
-  // What this page shows, as the operator set it from the hub.
-  const ts = parseThemeSettings(me.theme)
+  // What this page shows, as the operator set it in `/api/themes/komari-likely/config`.
+  const ts = parseThemeSettings(themeConfig)
 
   // Legacy addresses prefer an explicit group. New links also carry the dimension.
   const kind = requested.kind || (groups.includes(requested.key) ? "group"
@@ -419,7 +442,7 @@ export default function App() {
                 <span>{me.authed ? "后台" : "登录"}</span>
               </a>
             </Button>
-            {me.authed && <ThemeSettingsButton settings={ts} raw={me.theme} onSave={saveSettings} />}
+            {me.authed && <ThemeSettingsButton settings={ts} onSave={saveSettings} onReset={resetSettings} />}
             <Button
               variant="ghost"
               size="icon"
