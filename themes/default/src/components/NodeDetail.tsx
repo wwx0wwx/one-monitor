@@ -62,6 +62,16 @@ const RANGES_FOR = { resources: RANGES, latency: RANGES.filter((r) => r.hours <=
 
 const AXIS = { stroke: "currentColor", fontSize: 11, tickLine: false, axisLine: false }
 
+const TOOLTIP_STYLE = {
+  fontSize: 12,
+  backgroundColor: "var(--popover)",
+  borderColor: "var(--border)",
+  color: "var(--popover-foreground)",
+  borderRadius: "8px",
+}
+
+const TOOLTIP_LABEL_STYLE = { color: "var(--popover-foreground)" }
+
 // No grow-in animation: it would spend 1.5 s drawing a line across the panel on
 // every range change, on a page meant to be read at a glance, and on the latency
 // chart across seven hundred points per probe.
@@ -266,8 +276,9 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
           // would report one lost round in thirteen as 50%. Left unrounded, since
           // `Math.round` would render 0.28% and 0.00% as the same badge, and the
           // absence of a badge denotes no loss.
+          const avg = mean(data?.stats?.[id])
           const loss = data?.loss?.[id] ?? 0
-          return { id, name: data?.probes?.[id] ?? `探测 ${id}`, points, loss }
+          return { id, name: data?.probes?.[id] ?? `探测 ${id}`, points, loss, avg }
         })
         .filter((s) => s.points.length > 0),
     [data],
@@ -368,6 +379,7 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
   const attached = deployed(node)
   const brushFrom = zoom ? Math.min(zoom[0], Math.max(0, pingRows.length - 1)) : 0
   const brushTo = zoom ? Math.min(zoom[1], Math.max(0, pingRows.length - 1)) : Math.max(0, pingRows.length - 1)
+  const probeStatsEntries = Object.entries(data?.stats ?? {})
 
   return (
     <div className="space-y-4">
@@ -476,162 +488,191 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
       {data?.received && <p className={stale ? "text-sm text-destructive" : "text-xs text-muted-foreground"} role="status">
         {stale && "刷新失败，正在显示旧数据 · "}历史更新于 {data.received}
       </p>}
-      {tab === "latency" && data && !failed && <div className="space-y-1 text-xs text-muted-foreground">
-        <p>近 {hours} 小时 · TCP 建连耗时 · 成功样本均值与实测失败占比。平滑和连接断点只改变绘图。轮次仅含已上报记录。</p>
-        {Object.entries(data.stats ?? {}).map(([id, stats]) => {
-          const avg = mean(stats)
-          return <p key={id} className="break-words">
-            {data.probes?.[id] ?? id} · 均值 {avg === null ? "—" : avg.toFixed(1) + " ms"} · 实测 {stats.measured} 次 · 失败 {stats.failed} 次（{stats.measured ? percentage(100 * stats.failed / stats.measured) : "—"}）· 跳过 {stats.skipped} 次
-          </p>
-        })}
-      </div>}
+      {tab === "latency" && data && !failed && (
+        <p className="text-xs text-muted-foreground">
+          近 {hours} 小时 · TCP 建连耗时 · 成功样本均值与实测失败占比。削峰只改变绘图，轮次仅含已上报记录。
+        </p>
+      )}
       {!data ? (
         <Skeleton className="h-40 w-full" />
       ) : failed ? (
         <p className="py-8 text-center text-sm text-destructive" role="alert">读取历史数据失败：{failed}</p>
       ) : tab === "latency" ? (
-        pingSeries.length === 0 ? (
-          <p className="py-8 text-center text-sm text-muted-foreground">{Object.keys(data.stats ?? {}).length ? "本窗口均为跳过，暂无实测结果" : "这段时间没有延迟数据"}</p>
-        ) : totalPings > 0 && answeredPings === 0 ? (
-          <p className="py-8 text-center text-sm text-muted-foreground">实测 TCP 连接全部失败，请检查目标端口和网络</p>
-        ) : answeredPings < 2 ? (
-          <p className="py-8 text-center text-sm text-muted-foreground">数据积累中，稍后再看</p>
-        ) : (
-          // An explicit pixel height on the column, so the chart can be `flex-1`
-          // within it while the legend takes what it needs: four probes are one row
-          // of chips on a desktop and two on a phone, so any fixed reservation is
-          // wrong on one of them.
-          <div
-            ref={chartBoxRef}
-            style={
-              chartTop
-                ? { height: `calc(100svh - ${chartTop}px - 1rem)` }
-                : undefined
-            }
-            className="flex min-h-72 flex-col gap-3">
-            {/* `min-h-0` is what makes `flex-1` a real number rather than the
-                content's own height: ResponsiveContainer reads its parent, and
-                a flex child not told it may shrink reports whatever the SVG
-                last was. The column above has a height in pixels, so this
-                resolves at layout instead of coming back 0. */}
-            <div className="min-h-0 w-full flex-1 text-muted-foreground">
-              {shownProbes.length === 0 ? (
-                <p className="py-8 text-center text-sm">没有选中任何探测</p>
-              ) : (
-                <ResponsiveContainer>
-                  <ComposedChart data={pingRows}>
-                    <CartesianGrid strokeDasharray="3 3" className="stroke-border" vertical={false} />
-                    <XAxis {...timeAxis(pingRows, brushFrom, brushTo)} />
-                    {/* Not anchored at zero: these lines live in a narrow band
-                        far from it, and zero flattens every wobble. */}
-                    <YAxis unit="ms" width={52} domain={["auto", "auto"]} {...AXIS} />
-                    <Tooltip
-                      labelFormatter={(ts) => new Date(Number(ts)).toLocaleString("zh-CN")}
-                      // The line is drawn from what answered, so without this a
-                      // bucket that lost most of its packets reads as normal.
-                      // `dataKey` is `t7`/`s7`; the loss sits at `l7`.
-                      formatter={(v, name, item) => {
-                        const loss = Number(item?.payload?.[`l${String(item.dataKey).slice(1)}`] ?? 0)
-                        return [`${Number(v).toFixed(1)} ms${loss > 0 ? ` · 失败 ${loss}%` : ""}`, name]
-                      }}
-                      contentStyle={{ fontSize: 12 }}
-                    />
-                    {/* Behind the line, the range that bucket's answers
-                        spanned -- Smokeping's "smoke". At the day window a
-                        bucket moves 63 ms at the 90th percentile against the
-                        25 ms the trend moves, so a line alone draws the smaller
-                        of the two.
+        <div className="space-y-3">
+          {pingSeries.length === 0 ? (
+            <p className="py-8 text-center text-sm text-muted-foreground">{probeStatsEntries.length ? "本窗口均为跳过，暂无实测结果" : "这段时间没有延迟数据"}</p>
+          ) : totalPings > 0 && answeredPings === 0 ? (
+            <p className="py-8 text-center text-sm text-muted-foreground">实测 TCP 连接全部失败，请检查目标端口和网络</p>
+          ) : answeredPings < 2 ? (
+            <p className="py-8 text-center text-sm text-muted-foreground">数据积累中，稍后再看</p>
+          ) : (
+            // An explicit pixel height on the column, so the chart can be `flex-1`
+            // within it while the legend takes what it needs: four probes are one row
+            // of chips on a desktop and two on a phone, so any fixed reservation is
+            // wrong on one of them.
+            <div
+              ref={chartBoxRef}
+              style={
+                chartTop
+                  ? { height: `calc(100svh - ${chartTop}px - 1rem)` }
+                  : undefined
+              }
+              className="flex min-h-72 flex-col gap-3">
+              {/* `min-h-0` is what makes `flex-1` a real number rather than the
+                  content's own height: ResponsiveContainer reads its parent, and
+                  a flex child not told it may shrink reports whatever the SVG
+                  last was. The column above has a height in pixels, so this
+                  resolves at layout instead of coming back 0. */}
+              <div className="min-h-0 w-full flex-1 text-muted-foreground">
+                {shownProbes.length === 0 ? (
+                  <p className="py-8 text-center text-sm">没有选中任何探测</p>
+                ) : (
+                  <ResponsiveContainer>
+                    <ComposedChart data={pingRows}>
+                      <CartesianGrid strokeDasharray="3 3" className="stroke-border" vertical={false} />
+                      <XAxis {...timeAxis(pingRows, brushFrom, brushTo)} />
+                      {/* Not anchored at zero: these lines live in a narrow band
+                          far from it, and zero flattens every wobble. */}
+                      <YAxis unit="ms" width={52} domain={["auto", "auto"]} {...AXIS} />
+                      <Tooltip
+                        labelFormatter={(ts) => new Date(Number(ts)).toLocaleString("zh-CN")}
+                        // The line is drawn from what answered, so without this a
+                        // bucket that lost most of its packets reads as normal.
+                        // `dataKey` is `t7`/`s7`; the loss sits at `l7`.
+                        formatter={(v, name, item) => {
+                          const loss = Number(item?.payload?.[`l${String(item.dataKey).slice(1)}`] ?? 0)
+                          return [`${Number(v).toFixed(1)} ms${loss > 0 ? ` · 失败 ${loss}%` : ""}`, name]
+                        }}
+                        contentStyle={TOOLTIP_STYLE}
+                        labelStyle={TOOLTIP_LABEL_STYLE}
+                      />
+                      {/* Behind the line, the range that bucket's answers
+                          spanned -- Smokeping's "smoke". At the day window a
+                          bucket moves 63 ms at the 90th percentile against the
+                          25 ms the trend moves, so a line alone draws the smaller
+                          of the two.
 
-                        Only with one probe on screen: rendered for four, the
-                        bands overlap into a fog and their extremes drag the
-                        axis from 165-385 out to 140-420. */}
-                    {shownProbes.length === 1 &&
-                      shownProbes.map((s) => (
-                        <Area
-                          key={`band${s.id}`}
-                          dataKey={`b${s.id}`}
-                          stroke="none"
-                          fill={style(s.id).stroke}
-                          fillOpacity={0.16}
-                          isAnimationActive={false}
-                          tooltipType="none"
-                          legendType="none"
+                          Only with one probe on screen: rendered for four, the
+                          bands overlap into a fog and their extremes drag the
+                          axis from 165-385 out to 140-420. */}
+                      {shownProbes.length === 1 &&
+                        shownProbes.map((s) => (
+                          <Area
+                            key={`band${s.id}`}
+                            dataKey={`b${s.id}`}
+                            stroke="none"
+                            fill={style(s.id).stroke}
+                            fillOpacity={0.16}
+                            isAnimationActive={false}
+                            tooltipType="none"
+                            legendType="none"
+                            connectNulls
+                          />
+                        ))}
+                      {shownProbes.map((s) => (
+                        <Line
+                          key={s.id}
+                          dataKey={`${smooth ? "s" : "t"}${s.id}`}
+                          name={s.name}
+                          stroke={style(s.id).stroke}
+                          strokeDasharray={style(s.id).dash}
+                          {...SERIES}
                           connectNulls
                         />
                       ))}
-                    {shownProbes.map((s) => (
-                      <Line
-                        key={s.id}
-                        dataKey={`${smooth ? "s" : "t"}${s.id}`}
-                        name={s.name}
-                        stroke={style(s.id).stroke}
-                        strokeDasharray={style(s.id).dash}
-                        {...SERIES}
-                        connectNulls
+                      {/* Drag either handle to zoom into a stretch of the trend. */}
+                      <Brush
+                        dataKey="ts"
+                        height={22}
+                        travellerWidth={8}
+                        startIndex={brushFrom}
+                        endIndex={brushTo}
+                        tickFormatter={clockFor(hours)}
+                        className="fill-muted"
+                        stroke="var(--color-muted-foreground)"
+                        onChange={(r) => setZoom([r.startIndex ?? 0, r.endIndex ?? pingRows.length - 1])}
                       />
-                    ))}
-                    {/* Drag either handle to zoom into a stretch of the trend. */}
-                    <Brush
-                      dataKey="ts"
-                      height={22}
-                      travellerWidth={8}
-                      startIndex={brushFrom}
-                      endIndex={brushTo}
-                      tickFormatter={clockFor(hours)}
-                      className="fill-muted"
-                      stroke="var(--color-muted-foreground)"
-                      onChange={(r) => setZoom([r.startIndex ?? 0, r.endIndex ?? pingRows.length - 1])}
-                    />
-                  </ComposedChart>
-                </ResponsiveContainer>
-              )}
-            </div>
+                    </ComposedChart>
+                  </ResponsiveContainer>
+                )}
+              </div>
 
-            {/* Under the chart: what it covers is picked at the top, what is
-                drawn in it is picked here. Recharts paints the brush into the
-                same SVG as the axis, so this is as close beneath as HTML
-                sits. */}
-            {(pingSeries.length > 1 || pingSeries.some((s) => s.loss > 0)) && (
-            <div className="flex flex-wrap items-center justify-center gap-1.5">
-              {pingSeries.map((s) => {
-                const shown = !hiddenProbes.includes(s.id)
-                return (
-                  <button
-                    key={s.id}
-                    onClick={() =>
-                      setHiddenProbes((h) => (shown ? [...h, s.id] : h.filter((id) => id !== s.id)))
-                    }
-                    className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-opacity ${
-                      shown ? "" : "opacity-40"
-                    }`}
-                  >
-                    {/* The swatch carries the same shade and dash as the line. */}
-                    <svg width="14" height="6" className="shrink-0" aria-hidden>
-                      <line
-                        x1="0"
-                        y1="3"
-                        x2="14"
-                        y2="3"
-                        stroke={style(s.id).stroke}
-                        strokeDasharray={style(s.id).dash}
-                        strokeWidth="2"
-                      />
-                    </svg>
-                    {s.name}
-                    {/* The line is only what answered, so a probe dropping
-                        half its packets draws like a healthy one. */}
-                    {s.loss > 0 && (
-                      <span className="tabular-nums opacity-60">
-                        失败 {percentage(s.loss)}
+              {/* Under the chart: what it covers is picked at the top, what is
+                  drawn in it is picked here. Recharts paints the brush into the
+                  same SVG as the axis, so this is as close beneath as HTML
+                  sits. */}
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                {pingSeries.map((s) => {
+                  const shown = !hiddenProbes.includes(s.id)
+                  return (
+                    <button
+                      key={s.id}
+                      onClick={() =>
+                        setHiddenProbes((h) => (shown ? [...h, s.id] : h.filter((id) => id !== s.id)))
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-opacity ${
+                        shown ? "" : "opacity-40"
+                      }`}
+                    >
+                      {/* The swatch carries the same shade and dash as the line. */}
+                      <svg width="14" height="6" className="shrink-0" aria-hidden>
+                        <line
+                          x1="0"
+                          y1="3"
+                          x2="14"
+                          y2="3"
+                          stroke={style(s.id).stroke}
+                          strokeDasharray={style(s.id).dash}
+                          strokeWidth="2"
+                        />
+                      </svg>
+                      {s.name}
+                      <span className="tnum text-muted-foreground">
+                        {s.avg === null ? "N/A" : `${s.avg.toFixed(1)} ms`} | {percentage(s.loss)}
                       </span>
-                    )}
-                  </button>
-                )
-              })}
+                    </button>
+                  )
+                })}
+              </div>
             </div>
-            )}
-          </div>
-        )
+          )}
+          {probeStatsEntries.length > 0 && (
+            <details open={!showLatencyChart} className="rounded-lg border bg-card px-3.5 py-2.5 text-xs text-muted-foreground">
+              <summary className="cursor-pointer select-none font-medium text-foreground">
+                探测统计明细（{probeStatsEntries.length} 项）
+              </summary>
+              <div className="mt-2.5 overflow-x-auto">
+                <table className="w-full text-left">
+                  <thead>
+                    <tr className="border-b text-[11px] text-muted-foreground">
+                      <th className="pb-1.5 pr-3 font-medium">探测任务</th>
+                      <th className="pb-1.5 pr-3 font-medium">均值</th>
+                      <th className="pb-1.5 pr-3 font-medium">实测</th>
+                      <th className="pb-1.5 pr-3 font-medium">失败（占比）</th>
+                      <th className="pb-1.5 font-medium">跳过</th>
+                    </tr>
+                  </thead>
+                  <tbody className="tnum divide-y">
+                    {probeStatsEntries.map(([id, stats]) => {
+                      const avg = mean(stats)
+                      return (
+                        <tr key={id}>
+                          <td className="py-1.5 pr-3 font-medium text-foreground">{data.probes?.[id] ?? id}</td>
+                          <td className="py-1.5 pr-3 whitespace-nowrap">{avg === null ? "—" : `${avg.toFixed(1)} ms`}</td>
+                          <td className="py-1.5 pr-3 whitespace-nowrap">{stats.measured} 次</td>
+                          <td className="py-1.5 pr-3 whitespace-nowrap">
+                            {stats.failed} 次（{stats.measured ? percentage(100 * stats.failed / stats.measured) : "—"}）
+                          </td>
+                          <td className="py-1.5 whitespace-nowrap">{stats.skipped} 次</td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          )}
+        </div>
       ) : data.metrics.length === 0 ? (
         <p className="py-8 text-center text-sm text-muted-foreground">这段时间没有历史数据</p>
       ) : data.metrics.length < 2 ? (
@@ -647,7 +688,8 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                 <Tooltip
                   labelFormatter={(ts) => new Date(Number(ts)).toLocaleString("zh-CN")}
                   formatter={(v) => [`${Number(v).toFixed(1)}%`, "CPU"]}
-                  contentStyle={{ fontSize: 12 }}
+                  contentStyle={TOOLTIP_STYLE}
+                  labelStyle={TOOLTIP_LABEL_STYLE}
                 />
                 <Area dataKey="cpu" stroke="var(--color-chart-1)" fill="var(--color-chart-1)" fillOpacity={0.15} {...SERIES} connectNulls={false} />
               </AreaChart>
@@ -668,7 +710,8 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                 <Tooltip
                   labelFormatter={(ts) => new Date(Number(ts)).toLocaleString("zh-CN")}
                   formatter={(v) => bytes(Number(v))}
-                  contentStyle={{ fontSize: 12 }}
+                  contentStyle={TOOLTIP_STYLE}
+                  labelStyle={TOOLTIP_LABEL_STYLE}
                 />
                 <Area dataKey="mem_used" name="内存" stroke="var(--color-chart-2)" fill="var(--color-chart-2)" fillOpacity={0.15} {...SERIES} connectNulls={false} />
               </AreaChart>
@@ -700,7 +743,8 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                 <Tooltip
                   labelFormatter={(ts) => new Date(Number(ts)).toLocaleString("zh-CN")}
                   formatter={(v) => rate(Number(v))}
-                  contentStyle={{ fontSize: 12 }}
+                  contentStyle={TOOLTIP_STYLE}
+                  labelStyle={TOOLTIP_LABEL_STYLE}
                 />
                 <Line dataKey="net_rx" name="下行" stroke="var(--color-ok)" {...SERIES} connectNulls={false} />
                 <Line dataKey="net_tx" name="上行" stroke="var(--color-chart-1)" {...SERIES} connectNulls={false} />
@@ -720,7 +764,8 @@ export function NodeDetail({ node, onBack }: { node: Node; onBack: () => void })
                 <Tooltip
                   labelFormatter={(ts) => new Date(Number(ts)).toLocaleString("zh-CN")}
                   formatter={(v) => bytes(Number(v))}
-                  contentStyle={{ fontSize: 12 }}
+                  contentStyle={TOOLTIP_STYLE}
+                  labelStyle={TOOLTIP_LABEL_STYLE}
                 />
                 <Area dataKey="disk_used" name="硬盘" stroke="var(--color-chart-2)" fill="var(--color-chart-2)" fillOpacity={0.15} {...SERIES} connectNulls={false} />
               </AreaChart>

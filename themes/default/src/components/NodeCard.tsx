@@ -1,3 +1,4 @@
+import { memo } from "react"
 import { ArrowDown, ArrowUp } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
@@ -8,7 +9,7 @@ import { bytes, daysUntil, FOREVER, osName, pair, percent, rate, uptime } from "
 import { cn } from "@/lib/utils"
 
 /** Which direction the plan meters, matching the node's traffic_mode. */
-function monthUsage(node: Node): number {
+export function monthUsage(node: Node): number {
   const { month_rx: rx, month_tx: tx } = node
   switch (node.traffic_mode) {
     case "up":
@@ -110,25 +111,57 @@ function Expiry({ node }: { node: Node }) {
   )
 }
 
-export function NodeCard({ node, onOpen, authed = false }: { node: Node; onOpen: () => void; authed?: boolean }) {
+type NodeCardProps = { node: Node; onOpen: (id: number) => void; authed?: boolean }
+
+function sameNodeCard(a: NodeCardProps, b: NodeCardProps): boolean {
+  if (a.authed !== b.authed || a.onOpen !== b.onOpen) return false
+  const na = a.node
+  const nb = b.node
+  if (na === nb) return true
+  if (
+    na.id !== nb.id || na.name !== nb.name || na.online !== nb.online || na.last_seen !== nb.last_seen ||
+    na.country !== nb.country || na.tag !== nb.tag || na.os !== nb.os || na.virt !== nb.virt || na.arch !== nb.arch ||
+    na.cpu_cores !== nb.cpu_cores || na.mem_total !== nb.mem_total || na.disk_total !== nb.disk_total ||
+    na.total_rx !== nb.total_rx || na.total_tx !== nb.total_tx ||
+    na.month_rx !== nb.month_rx || na.month_tx !== nb.month_tx || na.traffic_limit !== nb.traffic_limit || na.traffic_mode !== nb.traffic_mode ||
+    na.billing_cycle !== nb.billing_cycle || na.expires_at !== nb.expires_at || na.billing_hidden !== nb.billing_hidden
+  ) return false
+  const ma = na.metrics
+  const mb = nb.metrics
+  if (ma === mb) return true
+  if (!ma || !mb) return false
+  return (
+    ma.cpu === mb.cpu && ma.uptime === mb.uptime &&
+    ma.mem_used === mb.mem_used && ma.mem_total === mb.mem_total &&
+    ma.disk_used === mb.disk_used && ma.disk_total === mb.disk_total &&
+    ma.net_rx === mb.net_rx && ma.net_tx === mb.net_tx &&
+    ma.load[0] === mb.load[0] && ma.load[1] === mb.load[1] && ma.load[2] === mb.load[2]
+  )
+}
+
+function NodeCardImpl({ node, onOpen, authed = false }: NodeCardProps) {
   const m = node.metrics
+  const offline = !node.online && deployed(node)
 
   return (
     <Card
-      onClick={onOpen}
+      onClick={() => onOpen(node.id)}
       // min-w-0: a grid item sizes to its content unless told otherwise, and the
       // OS line below does not wrap, so on a phone the card would grow past its
       // column and scroll the page sideways. The truncate inside only takes effect
       // once the card is allowed to be narrower.
-      className="h-full min-w-0 cursor-pointer gap-0 p-4 transition-colors hover:border-ring"
+      className={cn(
+        "card-auto-vis h-full min-w-0 cursor-pointer gap-0 p-4 transition-all hover:border-ring",
+        offline && "opacity-75 hover:opacity-100",
+      )}
       role="button"
       tabIndex={0}
-      onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen())}
+      onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen(node.id))}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex min-w-0 items-center gap-1.5">
-            <h3 className="truncate font-medium">{node.name}</h3>
+            <h3 className="truncate font-medium" title={node.name}>{node.name}</h3>
             <Country node={node} />
           </div>
           <p className="mt-1 truncate text-xs text-muted-foreground">
@@ -205,3 +238,5 @@ export function NodeCard({ node, onOpen, authed = false }: { node: Node; onOpen:
     </Card>
   )
 }
+
+export const NodeCard = memo(NodeCardImpl, sameNodeCard)

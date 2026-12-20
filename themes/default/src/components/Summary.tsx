@@ -65,7 +65,13 @@ function Spark({ series }: { series: { values: number[]; className: string }[] }
   )
 }
 
-export function Summary({ offset, nodes }: { offset?: string; nodes: Node[] }) {
+export function Summary({ offset, nodes, offlineOnly = false, onToggleOffline, onOpenNode }: {
+  offset?: string
+  nodes: Node[]
+  offlineOnly?: boolean
+  onToggleOffline?: () => void
+  onOpenNode?: (id: number) => void
+}) {
   const online = nodes.filter((n) => n.online)
   // A machine that has never reported is not down -- it was never up. Counted
   // apart, so that 「3 个离线」 names three machines that stopped, and a server
@@ -93,15 +99,53 @@ export function Summary({ offset, nodes }: { offset?: string; nodes: Node[] }) {
           {online.length} / {nodes.length}
         </div>
         <div className="mt-auto pt-1 text-xs text-muted-foreground">
-          {[offline > 0 ? `${offline} 个离线` : "", never > 0 ? `${never} 个未接入` : ""].filter(Boolean).join("、") || (nodes.length ? "全部在线" : "尚无节点")}
+          {offline > 0 || never > 0 ? (
+            <>
+              {offline > 0 && (
+                onToggleOffline ? (
+                  <button
+                    type="button"
+                    onClick={onToggleOffline}
+                    title={offlineOnly ? "点击取消仅看离线" : "点击仅看离线服务器"}
+                    className={cn(
+                      "cursor-pointer text-destructive hover:underline",
+                      offlineOnly && "font-medium underline",
+                    )}
+                  >
+                    {offline} 个离线
+                  </button>
+                ) : (
+                  <span>{offline} 个离线</span>
+                )
+              )}
+              {offline > 0 && never > 0 && "、"}
+              {never > 0 && <span>{never} 个未接入</span>}
+            </>
+          ) : (
+            nodes.length ? "全部在线" : "尚无节点"
+          )}
         </div>
       </Tile>
 
       <Tile icon={Activity} label="最忙服务器 · 按 CPU" title="按当前 CPU 占用最高的在线服务器选出">
         <div className="tnum mt-1 text-xl font-semibold">{busiest ? `${cpu.toFixed(1)}%` : "—"}</div>
-        <div className={cn("mt-auto truncate pt-1 text-xs", cpu >= 85 ? "font-medium text-foreground" : "text-muted-foreground")}>
-          {busiest ? busiest.name : "无在线服务器"}
-        </div>
+        {busiest && onOpenNode ? (
+          <button
+            type="button"
+            onClick={() => onOpenNode(busiest.id)}
+            title={`查看「${busiest.name}」详情`}
+            className={cn(
+              "mt-auto block max-w-full cursor-pointer truncate pt-1 text-left text-xs hover:underline",
+              cpu >= 85 ? "font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {busiest.name}
+          </button>
+        ) : (
+          <div className={cn("mt-auto truncate pt-1 text-xs", cpu >= 85 ? "font-medium text-foreground" : "text-muted-foreground")}>
+            {busiest ? busiest.name : "无在线服务器"}
+          </div>
+        )}
       </Tile>
 
       <Tile icon={ArrowDownUp} label={"今日流量 · " + (offset ? "UTC" + offset : "Hub 时区")}>

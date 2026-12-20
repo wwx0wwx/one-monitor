@@ -114,3 +114,9 @@
 
 /* Tabular figures keep live numbers from shifting as they update. */
 .tnum { font-variant-numeric: tabular-nums; }
+
+/* Skip off-screen card layout & paint on 100+ node fleets while keeping scroll height stable. */
+.card-auto-vis {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 270px;
+}
