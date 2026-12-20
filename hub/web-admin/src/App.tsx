@@ -155,10 +155,12 @@ export default function App() {
 
       <main className="mx-auto max-w-7xl space-y-5 px-4 py-6">
         {error && <p className="text-sm text-destructive">{error}</p>}
-        {me.initial_password_active && <div className="rounded-lg border p-3 text-sm">
-          初始密码仍然有效。首次登录只删除服务器上的明文文件。
-          <Button size="sm" variant="link" onClick={() => go("/admin/security")}>立即改密</Button>
-        </div>}
+        {me.initial_password_active && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm">
+            <span>初始密码仍然有效（首次登录只删除服务器上的明文文件），请尽快修改密码。</span>
+            <Button size="sm" variant="outline" onClick={() => go("/admin/security")}>立即改密</Button>
+          </div>
+        )}
         {!nodes ? (
           <Skeleton className="h-64" />
         ) : (
@@ -173,6 +175,7 @@ export default function App() {
             site={me.site || location.origin}
             siteName={me.site_name}
             canProvision={me.can_provision && !!provisioningSite(location.origin) && !!provisioningSite(me.site || location.origin)}
+            initialPasswordActive={Boolean(me.initial_password_active)}
           />
         )}
       </main>

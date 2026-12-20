@@ -42,3 +42,17 @@ export function visibleNeighbour<T extends { id: number }>(
   if (from < 0 || to < 0) return null
   return { from, to }
 }
+
+/** Moves `id` to the first visible slot in `order`, or null if already there. */
+export function visibleTop<T extends { id: number }>(
+  order: T[],
+  visible: T[],
+  id: number,
+): { from: number; to: number } | null {
+  if (!visible.length || visible[0].id === id) return null
+  if (!visible.some((n) => n.id === id)) return null
+  const from = order.findIndex((n) => n.id === id)
+  const to = order.findIndex((n) => n.id === visible[0].id)
+  if (from < 0 || to < 0 || from === to) return null
+  return { from, to }
+}

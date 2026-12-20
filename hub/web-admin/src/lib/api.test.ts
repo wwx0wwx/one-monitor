@@ -11,6 +11,7 @@ import {
   provisioningSite,
   requestTimeoutMs,
   restoreOutcome,
+  runPool,
   trafficCorrection,
   upload,
   uploadPath,
@@ -238,4 +239,32 @@ test("download and upload forward optional re-auth headers", async () => {
   } finally {
     globalThis.fetch = fetch_
   }
+})
+
+test("runPool bounds concurrency, preserves order, and settles mixed outcomes", async () => {
+  expect(await runPool([], 6, async () => 1)).toEqual([])
+
+  let active = 0
+  let maxActive = 0
+  const items = [40, 10, 30, 5, 25, 15, 20, 10]
+  const results = await runPool(items, 3, async (delay, idx) => {
+    active++
+    maxActive = Math.max(maxActive, active)
+    await new Promise((r) => setTimeout(r, delay))
+    active--
+    if (idx === 2 || idx === 5) throw new Error(`fail-${idx}`)
+    return `ok-${idx}`
+  })
+
+  expect(maxActive).toBe(3)
+  expect(results).toEqual([
+    { status: "fulfilled", value: "ok-0" },
+    { status: "fulfilled", value: "ok-1" },
+    { status: "rejected", reason: expect.objectContaining({ message: "fail-2" }) },
+    { status: "fulfilled", value: "ok-3" },
+    { status: "fulfilled", value: "ok-4" },
+    { status: "rejected", reason: expect.objectContaining({ message: "fail-5" }) },
+    { status: "fulfilled", value: "ok-6" },
+    { status: "fulfilled", value: "ok-7" },
+  ])
 })

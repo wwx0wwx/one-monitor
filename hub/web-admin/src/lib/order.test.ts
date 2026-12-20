@@ -1,5 +1,5 @@
 import { expect, test } from "vitest"
-import { moveIds, visibleNeighbour } from "./order.ts"
+import { moveIds, visibleNeighbour, visibleTop } from "./order.ts"
 
 // The shape of the hidden-node bug: a full order of four, a group filter
 // showing three of them, and a move whose indices must both land in the full
@@ -47,4 +47,19 @@ test("a keyboard move lands on the neighbouring visible row", () => {
   expect(visibleNeighbour(nodes, nodes, 2, 1)).toEqual({ from: 1, to: 2 })
   // A row the filter does not show has no seat to move from.
   expect(visibleNeighbour(nodes, g1, 2, 1)).toBe(null)
+})
+
+test("visibleTop lands on the first visible slot in the full order", () => {
+  const nodes = [
+    { id: 1, group: "g2" },
+    { id: 2, group: "g1" },
+    { id: 3, group: "g2" },
+    { id: 4, group: "g1" },
+  ]
+  const g1 = nodes.filter((n) => n.group === "g1")
+  expect(visibleTop(nodes, nodes, 4)).toEqual({ from: 3, to: 0 })
+  expect(visibleTop(nodes, nodes, 1)).toBe(null)
+  expect(visibleTop(nodes, g1, 4)).toEqual({ from: 3, to: 1 })
+  expect(visibleTop(nodes, g1, 2)).toBe(null)
+  expect(visibleTop(nodes, g1, 3)).toBe(null)
 })

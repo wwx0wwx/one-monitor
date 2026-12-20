@@ -1,6 +1,6 @@
 // The site settings page, and the hook every settings reader shares.
 import { useEffect, useState } from "react"
-import { RefreshCw, Settings } from "lucide-react"
+import { RefreshCw } from "lucide-react"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
@@ -11,7 +11,7 @@ import { Switch } from "@/components/ui/switch"
 import { api, changes } from "@/lib/api"
 import { bytes } from "@/lib/format"
 
-import { Field } from "./shared"
+import { ConfirmDialog, Field } from "./shared"
 
 export type Settings = Record<string, string | boolean>
 
@@ -112,17 +112,33 @@ export function SettingsStatus({ s, err, reload }: { s: Settings | null; err: st
 export function SettingsTab() {
   const { s, saved, err, reload, set, save } = useSettings()
   const [updating, setUpdating] = useState(false)
+  const [confirmRecalc, setConfirmRecalc] = useState(false)
   if (!s) return <SettingsStatus s={s} err={err} reload={reload} />
   const provider = String(s.geoip_provider ?? "ipinfo")
   const savedProvider = String(saved?.geoip_provider ?? "ipinfo")
   const providerDirty = provider !== savedProvider
+  const sitePatch = {
+    site_name: String(s.site_name ?? ""),
+    site_description: String(s.site_description ?? ""),
+    github_proxy: String(s.github_proxy ?? ""),
+    billing_public: s.billing_public === "on" ? "on" : "off",
+    public_page: s.public_page === "off" ? "off" : "on",
+    auto_join_ping: s.auto_join_ping === "on" ? "on" : "off",
+    cf_connecting_ip: s.cf_connecting_ip === "on" ? "on" : "off",
+    // Was missing from this call before: the switch above edited
+    // local state only, and a reload quietly showed the unsaved
+    // value as if it were the hub's.
+    trust_private_xff: s.trust_private_xff === "on" ? "on" : "off",
+    trusted_proxies: String(s.trusted_proxies ?? ""),
+  }
+  const siteDirty = Object.keys(changes(saved ?? {}, sitePatch)).length > 0
 
   async function recalculate() {
-    if (!window.confirm("按当前本地地理库重算所有已知 IP 的国家，未命中的旧标记会清除。继续？")) return
     setUpdating(true)
     try {
       const r = await api<{ found: number; missed: number }>("/geoip/recalculate", { method: "POST" })
       toast.success("已定位 " + r.found + " 台，未命中 " + r.missed + " 台")
+      setConfirmRecalc(false)
     } catch (e) { toast.error((e as Error).message) } finally { setUpdating(false) }
   }
 
@@ -144,100 +160,97 @@ export function SettingsTab() {
 
   return (
     <div className="space-y-4">
-      <Card className="gap-4 p-5">
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="站点名称">
-            <Input value={String(s.site_name ?? "")} onChange={(e) => set("site_name", e.target.value)} placeholder="Monitor" />
-          </Field>
-          <Field label="GitHub 代理" hint="留空直连。仅在 hub 自己拉不到 GitHub Release 时填。这个地址返回的字节会被安装到每一台服务器上，只填信得过的镜像">
+      <Card className="gap-5 p-5">
+        <div className="space-y-4">
+          <h3 className="text-sm font-medium">站点信息</h3>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="站点名称">
+              <Input value={String(s.site_name ?? "")} onChange={(e) => set("site_name", e.target.value)} placeholder="Monitor" />
+            </Field>
+            <Field label="GitHub 代理" hint="留空直连。仅在 hub 自己拉不到 GitHub Release 时填。这个地址返回的字节会被安装到每一台服务器上，只填信得过的镜像">
+              <Input
+                value={String(s.github_proxy ?? "")}
+                onChange={(e) => set("github_proxy", e.target.value)}
+                placeholder="https://ghfast.top"
+              />
+            </Field>
+          </div>
+          <Field label="站点描述" hint="公开页标题下方展示，并写入页面 meta description">
             <Input
-              value={String(s.github_proxy ?? "")}
-              onChange={(e) => set("github_proxy", e.target.value)}
-              placeholder="https://ghfast.top"
+              value={String(s.site_description ?? "")}
+              onChange={(e) => set("site_description", e.target.value)}
+              placeholder="一句话介绍这个状态页"
             />
           </Field>
         </div>
-        <Field label="站点描述" hint="公开页标题下方展示，并写入页面 meta description">
-          <Input
-            value={String(s.site_description ?? "")}
-            onChange={(e) => set("site_description", e.target.value)}
-            placeholder="一句话介绍这个状态页"
-          />
-        </Field>
-        {/* 不是 <label>：点文字不该切换开关，只有开关自己可点。
-            aria-labelledby 保住读屏软件那边的关联。 */}
-        <div className="flex items-center gap-2 text-sm">
-          <Switch
-            aria-labelledby="public-page-label"
-            checked={s.public_page !== "off"}
-            onCheckedChange={(v) => set("public_page", v ? "on" : "off")}
-          />
-          <span id="public-page-label">开放公开状态页，关闭后所有页面需登录</span>
+
+        <div className="space-y-3 border-t pt-4">
+          <h3 className="text-sm font-medium">公开与隐私</h3>
+          {/* 不是 <label>：点文字不该切换开关，只有开关自己可点。
+              aria-labelledby 保住读屏软件那边的关联。 */}
+          <div className="flex items-center gap-2 text-sm">
+            <Switch
+              aria-labelledby="public-page-label"
+              checked={s.public_page !== "off"}
+              onCheckedChange={(v) => set("public_page", v ? "on" : "off")}
+            />
+            <span id="public-page-label">开放公开状态页，关闭后所有页面需登录</span>
+          </div>
+          <div className="flex items-center gap-2 text-sm">
+            <Switch aria-labelledby="billing-label" checked={s.billing_public === "on"} onCheckedChange={(v) => set("billing_public", v ? "on" : "off")} />
+            <span id="billing-label">公开账单数据（价格、币种、周期、到期日）。开启后访客可通过接口读取，即使主题隐藏价格。</span>
+          </div>
+          <div className="flex items-center gap-2 text-sm">
+            <Switch
+              aria-labelledby="auto-ping-label"
+              checked={s.auto_join_ping === "on"}
+              onCheckedChange={(v) => set("auto_join_ping", v ? "on" : "off")}
+            />
+            <span id="auto-ping-label">新添加的服务器自动加入全部延迟检测任务</span>
+          </div>
         </div>
-        <div className="flex items-center gap-2 text-sm">
-          <Switch aria-labelledby="billing-label" checked={s.billing_public === "on"} onCheckedChange={(v) => set("billing_public", v ? "on" : "off")} />
-          <span id="billing-label">公开账单数据（价格、币种、周期、到期日）。开启后访客可通过接口读取，即使主题隐藏价格。</span>
-        </div>
-        <div className="flex items-center gap-2 text-sm">
-          <Switch
-            aria-labelledby="auto-ping-label"
-            checked={s.auto_join_ping === "on"}
-            onCheckedChange={(v) => set("auto_join_ping", v ? "on" : "off")}
-          />
-          <span id="auto-ping-label">新添加的服务器自动加入全部延迟检测任务</span>
-        </div>
-        <div className="flex items-center gap-2 text-sm">
-          <Switch
-            aria-labelledby="cf-ip-label"
-            checked={s.cf_connecting_ip === "on"}
-            onCheckedChange={(v) => set("cf_connecting_ip", v ? "on" : "off")}
-          />
-          <span id="cf-ip-label">
-            域名经 Cloudflare 橙云代理时，按 CF-Connecting-IP 识别服务器真实 IP
-          </span>
-        </div>
-        <div className="flex items-center gap-2 text-sm">
-          <Switch
-            aria-labelledby="private-xff-label"
-            checked={s.trust_private_xff === "on"}
-            onCheckedChange={(v) => set("trust_private_xff", v ? "on" : "off")}
-          />
-          <span id="private-xff-label">
-            反代与 hub 之间经过内网时按 X-Forwarded-For 识别来源。默认关闭：反代在本机时不需要；Docker 等容器部署、反代不在同一台机器时需要打开
-          </span>
-        </div>
-        <Field
-          label="信任的代理地址"
-          hint="逗号分隔的 IP 或网段（如 172.18.0.4, 10.0.0.0/24）。列出的地址发来的 X-Forwarded-For 会被信任，比上面的内网开关更收紧；留空则只按上面两项判断"
-        >
-          <Input
-            value={String(s.trusted_proxies ?? "")}
-            onChange={(e) => set("trusted_proxies", e.target.value)}
-            placeholder="172.18.0.4, 10.0.0.0/24"
-          />
-        </Field>
-        <div>
-          <Button
-            size="sm"
-            onClick={() =>
-              save({
-                site_name: String(s.site_name ?? ""),
-                site_description: String(s.site_description ?? ""),
-                github_proxy: String(s.github_proxy ?? ""),
-                billing_public: s.billing_public === "on" ? "on" : "off",
-                public_page: s.public_page === "off" ? "off" : "on",
-                auto_join_ping: s.auto_join_ping === "on" ? "on" : "off",
-                cf_connecting_ip: s.cf_connecting_ip === "on" ? "on" : "off",
-                // Was missing from this call before: the switch above edited
-                // local state only, and a reload quietly showed the unsaved
-                // value as if it were the hub's.
-                trust_private_xff: s.trust_private_xff === "on" ? "on" : "off",
-                trusted_proxies: String(s.trusted_proxies ?? ""),
-              })
-            }
+
+        <div className="space-y-3 border-t pt-4">
+          <h3 className="text-sm font-medium">反向代理与真实 IP</h3>
+          <div className="flex items-center gap-2 text-sm">
+            <Switch
+              aria-labelledby="cf-ip-label"
+              checked={s.cf_connecting_ip === "on"}
+              onCheckedChange={(v) => set("cf_connecting_ip", v ? "on" : "off")}
+            />
+            <span id="cf-ip-label">
+              域名经 Cloudflare 橙云代理时，按 CF-Connecting-IP 识别服务器真实 IP
+            </span>
+          </div>
+          <div className="flex items-center gap-2 text-sm">
+            <Switch
+              aria-labelledby="private-xff-label"
+              checked={s.trust_private_xff === "on"}
+              onCheckedChange={(v) => set("trust_private_xff", v ? "on" : "off")}
+            />
+            <span id="private-xff-label">
+              反代与 hub 之间经过内网时按 X-Forwarded-For 识别来源。默认关闭：反代在本机时不需要；Docker 等容器部署、反代不在同一台机器时需要打开
+            </span>
+          </div>
+          <Field
+            label="信任的代理地址"
+            hint="逗号分隔的 IP 或网段（如 172.18.0.4, 10.0.0.0/24）。列出的地址发来的 X-Forwarded-For 会被信任，比上面的内网开关更收紧；留空则只按上面两项判断"
           >
+            <Input
+              value={String(s.trusted_proxies ?? "")}
+              onChange={(e) => set("trusted_proxies", e.target.value)}
+              placeholder="172.18.0.4, 10.0.0.0/24"
+            />
+          </Field>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 border-t pt-4">
+          <Button size="sm" disabled={!siteDirty} onClick={() => save(sitePatch)}>
             保存站点设置
           </Button>
+          {siteDirty && (
+            <span className="text-xs text-amber-600 dark:text-amber-400">有未保存的改动</span>
+          )}
         </div>
       </Card>
 
@@ -297,7 +310,7 @@ export function SettingsTab() {
             <Button size="sm" variant="secondary" disabled={updating || providerDirty} onClick={updateGeoip}>
               <RefreshCw className={updating ? "animate-spin" : ""} /> {updating ? "更新中…" : "更新数据库"}
             </Button>
-            <Button size="sm" variant="secondary" disabled={updating || providerDirty || !s.geoip_updated} onClick={recalculate}>重算现有节点</Button>
+            <Button size="sm" variant="secondary" disabled={updating || providerDirty || !s.geoip_updated} onClick={() => setConfirmRecalc(true)}>重算现有节点</Button>
             <p className="w-full text-xs text-muted-foreground">更换来源或更新数据库后，现有国家标记保持不变，点击重算才会刷新。旧版未标注来源的地理库需要重新下载。</p>
             {providerDirty ? (
               <span className="text-xs text-amber-600 dark:text-amber-400">
@@ -313,6 +326,17 @@ export function SettingsTab() {
           </div>
         )}
       </Card>
+      {confirmRecalc && (
+        <ConfirmDialog
+          title="重算现有节点的国家标记？"
+          description="按当前本地地理库重算所有已知 IP 的国家，未命中的旧标记会清除。"
+          confirmLabel={updating ? "重算中…" : "确认重算"}
+          variant="default"
+          busy={updating}
+          onClose={() => !updating && setConfirmRecalc(false)}
+          onConfirm={recalculate}
+        />
+      )}
     </div>
   )
 }

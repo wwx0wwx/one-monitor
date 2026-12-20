@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
-import { api, type Node } from "@/lib/api"
+import { api, runPool, type Node } from "@/lib/api"
 
 import { Field } from "./shared"
 import { SettingsStatus, useSettings } from "./settings"
@@ -79,14 +79,15 @@ export function OfflineNodes({ nodes, refresh }: { nodes: Node[]; refresh: () =>
   // Collapsed until asked for: at fleet scale the flat switch grid was the
   // tallest thing on the notification page.
   const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState("")
 
   const [retry, setRetry] = useState<{ failed: Node[]; on: boolean } | null>(null)
   async function apply(targets: Node[], on: boolean, again = false) {
     setBusy(true)
     const changed = targets.filter((n) => again || !!n.notify !== on)
     try {
-      const results = await Promise.allSettled(changed.map((n) =>
-        api(`/nodes/${n.id}`, { method: "PUT", body: JSON.stringify({ notify: on }) })))
+      const results = await runPool(changed, 6, (n) =>
+        api(`/nodes/${n.id}`, { method: "PUT", body: JSON.stringify({ notify: on }) }))
       const failed = changed.filter((_, i) => results[i].status === "rejected")
       setRetry(failed.length ? { failed, on } : null)
       if (!failed.length) toast.success(`成功更新 ${changed.length} 台`)
@@ -97,6 +98,12 @@ export function OfflineNodes({ nodes, refresh }: { nodes: Node[]; refresh: () =>
   }
 
   const enabled = nodes.filter((n) => n.notify).length
+  const groups = [...new Set(nodes.map((n) => n.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"))
+  const needle = query.trim().toLowerCase()
+  const filtered = needle
+    ? nodes.filter((n) => [n.name, n.group, n.country].some((v) => v?.toLowerCase().includes(needle)))
+    : nodes
+
   return (
     <Card className="gap-4 p-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -117,13 +124,52 @@ export function OfflineNodes({ nodes, refresh }: { nodes: Node[]; refresh: () =>
         <Button size="sm" disabled={busy} onClick={() => apply(retry.failed, retry.on, true)}>仅重试失败项</Button>
       </div>}
       {open && nodes.length > 0 && (
-        <div className="grid max-h-64 gap-x-6 gap-y-2 overflow-y-auto sm:grid-cols-2">
-          {nodes.map((node) => (
-            <label key={node.id} className="flex cursor-pointer items-center justify-between gap-3 text-sm">
-              <span className="truncate">{node.name}</span>
-              <Switch checked={!!node.notify} disabled={busy} onCheckedChange={(v) => apply([node], v)} />
-            </label>
-          ))}
+        <div className="space-y-3 border-t pt-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              className="h-8 w-full sm:w-64 text-xs"
+              placeholder="搜索服务器或分组…"
+              aria-label="搜索离线通知服务器"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            {groups.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                {groups.map((g) => {
+                  const groupNodes = nodes.filter((n) => n.group === g)
+                  const onCount = groupNodes.filter((n) => n.notify).length
+                  const allOn = onCount === groupNodes.length
+                  return (
+                    <button
+                      key={g}
+                      type="button"
+                      disabled={busy}
+                      title={allOn ? `点击关闭「${g}」全部离线通知` : `点击开启「${g}」全部离线通知`}
+                      onClick={() => apply(groupNodes, !allOn)}
+                      className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors disabled:opacity-50 ${
+                        allOn
+                          ? "border-primary bg-secondary font-medium text-foreground"
+                          : "text-muted-foreground hover:bg-muted"
+                      }`}
+                    >
+                      {g} {onCount}/{groupNodes.length}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+          <div className="grid max-h-64 gap-x-6 gap-y-2 overflow-y-auto sm:grid-cols-2">
+            {filtered.map((node) => (
+              <label key={node.id} className="flex cursor-pointer items-center justify-between gap-3 text-sm">
+                <span className="truncate" title={node.name}>{node.name}</span>
+                <Switch checked={!!node.notify} disabled={busy} onCheckedChange={(v) => apply([node], v)} />
+              </label>
+            ))}
+            {filtered.length === 0 && (
+              <p className="text-xs text-muted-foreground">没有匹配的服务器</p>
+            )}
+          </div>
         </div>
       )}
     </Card>
@@ -144,14 +190,52 @@ function DeliveryStatus() {
     return () => clearInterval(timer)
   }, [])
   const stamp = (value: Stamp) => value ? value[0] + " " + new Date(value[1] * 1000).toLocaleString() : "无"
-  if (!state) return <p className="text-xs">{state === null ? "投递状态暂不可用" : "正在读取投递状态…"}</p>
-  return <Card className="gap-2 p-5 text-sm">
-    <h3 className="font-medium">本次启动后的投递（含测试，按渠道计）</h3>
-    <p>成功 {state.success} · 最近成功 {stamp(state.last_success)}</p>
-    <p>失败 {state.failed} · 最近失败 {stamp(state.last_failure)} · 未投递丢弃 {state.dropped}</p>
-    <p className="text-xs text-muted-foreground">超过宽限期后恢复，1 小时内再次离线将防抖 30 分钟。每 30 秒检查一次，最终失败或丢弃后不会自动补发。</p>
-    {state.pending.map(([name, flap, time]) => <p key={name}>{name} · {flap ? "防抖中" : "宽限期内"} · 预计 {new Date(time * 1000).toLocaleString()} 提醒</p>)}
-  </Card>
+  if (!state) return <p className="text-xs text-muted-foreground">{state === null ? "投递状态暂不可用" : "正在读取投递状态…"}</p>
+  return (
+    <Card className="gap-3 p-5 text-sm">
+      <div>
+        <h3 className="font-medium">本次启动后的投递（含测试，按渠道计）</h3>
+        <p className="mt-1 text-xs text-muted-foreground">
+          超过宽限期后恢复，1 小时内再次离线将防抖 30 分钟。每 30 秒检查一次，最终失败或丢弃后不会自动补发。
+        </p>
+      </div>
+      <div className="grid gap-2.5 sm:grid-cols-3">
+        <div className="rounded-lg border bg-muted/20 px-3.5 py-2.5">
+          <div className="text-xs text-muted-foreground">成功</div>
+          <div className="tnum mt-1 text-xl font-semibold">{state.success}</div>
+          <div className="mt-1 truncate text-[11px] text-muted-foreground" title={stamp(state.last_success)}>
+            最近：{stamp(state.last_success)}
+          </div>
+        </div>
+        <div className={`rounded-lg border px-3.5 py-2.5 ${state.failed > 0 ? "border-destructive/40 bg-destructive/5" : "bg-muted/20"}`}>
+          <div className="text-xs text-muted-foreground">失败</div>
+          <div className={`tnum mt-1 text-xl font-semibold ${state.failed > 0 ? "text-destructive" : ""}`}>{state.failed}</div>
+          <div className="mt-1 truncate text-[11px] text-muted-foreground" title={stamp(state.last_failure)}>
+            最近：{stamp(state.last_failure)}
+          </div>
+        </div>
+        <div className={`rounded-lg border px-3.5 py-2.5 ${state.dropped > 0 ? "border-destructive/40 bg-destructive/5" : "bg-muted/20"}`}>
+          <div className="text-xs text-muted-foreground">未投递丢弃</div>
+          <div className={`tnum mt-1 text-xl font-semibold ${state.dropped > 0 ? "text-destructive" : ""}`}>{state.dropped}</div>
+          <div className="mt-1 text-[11px] text-muted-foreground">队列满或未配渠道时丢弃</div>
+        </div>
+      </div>
+      {state.pending.length > 0 && (
+        <div className="space-y-1.5 rounded-lg border bg-muted/20 px-3.5 py-2.5 text-xs">
+          <div className="font-medium text-muted-foreground">待告警队列（{state.pending.length}）</div>
+          {state.pending.map(([name, flap, time]) => (
+            <div key={name} className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium">{name}</span>
+              <span className="flex items-center gap-2 text-muted-foreground">
+                <Badge variant="outline" className="font-normal">{flap ? "防抖中" : "宽限期内"}</Badge>
+                <span className="tnum">预计 {new Date(time * 1000).toLocaleString()}</span>
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </Card>
+  )
 }
 
 export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void }) {

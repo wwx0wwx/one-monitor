@@ -26,11 +26,13 @@ export function Ping({ nodes }: { nodes: Node[] }) {
   // The server picker starts open for new tasks (or small fleets) so operators
   // never accidentally create an unassigned 0-node monitor.
   const [pickerOpen, setPickerOpen] = useState(false)
+  const [pickerQuery, setPickerQuery] = useState("")
 
   function openEditor(task: Partial<PingTask>) {
     setEditing(task)
     setIntervalText(String(task.interval ?? 60))
     setPickerOpen(!task.id || nodes.length <= 8)
+    setPickerQuery("")
   }
 
   const load = () =>
@@ -80,9 +82,29 @@ export function Ping({ nodes }: { nodes: Node[] }) {
   const toggle = (id: number) =>
     setEditing((t) => {
       if (!t) return t
-      const nodes = t.nodes ?? []
-      return { ...t, nodes: nodes.includes(id) ? nodes.filter((n) => n !== id) : [...nodes, id] }
+      const current = t.nodes ?? []
+      return { ...t, nodes: current.includes(id) ? current.filter((n) => n !== id) : [...current, id] }
     })
+
+  const groups = [...new Set(nodes.map((n) => n.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"))
+  const pickerNeedle = pickerQuery.trim().toLowerCase()
+  const pickerNodes = pickerNeedle
+    ? nodes.filter((n) => [n.name, n.group, n.country].some((v) => v?.toLowerCase().includes(pickerNeedle)))
+    : nodes
+
+  function toggleGroup(group: string) {
+    const ids = nodes.filter((n) => n.group === group).map((n) => n.id)
+    setEditing((t) => {
+      if (!t) return t
+      const current = new Set(t.nodes ?? [])
+      const allIn = ids.length > 0 && ids.every((id) => current.has(id))
+      for (const id of ids) {
+        if (allIn) current.delete(id)
+        else current.add(id)
+      }
+      return { ...t, nodes: [...current] }
+    })
+  }
 
   return (
     <div className="space-y-4">
@@ -198,14 +220,56 @@ export function Ping({ nodes }: { nodes: Node[] }) {
                   </div>
                 </div>
                 {pickerOpen && (
-                  <div className="max-h-64 space-y-1 overflow-y-auto rounded-lg border bg-muted/20 p-2">
-                    {nodes.map((n) => (
-                      <label key={n.id} className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-sm hover:bg-background">
-                        <input type="checkbox" checked={editing.nodes?.includes(n.id) ?? false} onChange={() => toggle(n.id)} className="accent-primary" />
-                        {n.name}
-                      </label>
-                    ))}
-                    {nodes.length === 0 && <p className="p-2 text-xs text-muted-foreground">先添加服务器</p>}
+                  <div className="space-y-2 rounded-lg border bg-muted/20 p-2">
+                    {nodes.length > 0 && (
+                      <div className="space-y-2 px-0.5">
+                        <Input
+                          className="h-8 bg-background text-xs"
+                          placeholder="搜索服务器名称、分组或地区…"
+                          aria-label="搜索探测运行服务器"
+                          value={pickerQuery}
+                          onChange={(e) => setPickerQuery(e.target.value)}
+                        />
+                        {groups.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {groups.map((g) => {
+                              const groupNodes = nodes.filter((n) => n.group === g)
+                              const picked = groupNodes.filter((n) => editing.nodes?.includes(n.id)).length
+                              const allIn = picked === groupNodes.length
+                              return (
+                                <button
+                                  key={g}
+                                  type="button"
+                                  onClick={() => toggleGroup(g)}
+                                  className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors ${
+                                    allIn
+                                      ? "border-primary bg-secondary font-medium text-foreground"
+                                      : "bg-background text-muted-foreground hover:bg-muted"
+                                  }`}
+                                >
+                                  {g} {picked}/{groupNodes.length}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <div className="max-h-56 space-y-1 overflow-y-auto">
+                      {pickerNodes.map((n) => (
+                        <label key={n.id} className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-sm hover:bg-background">
+                          <span className="flex min-w-0 items-center gap-2">
+                            <input type="checkbox" checked={editing.nodes?.includes(n.id) ?? false} onChange={() => toggle(n.id)} className="shrink-0 accent-primary" />
+                            <span className="truncate" title={n.name}>{n.name}</span>
+                          </span>
+                          {n.group && <span className="shrink-0 text-xs text-muted-foreground">{n.group}</span>}
+                        </label>
+                      ))}
+                      {nodes.length === 0 && <p className="p-2 text-xs text-muted-foreground">先添加服务器</p>}
+                      {nodes.length > 0 && pickerNodes.length === 0 && (
+                        <p className="p-2 text-xs text-muted-foreground">没有匹配的服务器</p>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>

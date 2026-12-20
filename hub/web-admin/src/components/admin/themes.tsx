@@ -34,6 +34,12 @@ export function Themes() {
   const [doomed, setDoomed] = useState<Theme | null>(null)
   const [zoomed, setZoomed] = useState<Theme | null>(null)
   const [pendingUpload, setPendingUpload] = useState<File | null>(null)
+  const [pendingUpdate, setPendingUpdate] = useState<{
+    theme: Theme
+    current: string
+    version: string
+    downgrade: boolean
+  } | null>(null)
   const picker = useRef<HTMLInputElement>(null)
   // 站点级的状态页背景：开关与链接草稿各自独立保存，避免失焦保存与开关竞态。
   const [bgEnabled, setBgEnabled] = useState<"on" | "off">("off")
@@ -150,10 +156,23 @@ export function Themes() {
         toast.success(theme.name + " 已是最新版本 " + version)
         return
       }
-      const action = downgrade ? "降级" : "升级"
-      if (!window.confirm(theme.name + " · " + current + " → " + version + "。确认从 GitHub " + action + "并替换当前主题？")) return
-      const result = await api<{ updated: boolean; version: string }>(path + "?" + new URLSearchParams({ from: current, to: version }), { method: "POST" })
+      setPendingUpdate({ theme, current, version, downgrade })
+    } catch (e) {
+      toast.error((e as Error).message)
+    } finally {
+      setBusy("")
+    }
+  }
+
+  async function confirmUpdate() {
+    if (!pendingUpdate) return
+    const { theme, current, version } = pendingUpdate
+    setBusy(`update:${theme.short}`)
+    try {
+      const path = "/themes/" + theme.short + "/update?" + new URLSearchParams({ from: current, to: version })
+      const result = await api<{ updated: boolean; version: string }>(path, { method: "POST" })
       toast.success(theme.name + " 当前版本 " + result.version)
+      setPendingUpdate(null)
       load()
     } catch (e) {
       toast.error((e as Error).message)
@@ -388,6 +407,23 @@ export function Themes() {
           busy={busy === "upload"}
           onClose={() => setPendingUpload(null)}
           onConfirm={(pw) => install(pendingUpload, pw)}
+        />
+      )}
+      {pendingUpdate && (
+        <ConfirmDialog
+          title={`${pendingUpdate.downgrade ? "降级" : "升级"}主题「${pendingUpdate.theme.name}」？`}
+          description={`${pendingUpdate.current} → ${pendingUpdate.version}。确认从 GitHub ${pendingUpdate.downgrade ? "降级" : "升级"}并替换当前主题？`}
+          confirmLabel={
+            busy === `update:${pendingUpdate.theme.short}`
+              ? "更新中…"
+              : pendingUpdate.downgrade
+                ? "确认降级"
+                : "确认升级"
+          }
+          variant={pendingUpdate.downgrade ? "destructive" : "default"}
+          busy={busy === `update:${pendingUpdate.theme.short}`}
+          onClose={() => !busy && setPendingUpdate(null)}
+          onConfirm={confirmUpdate}
         />
       )}
       {doomed && (

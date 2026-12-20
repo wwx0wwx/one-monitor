@@ -118,6 +118,7 @@ export function ConfirmDialog({
   description,
   confirmLabel,
   cancelLabel = "取消",
+  variant = "destructive",
   busy = false,
   cancelDisabled,
   onClose,
@@ -128,6 +129,7 @@ export function ConfirmDialog({
   confirmLabel: string
   /** The cancel button's own text, for the one dialog whose cancel means something while busy (a restore in progress). */
   cancelLabel?: string
+  variant?: "default" | "destructive"
   busy?: boolean
   /** Override cancel button disabled state independently from `busy` (e.g. allow aborting chunk uploads before the final chunk). */
   cancelDisabled?: boolean
@@ -143,7 +145,7 @@ export function ConfirmDialog({
         </DialogHeader>
         <DialogFooter className="border-t pt-4">
           <Button variant="ghost" onClick={onClose} disabled={cancelDisabled ?? busy}>{cancelLabel}</Button>
-          <Button variant="destructive" onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>
+          <Button variant={variant} onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

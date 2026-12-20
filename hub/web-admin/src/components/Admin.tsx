@@ -34,6 +34,7 @@ export function Admin({
   site,
   siteName,
   canProvision,
+  initialPasswordActive,
 }: {
   path: string
   go: (to: string) => void
@@ -42,6 +43,7 @@ export function Admin({
   site: string
   siteName: string
   canProvision: boolean
+  initialPasswordActive: boolean
 }) {
   return (
     <div className="flex flex-col gap-6 md:flex-row">
@@ -69,7 +71,7 @@ export function Admin({
 
       <div className="min-w-0 flex-1">
         {path === "/admin" || path === "/admin/nodes" ? (
-          <Nodes nodes={nodes} refresh={refresh} site={site} canProvision={canProvision} go={go} />
+          <Nodes nodes={nodes} refresh={refresh} site={site} canProvision={canProvision} initialPasswordActive={initialPasswordActive} go={go} />
         ) : path === "/admin/ping" ? (
           <Ping nodes={nodes} />
         ) : path === "/admin/notify" ? (

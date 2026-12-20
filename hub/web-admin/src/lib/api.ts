@@ -77,6 +77,33 @@ export function changes<T extends object>(initial: T, values: Partial<T>): Parti
   return Object.fromEntries(Object.entries(values).filter(([key, value]) => value !== initial[key as keyof T])) as Partial<T>
 }
 
+/**
+ * Runs `fn` across `items` with at most `limit` concurrent promises in flight,
+ * preserving input order in the returned `PromiseSettledResult` list.
+ */
+export async function runPool<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<PromiseSettledResult<R>[]> {
+  const results = new Array<PromiseSettledResult<R>>(items.length)
+  if (!items.length) return results
+  const width = Math.max(1, Math.min(Math.floor(limit), items.length))
+  let next = 0
+  async function worker() {
+    while (next < items.length) {
+      const index = next++
+      try {
+        results[index] = { status: "fulfilled", value: await fn(items[index], index) }
+      } catch (reason) {
+        results[index] = { status: "rejected", reason }
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: width }, worker))
+  return results
+}
+
 export const GIB = 1024 ** 3
 
 /**
