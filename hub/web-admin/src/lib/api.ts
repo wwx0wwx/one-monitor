@@ -315,9 +315,23 @@ async function raw(path: string, init?: RequestInit): Promise<Response> {
   return res
 }
 
+function readRevision(res: Response): string | null {
+  const rev = res.headers.get("x-theme-config-revision")?.trim()
+  if (rev) return rev
+  const etag = res.headers.get("etag")?.trim()
+  if (!etag) return null
+  return etag.replace(/^W\//, "").trim().replace(/^"|"$/g, "") || null
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await raw(path, init)
   return res.status === 204 ? (undefined as T) : res.json()
+}
+
+export async function apiWithRev<T>(path: string, init?: RequestInit): Promise<{ data: T; rev: string | null }> {
+  const res = await raw(path, init)
+  const data = res.status === 204 ? (undefined as T) : await res.json()
+  return { data, rev: readRevision(res) }
 }
 
 /** Confirm binary/bodyless operations via UTF-8 JSON. Only the opaque,

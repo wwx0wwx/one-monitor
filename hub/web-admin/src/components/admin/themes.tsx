@@ -11,7 +11,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
-import { api, confirmation, upload } from "@/lib/api"
+import { api, ApiError, apiWithRev, confirmation, upload } from "@/lib/api"
 import {
   type ConfigField,
   configFields,
@@ -39,9 +39,10 @@ export type Theme = {
   config?: unknown
 }
 
-function ThemeConfigDialog({ theme, saved, onClose }: {
+function ThemeConfigDialog({ theme, saved, rev, onClose }: {
   theme: Theme
   saved: Record<string, unknown>
+  rev: string | null
   onClose: () => void
 }) {
   const form = configForm(theme.config)
@@ -54,6 +55,7 @@ function ThemeConfigDialog({ theme, saved, onClose }: {
   // Undeclared keys are preserved across ordinary saves; 「恢复默认」 clears
   // `base` too so stale publicly readable keys can be dropped cleanly.
   const [base, setBase] = useState(saved)
+  const [currentRev, setCurrentRev] = useState(rev)
   const [saving, setSaving] = useState(false)
 
   const set = (key: string, value: unknown) => setValues((old) => ({ ...old, [key]: value }))
@@ -81,11 +83,28 @@ function ThemeConfigDialog({ theme, saved, onClose }: {
         base,
         Object.fromEntries(fields.map((f) => [f.key, typed(f)])),
       )
-      await api(`/themes/${theme.short}/config`, { method: "PUT", body: JSON.stringify(payload) })
+      await apiWithRev<void>(`/themes/${theme.short}/config`, {
+        method: "PUT",
+        headers: currentRev ? { "X-Theme-Config-Revision": currentRev } : undefined,
+        body: JSON.stringify(payload),
+      })
       toast.success("主题设置已保存，公开页刷新后生效")
       onClose()
     } catch (err) {
-      toast.error((err as Error).message)
+      if (err instanceof ApiError && (err.status === 409 || err.status === 412)) {
+        try {
+          const fresh = await apiWithRev<Record<string, unknown>>(`/themes/${theme.short}/config`)
+          const clean = fresh.data && typeof fresh.data === "object" && !Array.isArray(fresh.data) ? fresh.data : {}
+          setBase(clean)
+          setValues(configValues(fields, clean))
+          setCurrentRev(fresh.rev)
+          toast.warning("主题设置已在其他页面更新，已重新加载最新配置，请核对后再保存")
+        } catch {
+          toast.error("主题设置已在其他页面更新，请关闭弹窗并重新打开后再保存")
+        }
+      } else {
+        toast.error((err as Error).message)
+      }
     } finally {
       setSaving(false)
     }
@@ -212,7 +231,7 @@ export function Themes() {
   const [busy, setBusy] = useState("")
   const [doomed, setDoomed] = useState<Theme | null>(null)
   const [zoomed, setZoomed] = useState<Theme | null>(null)
-  const [configuring, setConfiguring] = useState<{ theme: Theme; saved: Record<string, unknown> } | null>(null)
+  const [configuring, setConfiguring] = useState<{ theme: Theme; saved: Record<string, unknown>; rev: string | null } | null>(null)
   const [pendingUpload, setPendingUpload] = useState<File | null>(null)
   const [pendingUpdate, setPendingUpdate] = useState<{
     theme: Theme
@@ -246,8 +265,8 @@ export function Themes() {
   async function openConfig(theme: Theme) {
     setBusy(`config:${theme.short}`)
     try {
-      const saved = await api<Record<string, unknown>>(`/themes/${theme.short}/config`)
-      setConfiguring({ theme, saved: saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {} })
+      const { data, rev } = await apiWithRev<Record<string, unknown>>(`/themes/${theme.short}/config`)
+      setConfiguring({ theme, saved: data && typeof data === "object" && !Array.isArray(data) ? data : {}, rev })
     } catch (e) {
       toast.error((e as Error).message)
     } finally {
@@ -453,6 +472,7 @@ export function Themes() {
         <ThemeConfigDialog
           theme={configuring.theme}
           saved={configuring.saved}
+          rev={configuring.rev}
           onClose={() => setConfiguring(null)}
         />
       )}
