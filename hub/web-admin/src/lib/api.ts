@@ -27,6 +27,8 @@ export type Node = {
   sort: number
   public: boolean
   online: boolean
+  /** True when the agent's reported interface address is private/NAT. */
+  nat?: boolean
   last_seen: number
   metrics: Metrics | null
   os: string
@@ -127,26 +129,44 @@ export function trafficCorrection(
   )
 }
 
-/** Private, carrier-grade NAT, loopback or link-local: unreachable from outside the machine's own network. */
+/** Private, carrier-grade NAT, loopback or link-local IPv4: unreachable from outside the machine's own network. */
 function isLocalV4(ip: string): boolean {
   const [a, b] = ip.split(".").map(Number)
   return a === 10 || a === 127 || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168) ||
-    (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254)
+    (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254) || a === 0
+}
+
+/** ULA (fc00::/7), link-local (fe80::/10), loopback (::1) or unspecified (::) IPv6. */
+function isLocalV6(ip: string): boolean {
+  const lower = ip.trim().toLowerCase()
+  if (lower === "::" || lower === "::1") return true
+  const mapped = lower.startsWith("::ffff:") ? lower.slice(7) : ""
+  if (mapped.includes(".")) return isLocalV4(mapped)
+  const first = parseInt(lower.split(":")[0] || "0", 16)
+  return Number.isFinite(first) && ((first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80)
+}
+
+function isLocalIp(ip: string): boolean {
+  return ip.includes(":") ? isLocalV6(ip) : isLocalV4(ip)
 }
 
 /**
- * The addresses shown for a node. The agent reports its interfaces; `ip` is
- * where its connection arrived from, which the hub canonicalizes to dotted form
- * for IPv4. Behind NAT the interface holds only a private IPv4 while the
- * connection arrives from the public one, so that address leads. `ip` alone is
- * also the fallback for an agent too old to report its interfaces.
+ * The addresses shown for a node. Behind NAT the interface holds only private
+ * IPv4/ULA IPv6 while the connection arrives from a public address; prefer
+ * globally reachable addresses and fall back to the hub-observed peer IP when
+ * the reported interface for that family is private or absent.
  */
 export function addresses(node: Pick<Node, "ip" | "ipv4" | "ipv6">): string[] {
   const reported = [node.ipv4, node.ipv6].filter(Boolean) as string[]
   const { ip } = node
-  if (!ip) return reported
-  if (node.ipv4 && isLocalV4(node.ipv4) && ip.includes(".") && !isLocalV4(ip)) return [ip, ...reported]
-  return reported.length ? reported : [ip]
+  const publicReported = reported.filter((a) => !isLocalIp(a))
+  if (ip && !isLocalIp(ip)) {
+    const isV4 = ip.includes(".")
+    const hasPublicSameFamily = publicReported.some((a) => a.includes(".") === isV4)
+    const pub = hasPublicSameFamily ? publicReported : [ip, ...publicReported]
+    return [...new Set(pub)]
+  }
+  return publicReported.length ? publicReported : reported.length ? reported : ip ? [ip] : []
 }
 
 /** Installation commands require a TLS origin with a domain, never an IP. */

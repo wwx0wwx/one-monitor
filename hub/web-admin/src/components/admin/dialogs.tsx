@@ -235,7 +235,7 @@ export function BillingForm({ node, onClose, onSaved }: {
           price: Math.max(0, Number(price) || 0),
           currency: form.currency,
           billing_cycle: form.billing_cycle,
-          expires_at: once ? null : form.expires_at || null,
+          expires_at: form.expires_at || null,
           auto_renew: !once && form.auto_renew,
         })),
       })
@@ -289,8 +289,8 @@ export function BillingForm({ node, onClose, onSaved }: {
                 </SelectContent>
               </Select>
             </Field>
-            <Field label="到期时间" hint={once ? "保存一次性付款将清除日期并关闭自动续期" : undefined}>
-              <Input type="date" disabled={once} value={once ? "" : form.expires_at ?? ""} onChange={(e) => set("expires_at", e.target.value)} />
+            <Field label="到期时间" hint={once ? "可选，留空表示永不到期（一次性不自动续期）" : undefined}>
+              <Input type="date" value={form.expires_at ?? ""} onChange={(e) => set("expires_at", e.target.value)} />
             </Field>
           </div>
           {/* Renewal is per node and off by default: a machine still up past its

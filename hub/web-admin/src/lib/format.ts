@@ -44,6 +44,8 @@ export const CYCLES: Record<string, string> = {
   yearly: "年付",
   biennial: "两年付",
   triennial: "三年付",
+  quadrennial: "四年付",
+  quinquennial: "五年付",
   once: "一次性",
 }
 

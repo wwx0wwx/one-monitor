@@ -42,15 +42,20 @@ test("an emptied traffic field means the counter is not to be corrected", () => 
   expect(trafficCorrection(shown, shown)).toEqual({})
 })
 
-test("addresses: the NAT arrival address leads the private interface", () => {
-  expect(addresses({ ip: "203.0.113.7", ipv4: "10.10.2.250", ipv6: "2001:db8::1" })).toEqual(["203.0.113.7", "10.10.2.250", "2001:db8::1"])
-  expect(addresses({ ip: "203.0.113.7", ipv4: "100.64.0.9" })).toEqual(["203.0.113.7", "100.64.0.9"])
-  // Hub on the same network, or on the same machine: the connection says nothing more.
+test("addresses: NAT private interfaces fall back to public peer address across IPv4 and IPv6", () => {
+  // Dual-stack NAT (RFC1918 + ULA): public connection IPv4 replaces private interfaces.
+  expect(addresses({ ip: "159.195.171.8", ipv4: "172.22.104.5", ipv6: "fd10::1" })).toEqual(["159.195.171.8"])
+  // Dual-stack NAT connecting over public IPv6.
+  expect(addresses({ ip: "2a0e:97c0::9", ipv4: "172.22.104.5", ipv6: "fd10::1" })).toEqual(["2a0e:97c0::9"])
+  // Private IPv4 + public IPv6, connected over public IPv4: both public addresses shown.
+  expect(addresses({ ip: "203.0.113.7", ipv4: "10.10.2.250", ipv6: "2001:db8::1" })).toEqual(["203.0.113.7", "2001:db8::1"])
+  expect(addresses({ ip: "203.0.113.7", ipv4: "100.64.0.9" })).toEqual(["203.0.113.7"])
+  // Hub on the same network, or on the same machine: keep local reported address.
   expect(addresses({ ip: "192.168.1.2", ipv4: "192.168.1.5" })).toEqual(["192.168.1.5"])
   expect(addresses({ ip: "127.0.0.1", ipv4: "172.16.0.5" })).toEqual(["172.16.0.5"])
-  // A public interface, or a connection over IPv6, stays as reported.
+  // A public interface stays as reported; private interface beside it is omitted.
   expect(addresses({ ip: "198.51.100.1", ipv4: "203.0.113.7" })).toEqual(["203.0.113.7"])
-  expect(addresses({ ip: "2001:db8::2", ipv4: "10.0.0.2", ipv6: "2001:db8::2" })).toEqual(["10.0.0.2", "2001:db8::2"])
+  expect(addresses({ ip: "2001:db8::2", ipv4: "10.0.0.2", ipv6: "2001:db8::2" })).toEqual(["2001:db8::2"])
   expect(addresses({ ip: "203.0.113.7" })).toEqual(["203.0.113.7"])
   // Without a recorded connection the list holds only what the agent reported.
   expect(addresses({ ipv4: "10.0.0.2" })).toEqual(["10.0.0.2"])
