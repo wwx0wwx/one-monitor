@@ -1,19 +1,28 @@
-// The theme page: upload, switch, update from GitHub.
+// The theme page: upload, switch, update from GitHub, and configure themes
+// that declare a `config` schema in their `theme.json`.
 import { useEffect, useRef, useState } from "react"
-import { RefreshCw, Trash2, Upload } from "lucide-react"
+import { RefreshCw, SlidersHorizontal, Trash2, Upload } from "lucide-react"
 import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
-import { confirmation, api, upload } from "@/lib/api"
+import { api, confirmation, upload } from "@/lib/api"
+import {
+  type ConfigField,
+  configFields,
+  configForm,
+  configOverrides,
+  configSections,
+  configValues,
+  fits,
+} from "@/lib/themeConfig"
 
-import { ConfirmDialog, PasswordDialog } from "./shared"
-import type { Settings } from "./settings"
+import { ConfirmDialog, Field, PasswordDialog } from "./shared"
 
 export type Theme = {
   name: string
@@ -26,6 +35,176 @@ export type Theme = {
   // 内置主题在二进制里，没有目录可删。装上一份同名的会顶替它，那一份就是普通
   // 主题，删掉之后内置的重新顶上。
   builtin: boolean
+  // theme.json 里声明的设置表单，原样透传，由 themeConfig 解析可绘制字段。
+  config?: unknown
+}
+
+function ThemeConfigDialog({ theme, saved, onClose }: {
+  theme: Theme
+  saved: Record<string, unknown>
+  onClose: () => void
+}) {
+  const form = configForm(theme.config)
+  const fields = form.filter((entry): entry is ConfigField => entry.type !== "title")
+  const sections = configSections(form)
+  const large = fields.length > 6
+  const paged = large && sections.length > 1
+  const [current, setCurrent] = useState(0)
+  const [values, setValues] = useState(() => configValues(fields, saved))
+  // Undeclared keys are preserved across ordinary saves; 「恢复默认」 clears
+  // `base` too so stale publicly readable keys can be dropped cleanly.
+  const [base, setBase] = useState(saved)
+  const [saving, setSaving] = useState(false)
+
+  const set = (key: string, value: unknown) => setValues((old) => ({ ...old, [key]: value }))
+  const label = (field: ConfigField) => field.label || field.key
+  const typed = (f: ConfigField) =>
+    f.type !== "number" ? values[f.key] : values[f.key] === "" ? NaN : Number(values[f.key])
+  const differs = (f: ConfigField) => typed(f) !== f.default
+
+  async function save(e: React.FormEvent) {
+    e.preventDefault()
+    const invalid = fields.find((f) => f.type === "number" && !fits(f, typed(f)))
+    if (invalid) {
+      setCurrent(Math.max(0, sections.findIndex((s) => s.fields.includes(invalid))))
+      const range =
+        invalid.min !== undefined && invalid.max !== undefined ? `${invalid.min}–${invalid.max} 之间的`
+        : invalid.min !== undefined ? `不小于 ${invalid.min} 的`
+        : invalid.max !== undefined ? `不大于 ${invalid.max} 的` : ""
+      toast.error(`「${label(invalid)}」要填${range}数字`)
+      return
+    }
+    setSaving(true)
+    try {
+      const payload = configOverrides(
+        fields,
+        base,
+        Object.fromEntries(fields.map((f) => [f.key, typed(f)])),
+      )
+      await api(`/themes/${theme.short}/config`, { method: "PUT", body: JSON.stringify(payload) })
+      toast.success("主题设置已保存，公开页刷新后生效")
+      onClose()
+    } catch (err) {
+      toast.error((err as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  function resetDefaults() {
+    setBase({})
+    setValues(configValues(fields, {}))
+  }
+
+  const renderField = (field: ConfigField) =>
+    field.type === "boolean" ? (
+      <div key={field.key} className="flex items-start justify-between gap-4 rounded-md border px-3 py-2.5">
+        <div className="min-w-0">
+          <div className="text-sm font-medium">{label(field)}</div>
+          {field.help && <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{field.help}</p>}
+        </div>
+        <Switch checked={Boolean(values[field.key])} onCheckedChange={(v) => set(field.key, v)} />
+      </div>
+    ) : (
+      <Field
+        key={field.key}
+        label={label(field)}
+        hint={field.help}
+        className={large && field.type === "text" ? "sm:col-span-2" : ""}
+      >
+        {field.type === "text" ? (
+          <textarea
+            rows={4}
+            className="w-full rounded-md border bg-transparent px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+            value={String(values[field.key] ?? "")}
+            onChange={(e) => set(field.key, e.target.value)}
+          />
+        ) : field.type === "select" ? (
+          <Select value={String(values[field.key] ?? "")} onValueChange={(v) => set(field.key, v)}>
+            <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+            <SelectContent position="popper">
+              {field.options!.map((o) => (
+                <SelectItem key={o.value} value={o.value}>{o.label || o.value}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        ) : field.type === "number" ? (
+          <Input
+            type="number"
+            required
+            step="any"
+            min={field.min}
+            max={field.max}
+            value={String(values[field.key] ?? "")}
+            onChange={(e) => set(field.key, e.target.value)}
+          />
+        ) : (
+          <Input value={String(values[field.key] ?? "")} onChange={(e) => set(field.key, e.target.value)} />
+        )}
+      </Field>
+    )
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent
+        onOpenAutoFocus={(e) => e.preventDefault()}
+        className={large ? "flex h-[min(46rem,calc(100dvh-2rem))] flex-col overflow-hidden sm:max-w-4xl" : "sm:max-w-lg"}
+      >
+        <DialogHeader>
+          <DialogTitle>{theme.name} 设置</DialogTitle>
+          <DialogDescription>保存到服务器，公开页刷新后对全部访客生效（请勿存放密钥或私密信息）。</DialogDescription>
+        </DialogHeader>
+        <form className="flex min-h-0 flex-1 flex-col gap-4" onSubmit={save}>
+          <div className="flex min-h-0 flex-1 flex-col gap-4 sm:flex-row">
+            {paged && (
+              <nav className="-mx-1 flex shrink-0 gap-1 overflow-x-auto px-1 pb-1 sm:mx-0 sm:w-48 sm:flex-col sm:overflow-y-auto sm:px-0">
+                {sections.map((section, index) => (
+                  <button
+                    key={index}
+                    type="button"
+                    aria-current={index === current}
+                    onClick={() => setCurrent(index)}
+                    className={`flex shrink-0 items-center gap-2 rounded-md px-3 py-1.5 text-left text-sm transition-colors ${
+                      index === current ? "bg-muted font-medium" : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                    }`}
+                  >
+                    <span className="whitespace-nowrap sm:whitespace-normal">{section.label}</span>
+                    {section.fields.some(differs) && (
+                      <span className="ml-auto size-1.5 shrink-0 rounded-full bg-primary" title="有改动" />
+                    )}
+                  </button>
+                ))}
+              </nav>
+            )}
+            <div className={`min-h-0 flex-1 ${large ? "overflow-y-auto pr-1 [scrollbar-gutter:stable]" : ""}`}>
+              <div className={`grid items-start gap-4 ${large ? "sm:grid-cols-2" : ""}`}>
+                {paged
+                  ? sections[current].fields.map(renderField)
+                  : form.map((entry, index) =>
+                      entry.type === "title" ? (
+                        <h3 key={`title-${index}`} className={`pt-2 text-sm font-semibold first:pt-0 ${large ? "sm:col-span-2" : ""}`}>
+                          {entry.label}
+                        </h3>
+                      ) : (
+                        renderField(entry)
+                      ),
+                    )}
+              </div>
+            </div>
+          </div>
+          <DialogFooter className="flex-row items-center justify-between gap-2 sm:justify-between">
+            <Button type="button" variant="ghost" size="sm" onClick={resetDefaults} disabled={saving}>
+              恢复默认
+            </Button>
+            <div className="flex gap-2">
+              <Button type="button" variant="outline" onClick={onClose} disabled={saving}>取消</Button>
+              <Button type="submit" disabled={saving}>{saving ? "保存中…" : "保存"}</Button>
+            </div>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
 }
 
 export function Themes() {
@@ -33,6 +212,7 @@ export function Themes() {
   const [busy, setBusy] = useState("")
   const [doomed, setDoomed] = useState<Theme | null>(null)
   const [zoomed, setZoomed] = useState<Theme | null>(null)
+  const [configuring, setConfiguring] = useState<{ theme: Theme; saved: Record<string, unknown> } | null>(null)
   const [pendingUpload, setPendingUpload] = useState<File | null>(null)
   const [pendingUpdate, setPendingUpdate] = useState<{
     theme: Theme
@@ -41,31 +221,7 @@ export function Themes() {
     downgrade: boolean
   } | null>(null)
   const picker = useRef<HTMLInputElement>(null)
-  // 站点级的状态页背景：开关与链接草稿各自独立保存，避免失焦保存与开关竞态。
-  const [bgEnabled, setBgEnabled] = useState<"on" | "off">("off")
-  const [bgDesktop, setBgDesktop] = useState("")
-  const [bgMobile, setBgMobile] = useState("")
-  const [bgSaved, setBgSaved] = useState({ desktop: "", mobile: "" })
-  const [savingBg, setSavingBg] = useState(false)
-  // One error per load, so a failed background read cannot be erased by the
-  // theme list's success and vice versa. Either failing used to be swallowed
-  // entirely -- the list one even answered `[]`, so a broken fetch read as
-  // "hub has no themes", a state that cannot happen (the default is built in).
   const [themesErr, setThemesErr] = useState<string | null>(null)
-  const [bgErr, setBgErr] = useState<string | null>(null)
-
-  const loadBg = () =>
-    api<Settings>("/settings")
-      .then((s) => {
-        const desktop = String(s.bg_desktop ?? "")
-        const mobile = String(s.bg_mobile ?? "")
-        setBgEnabled(s.bg_enabled === "on" ? "on" : "off")
-        setBgDesktop(desktop)
-        setBgMobile(mobile)
-        setBgSaved({ desktop, mobile })
-        setBgErr(null)
-      })
-      .catch((e: Error) => setBgErr(e.message || "网络错误"))
 
   const loadThemes = () =>
     api<{ themes: Theme[] }>("/themes")
@@ -75,45 +231,7 @@ export function Themes() {
       })
       .catch((e: Error) => setThemesErr(e.message || "网络错误"))
 
-  const load = () => {
-    loadThemes()
-    loadBg()
-  }
-  useEffect(() => { load() }, [])
-
-  async function toggleBg(on: boolean) {
-    const next: "on" | "off" = on ? "on" : "off"
-    const prev = bgEnabled
-    setBgEnabled(next)
-    try {
-      await api("/settings", { method: "PUT", body: JSON.stringify({ bg_enabled: next }) })
-      toast.success(on ? "已开启背景图" : "已关闭背景图")
-    } catch (e) {
-      setBgEnabled(prev)
-      toast.error(`${(e as Error).message}（没有保存，已改回原值）`)
-    }
-  }
-
-  async function saveBgUrls(e?: React.FormEvent) {
-    e?.preventDefault()
-    const desktop = bgDesktop.trim()
-    const mobile = bgMobile.trim()
-    setSavingBg(true)
-    try {
-      await api("/settings", {
-        method: "PUT",
-        body: JSON.stringify({ bg_desktop: desktop, bg_mobile: mobile }),
-      })
-      setBgDesktop(desktop)
-      setBgMobile(mobile)
-      setBgSaved({ desktop, mobile })
-      toast.success("背景图链接已保存")
-    } catch (err) {
-      toast.error((err as Error).message)
-    } finally {
-      setSavingBg(false)
-    }
-  }
+  useEffect(() => { loadThemes() }, [])
 
   async function select(short: string) {
     try {
@@ -122,6 +240,18 @@ export function Themes() {
       toast.success("主题已切换")
     } catch (e) {
       toast.error((e as Error).message)
+    }
+  }
+
+  async function openConfig(theme: Theme) {
+    setBusy(`config:${theme.short}`)
+    try {
+      const saved = await api<Record<string, unknown>>(`/themes/${theme.short}/config`)
+      setConfiguring({ theme, saved: saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {} })
+    } catch (e) {
+      toast.error((e as Error).message)
+    } finally {
+      setBusy("")
     }
   }
 
@@ -135,7 +265,7 @@ export function Themes() {
       // reloading the list only brings this page up to date.
       toast.success(`已安装 ${theme.name} ${theme.version}`)
       setPendingUpload(null)
-      load()
+      loadThemes()
     } catch (e) {
       toast.error((e as Error).message)
     } finally {
@@ -173,7 +303,7 @@ export function Themes() {
       const result = await api<{ updated: boolean; version: string }>(path, { method: "POST" })
       toast.success(theme.name + " 当前版本 " + result.version)
       setPendingUpdate(null)
-      load()
+      loadThemes()
     } catch (e) {
       toast.error((e as Error).message)
     } finally {
@@ -186,7 +316,7 @@ export function Themes() {
     try {
       await api(`/themes/${theme.short}`, { method: "DELETE" })
       toast.success(`已删除 ${theme.name}`)
-      load()
+      loadThemes()
     } catch (e) {
       toast.error((e as Error).message)
     } finally {
@@ -211,76 +341,16 @@ export function Themes() {
   }
   return (
     <div className="space-y-4">
-      {/* The list is already up while the background-image settings failed:
-          one road broken, not the page. */}
-      {bgErr && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-destructive/10 px-4 py-3 text-sm text-destructive">
-          <span role="alert">背景图设置加载失败：{bgErr}</span>
-          <Button size="sm" variant="outline" onClick={loadBg}>
-            <RefreshCw /> 重试
-          </Button>
-        </div>
-      )}
-      <Card className="gap-4 p-5">
-        <div className="flex items-start justify-between gap-4">
-          <div>
-            <h3 className="text-sm font-medium">背景图</h3>
-            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-              状态页整页背景，对全部访客生效。图床直链（必须 https://），桌面与移动可各设一张，缺一张时两端共用。
-              <br />
-              本站主题均支持背景图。komari-likely 可在 <a className="underline" href="/?appearance=1">访客显示设置</a> 调整透明度、模糊和铺满方式。<a className="underline" href="/?visitor=1" target="_blank" rel="noreferrer">访客预览</a>
-            </p>
-          </div>
-          <Switch
-            checked={bgEnabled === "on"}
-            onCheckedChange={toggleBg}
-            aria-label="背景图开关"
-          />
-        </div>
-        <form onSubmit={saveBgUrls} className="space-y-3">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label className="text-xs">桌面版链接</Label>
-              <Input
-                value={bgDesktop}
-                placeholder="https://…"
-                onChange={(e) => setBgDesktop(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label className="text-xs">移动版链接</Label>
-              <Input
-                value={bgMobile}
-                placeholder="https://…"
-                onChange={(e) => setBgMobile(e.target.value)}
-              />
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            <Button
-              type="submit"
-              size="sm"
-              disabled={savingBg || (bgDesktop.trim() === bgSaved.desktop && bgMobile.trim() === bgSaved.mobile)}
-            >
-              {savingBg ? "保存中…" : "保存背景图链接"}
-            </Button>
-            <span className="text-xs text-muted-foreground">
-              支持 <code>浅色图|暗色图</code> 格式分别指定深浅色背景
-            </span>
-          </div>
-        </form>
-      </Card>
-
       <Card className="gap-4 p-5">
         <div>
           <h3 className="text-sm font-medium">安装主题</h3>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            上传主题作者发布的 <code>theme.tar.gz</code>，同名主题整体替换。
+            上传主题作者发布的 <code>theme.tar.gz</code>，同名主题整体替换。支持 Monitor 生态主题（含 <code>theme.json</code> 的 <code>config</code> 声明）。
             <br />
             主题的 <code>url</code> 指向 GitHub 仓库时，卡片上的 <RefreshCw className="inline size-3" /> 从它最新的
             release 取 <code>theme.tar.gz</code>，版本没变就不下载。
             <br />
-            主题代码在访客浏览器中执行，请只安装可信来源。
+            主题代码在访客浏览器中执行，请只安装可信来源。<a className="underline" href="/?visitor=1" target="_blank" rel="noreferrer">访客预览</a>
           </p>
         </div>
         <div>
@@ -305,13 +375,6 @@ export function Themes() {
       <div className="grid items-start gap-3 sm:grid-cols-2">
         {themes.map((theme) => (
           <Card key={theme.short} className="gap-4 p-5">
-            {/* 主题包里可选的 preview.png，所以后端不用告诉前端有没有这张图：
-                没有就是 404，图一直不显示。hidden 挂在 <a> 上而不是 <img> 上——
-                隐藏的是整个链接，否则卡片里留着一个高度为 0 却照样吃 gap-4 的空
-                链接。必须从 hidden 开始：带边框的 aspect-video 空盒子会在响应回
-                来之前就画出来，闪一下再消失。
-                缩略图被压到卡片那点宽度，比例不是 16:9 的还会被 object-cover
-                裁掉边，所以图本身要能点开看原尺寸——就地开一个对话框，不跳走。 */}
             <button
               type="button"
               title="查看完整预览图"
@@ -339,6 +402,18 @@ export function Themes() {
                 <Button size="sm" variant={theme.selected ? "secondary" : "default"} disabled={theme.selected} onClick={() => select(theme.short)}>
                   {theme.selected ? "使用中" : "使用"}
                 </Button>
+                {configFields(theme.config).length > 0 && (
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    title="主题设置"
+                    aria-label={`配置 ${theme.name}`}
+                    disabled={!!busy}
+                    onClick={() => openConfig(theme)}
+                  >
+                    <SlidersHorizontal />
+                  </Button>
+                )}
                 {updatable(theme) && (
                   <Button
                     size="icon"
@@ -351,9 +426,6 @@ export function Themes() {
                     <RefreshCw className={busy === `update:${theme.short}` ? "animate-spin" : ""} />
                   </Button>
                 )}
-                {/* The built-in theme is served from the binary and has no
-                    directory to delete -- it is also the fallback everything
-                    else lands on. */}
                 {!theme.builtin && (
                   <Button
                     size="icon"
@@ -374,14 +446,17 @@ export function Themes() {
             </p>
           </Card>
         ))}
-        {/* Only on a successful empty answer: a hub always has the built-in
-            default, so an empty list means the fetch failed, and saying
-            "没有主题" then would be the silent failure again. */}
         {themes.length === 0 && <p className="text-sm text-muted-foreground">没有主题</p>}
       </div>
 
-      {/* 原图，不是卡片上那张裁过的：宽度给到 4xl，高度让 80vh 兜住，
-          object-contain 保证整张都在框里而不是被切一刀。 */}
+      {configuring && (
+        <ThemeConfigDialog
+          theme={configuring.theme}
+          saved={configuring.saved}
+          onClose={() => setConfiguring(null)}
+        />
+      )}
+
       {zoomed && (
         <Dialog open onOpenChange={(open) => !open && setZoomed(null)}>
           <DialogContent className="sm:max-w-4xl">
