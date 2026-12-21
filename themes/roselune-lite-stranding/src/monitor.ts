@@ -9,15 +9,29 @@ export class HttpError extends Error {
   }
 }
 
+export const visitorPreview =
+  typeof location !== 'undefined' && new URLSearchParams(location.search).get('visitor') === '1'
+
 export async function readJSON(path: string, signal?: AbortSignal): Promise<unknown> {
-  const timeout = AbortSignal.timeout(12000)
-  const response = await fetch(path, {
-    credentials: 'same-origin',
-    cache: 'no-store',
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  })
-  if (!response.ok) throw new HttpError(response.status)
-  return response.json()
+  const controller = new AbortController()
+  const onAbort = () => controller.abort(signal?.reason)
+  if (signal) {
+    if (signal.aborted) controller.abort(signal.reason)
+    else signal.addEventListener('abort', onAbort, { once: true })
+  }
+  const timer = setTimeout(() => controller.abort(), 12000)
+  try {
+    const response = await fetch(path, {
+      credentials: visitorPreview ? 'omit' : 'same-origin',
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+    if (!response.ok) throw new HttpError(response.status)
+    return await response.json()
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
+  }
 }
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -40,6 +54,7 @@ export function countryPosition(code: string): [number, number] | undefined {
 export function adaptSnapshot(data: unknown, now: number) {
   const body = object(data)
   if (!Array.isArray(body.nodes)) throw new Error('Invalid Monitor snapshot')
+  const isAdmin = body.admin === true && !visitorPreview
   const servers: StatusServer[] = []
   const seen = new Set<number>()
   let today = 0
@@ -47,7 +62,7 @@ export function adaptSnapshot(data: unknown, now: number) {
   for (const raw of body.nodes) {
     const n = object(raw)
     const id = number(n.id)
-    if (id === undefined || !Number.isSafeInteger(id) || seen.has(id) || n.public === false || typeof n.online !== 'boolean') continue
+    if (id === undefined || !Number.isSafeInteger(id) || seen.has(id) || (!isAdmin && n.public === false) || typeof n.online !== 'boolean') continue
     seen.add(id)
     const cc = string(n.country).toUpperCase()
     const m = object(n.metrics)
@@ -68,11 +83,13 @@ export function adaptSnapshot(data: unknown, now: number) {
     const load = Array.isArray(m.load) && m.load.length === 3 && m.load.every(v => number(v) !== undefined)
       ? m.load as number[] : undefined
     const expires = string(n.expires_at)
-    // one-monitor's billing_hidden keeps a node's price off the public page
+    // one-monitor's billing_hidden keeps a node's price off the public page, and
+    // price === 0 is the hub's default for unpriced nodes.
     const priced = n.billing_hidden !== true
-    const price = priced ? number(n.price) : undefined
-    const currency = priced ? string(n.currency).toUpperCase() : ''
-    const billing = priced ? string(n.billing_cycle) : ''
+    const rawPrice = priced ? number(n.price) : undefined
+    const price = rawPrice !== undefined && rawPrice > 0 ? rawPrice : undefined
+    const currency = price !== undefined ? string(n.currency).toUpperCase() : ''
+    const billing = price !== undefined ? string(n.billing_cycle) : ''
     servers.push({
       id,
       name: string(n.name).trim() || `#${id}`,
@@ -134,7 +151,7 @@ export async function nodeLatency(id: number, signal?: AbortSignal): Promise<Pro
   }
   const out: ProbeLatency[] = []
   for (const [task, ms] of latest) {
-    if (ms === null || ms <= 0) continue
+    if (ms === null || ms < 0) continue
     out.push({ name: string(names[String(task)]) || `#${task}`, ms })
   }
   return out.sort((a, b) => a.ms - b.ms)

@@ -1,12 +1,12 @@
 {
   "name": "roselune-lite",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "lint": "tsc --noEmit",
-    "test": "esbuild test/sdplaces.test.mjs --bundle --platform=node --format=esm --outfile=test/.build/sdplaces.test.mjs --external:node:test --external:node:assert --external:node:fs --external:node:path && node --test \"test/.build/**/*.test.mjs\"",
+    "test": "esbuild test/*.test.mjs --bundle --platform=node --format=esm --outdir=test/.build --out-extension:.js=.mjs --external:node:test --external:node:assert --external:node:fs --external:node:path && node --test \"test/.build/**/*.test.mjs\"",
     "build": "tsc --noEmit && vite build",
     "package": "npm run build && sh scripts/package.sh"
   },

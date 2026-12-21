@@ -115,17 +115,18 @@ export function landImage(): Land {
   }
   const g = rain.getContext('2d')
   let blank = false
+  const LAYER_CAPS = [320, 160, 40]
   const resize = () => {
     place('clear')
     place('timefall')
     const W = window.innerWidth
     const H = window.innerHeight
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
     rain.width = Math.round(W * dpr)
     rain.height = Math.round(H * dpr)
     blank = false
-    layers = LAYERS.map((L) =>
-      Array.from({ length: Math.round(W * H * L.per) }, () => {
+    layers = LAYERS.map((L, i) =>
+      Array.from({ length: Math.min(LAYER_CAPS[i], Math.round(W * H * L.per)) }, () => {
         const d = { x: 0, y: 0, len: 0, v: 0, a: 0, floor: 0 }
         spawn(d, L, W, H, false)
         return d
@@ -150,7 +151,7 @@ export function landImage(): Land {
       if (!g) return
       const W = window.innerWidth
       const H = window.innerHeight
-      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
       if (w < 0.02) {
         if (!blank) {
           g.setTransform(dpr, 0, 0, dpr, 0, 0)

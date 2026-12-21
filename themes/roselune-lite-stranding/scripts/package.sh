@@ -1,11 +1,12 @@
 #!/bin/sh
 set -eu
 
-short=$(node --input-type=module -e 'import theme from "./theme.json" with { type: "json" }; process.stdout.write(theme.short)')
-stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
-mkdir -p "release" "$stage/$short"
-cp -R theme.json dist "$stage/$short/"
-if [ -f preview.png ]; then cp preview.png "$stage/$short/"; fi
-COPYFILE_DISABLE=1 tar -czf release/theme.tar.gz -C "$stage" "$short"
+# Flat layout matching .github/workflows/release-theme.yml and hub/src/frontend.rs:
+# dist/, theme.json and optional preview.png sit directly at archive root.
+mkdir -p release
+set -- dist theme.json
+if [ -f preview.png ]; then
+  set -- "$@" preview.png
+fi
+COPYFILE_DISABLE=1 tar -czf release/theme.tar.gz "$@"
 gzip -t release/theme.tar.gz

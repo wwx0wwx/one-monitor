@@ -1,5 +1,5 @@
 import { detectBrowserLang, loadLang, t } from './i18n'
-import { adaptSnapshot, countryPosition, HttpError, readJSON } from './monitor'
+import { adaptSnapshot, countryPosition, HttpError, readJSON, visitorPreview } from './monitor'
 import { setConnection, startStranding, strandingUpdate } from './themes/stranding/stranding'
 import type { StatusEvent } from './themes/stranding/types'
 import './themes/stranding/stranding.css'
@@ -88,14 +88,17 @@ async function poll(run: number, attempts: number) {
     const data = await readJSON('/api/nodes', read?.signal)
     if (run !== generation) return
     render(data)
-    if (attempts === 0 || attempts % 6 === 0) {
+    if (!visitorPreview && (attempts === 0 || attempts % 6 === 0)) {
       connect(run)
       return
     }
   } catch (error) {
     if (run !== generation) return
-    if (error instanceof HttpError && error.status === 401) restricted()
-    else if (hasData) setConnection(t('Reconnecting…'))
+    if (error instanceof HttpError && error.status === 401) {
+      restricted()
+      return
+    }
+    if (hasData) setConnection(t('Reconnecting…'))
     else strandingUpdate(null, t('Status unavailable. Retrying…'))
   }
   updateTimer = window.setTimeout(() => { void poll(run, attempts + 1) }, 5000)
@@ -118,8 +121,10 @@ async function resume() {
   if (brand.status === 'fulfilled' && brand.value) site = brand.value
   const name = typeof site.site_name === 'string' ? site.site_name.trim() : ''
   document.title = name || 'Death Stranding'
-  const hubCountry = config.status === 'fulfilled' && config.value?.hub_country
-  hub = typeof hubCountry === 'string' ? countryPosition(hubCountry) : undefined
+  if (config.status === 'fulfilled') {
+    const hubCountry = config.value?.hub_country
+    hub = typeof hubCountry === 'string' ? countryPosition(hubCountry) : undefined
+  }
   void poll(run, 0)
 }
 

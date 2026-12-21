@@ -2,7 +2,7 @@
 import { t, tCount } from '../../i18n.ts'
 import { nodeHistory, nodeLatency, type ProbeLatency, type Reading } from '../../monitor'
 import { type Land, landImage } from './sdland'
-import { cityOfServer, loadCities, scatterAround, type CitySpot } from './sdplaces'
+import { citiesLoaded, cityOfServer, loadCities, scatterAround, type CitySpot } from './sdplaces'
 import { clear, h, s, setText } from './dom'
 import { bytes, dayLabel, dur, hm, isoLong, now, pctText, placeOf, rate, regionName } from './fmt'
 import type { StatusPayload, StatusServer } from './types'
@@ -94,13 +94,13 @@ function overlay(c: HTMLCanvasElement) {
   const prints: Print[] = []
   const walk = { x: 0, y: 0, dir: 0, next: 0, left: false, steps: 0 }
   const size = () => {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
     const w = window.innerWidth
     const ht = window.innerHeight
     c.width = Math.round(w * dpr)
     c.height = Math.round(ht * dpr)
     g?.setTransform(dpr, 0, 0, dpr, 0, 0)
-    motes = Array.from({ length: Math.round((w * ht) / 22000) }, () => ({
+    motes = Array.from({ length: Math.min(65, Math.round((w * ht) / 22000)) }, () => ({
       x: Math.random() * w,
       y: Math.random() * ht,
       vy: 6 + Math.random() * 16,
@@ -378,8 +378,12 @@ function mount() {
   // the city list is wanted only inside a country: fetched in the first idle
   // moment, so it costs the opening page nothing, and again at the first zoom
   const whenIdle = (cb: () => void) =>
-    typeof window.requestIdleCallback === 'function' ? window.requestIdleCallback(cb, { timeout: 4000 }) : window.setTimeout(cb, 1500)
-  whenIdle(() => void loadCities())
+    typeof window.requestIdleCallback === 'function' ? window.requestIdleCallback(cb, { timeout: 1500 }) : window.setTimeout(cb, 800)
+  whenIdle(() => {
+    void loadCities().then((ok) => {
+      if (ok && zoomCc && !zoomCity) refreshCountryAfterCities()
+    })
+  })
 }
 
 document.addEventListener('keydown', (e) => {
@@ -522,6 +526,7 @@ function homeView(): View {
   return fitView(pts, 60, a)
 }
 function fitView(pts: [number, number][], minLon: number, a: number): View {
+  if (!pts.length) return { ...WORLD }
   const lats = pts.map((x) => x[0])
   const lons = pts.map((x) => x[1])
   const cLat = (Math.min(...lats) + Math.max(...lats)) / 2
@@ -675,10 +680,10 @@ function drawMap() {
   // lines of latitude and longitude: every 30 degrees on the world, closer when
   // zoomed in — down to a tenth of a degree in a city's view, where a coarser
   // step would leave the frame without a single line
-  const grid = span > 150 ? 30 : span > 60 ? 10 : span > 6 ? 5 : 0.1
+  const grid = span > 150 ? 30 : span > 60 ? 10 : span > 20 ? 5 : span > 5 ? 1 : span > 1.5 ? 0.5 : 0.1
   g.lineWidth = 1
   for (let lon = Math.ceil(view.lon0 / grid) * grid; lon <= view.lon1; lon += grid) {
-    g.strokeStyle = lon === 0 ? 'rgba(140, 180, 245, .16)' : 'rgba(140, 180, 245, .07)'
+    g.strokeStyle = Math.abs(lon) < 1e-6 ? 'rgba(140, 180, 245, .16)' : 'rgba(140, 180, 245, .07)'
     const x = Math.round(mapX(lon) * w) + 0.5
     g.beginPath()
     g.moveTo(x, 0)
@@ -686,7 +691,7 @@ function drawMap() {
     g.stroke()
   }
   for (let lat = Math.ceil(view.lat0 / grid) * grid; lat <= view.lat1; lat += grid) {
-    g.strokeStyle = lat === 0 ? 'rgba(140, 180, 245, .16)' : 'rgba(140, 180, 245, .07)'
+    g.strokeStyle = Math.abs(lat) < 1e-6 ? 'rgba(140, 180, 245, .16)' : 'rgba(140, 180, 245, .07)'
     const y = Math.round(mapY(lat) * ht) + 0.5
     g.beginPath()
     g.moveTo(0, y)
@@ -784,10 +789,12 @@ function renderMap(p: StatusPayload, level: Level) {
   mapServers = p.servers
   mapLevel = level
   mapHub = p.hub?.loc ? { lat: p.hub.loc[0], lon: p.hub.loc[1] } : null
-  if (zoomCc && !p.servers.some((x) => x.cc === zoomCc && x.loc)) zoomOut(true)
-  if (zoomCity && !p.servers.some((x) => cityOfServer(x.id, x.name, x.cc)?.key === zoomCity)) {
+  if (zoomCc && !p.servers.some((x) => x.cc === zoomCc && x.loc)) {
     zoomCity = null
     zoomCityName = ''
+    zoomOut(true)
+  } else if (zoomCity && !p.servers.some((x) => x.cc === zoomCc && cityOfServer(x.id, x.name, x.cc)?.key === zoomCity)) {
+    zoomOut(true)
   }
   if (!zoomCc) {
     const home = homeView()
@@ -856,40 +863,26 @@ function buildNodes() {
   } else if (!zoomCity) {
     // the country's servers by city: a cluster where a city holds more than one,
     // a lone server on its city, and the unplaced spread around the centre
-    const ours = located.filter((x) => x.cc === zoomCc)
-    const spots = new Map<number, CitySpot | null>()
-    const unplaced: StatusServer[] = []
-    for (const sv of ours) {
-      const spot = cityOfServer(sv.id, sv.name, sv.cc)
-      spots.set(sv.id, spot)
-      if (!spot) unplaced.push(sv)
-    }
-    unplaced.sort((a, b) => a.id - b.id)
-    const spiral = new Map(unplaced.map((sv, i) => [sv.id, i]))
-    const byCity = new Map<string, { spot: CitySpot; list: StatusServer[] }>()
-    for (const sv of ours) {
-      const spot = spots.get(sv.id)
-      if (!spot) continue
-      const was = byCity.get(spot.key)
-      if (was) was.list.push(sv)
-      else byCity.set(spot.key, { spot, list: [sv] })
-    }
+    const { byCity, unplaced } = countryLayout(zoomCc)
     for (const [, { spot, list }] of byCity) {
       if (list.length === 1) want.push({ key: `s${list[0].id}`, ids: [list[0].id], lat: spot.lat, lon: spot.lon, dx: 0, dy: 0, level: levelOf(list[0]), cityKey: spot.key, cityName: spot.name })
       else want.push({ key: `t${spot.key}`, ids: list.map((x) => x.id), lat: spot.lat, lon: spot.lon, dx: 0, dy: 0, level: worst(list.map((x) => levelOf(x))), cityKey: spot.key, cityName: spot.name })
     }
-    for (const sv of unplaced) {
-      const [lat, lon] = scatterAround(sv.loc![0], sv.loc![1], spiral.get(sv.id) || 0)
+    for (const { sv, lat, lon } of unplaced) {
       want.push({ key: `s${sv.id}`, ids: [sv.id], lat, lon, dx: 0, dy: 0, level: levelOf(sv) })
     }
   } else {
-    // one city: every server of it around the city's place, in a small ring
+    // one city: fan servers out in concentric rings sized to the map so 20+
+    // nodes in one city stay legible instead of collapsing onto one 46px circle
     const list = located.filter((x) => x.cc === zoomCc && cityOfServer(x.id, x.name, x.cc)?.key === zoomCity)
-    const rr = list.length > 1 ? Math.min(18 + list.length * 2, 46) : 0
+    const map = app?.querySelector('.sd-map') as HTMLElement | null
+    const maxRx = map ? Math.max(46, Math.min(map.clientWidth * 0.38, 340)) : 140
+    const maxRy = map ? Math.max(46, Math.min(map.clientHeight * 0.4, 175)) : 100
+    const offsets = cityRingOffsets(list.length, maxRx, maxRy)
     list.forEach((sv, k) => {
       const spot = cityOfServer(sv.id, sv.name, sv.cc)!
-      const a = list.length > 1 ? (k / list.length) * TAU - Math.PI / 2 : 0
-      want.push({ key: `s${sv.id}`, ids: [sv.id], lat: spot.lat, lon: spot.lon, dx: Math.cos(a) * rr, dy: Math.sin(a) * rr, level: levelOf(sv), cityKey: zoomCity!, cityName: spot.name })
+      const [dx, dy] = offsets[k]
+      want.push({ key: `s${sv.id}`, ids: [sv.id], lat: spot.lat, lon: spot.lon, dx, dy, level: levelOf(sv), cityKey: zoomCity!, cityName: spot.name })
     })
   }
   const keep = new Set(want.map((x) => x.key))
@@ -970,7 +963,7 @@ function buildNodes() {
 }
 
 // positions follow the view, every frame of a zoom
-function placeNodes() {
+function placeNodes(animating = false) {
   const map = app?.querySelector('.sd-map') as HTMLElement | null
   if (!map) return
   const W = map.clientWidth
@@ -987,7 +980,7 @@ function placeNodes() {
   const hub = map.querySelector('.sd-hub') as HTMLElement | null
   const hp = mapHub ? pt(mapHub) : null
   if (hub && hp) hub.style.transform = `translate(${hp.x.toFixed(1)}px, ${hp.y.toFixed(1)}px)`
-  placeLabels(at, W, H, hp)
+  placeLabels(at, W, H, hp, animating)
   // the strands: from the panel to every point, lit while the far end is connected
   const svg = map.querySelector('svg.sd-links') as SVGSVGElement | null
   if (!svg) return
@@ -1003,20 +996,39 @@ function placeNodes() {
   // zoomed into a city: the strands of that city alone
   const shown = zoomCity ? list.filter((n) => n.cityKey === zoomCity) : zoomCc ? list.filter((n) => mapServers.find((x) => x.id === n.ids[0])?.cc === zoomCc) : list
   if (hp) for (const n of shown) links.set(n.key, [hp, at.get(n)!, n.level])
-  else {
-    // no panel on the map: the points joined by their shortest strands
+  else if (list.length > 1) {
+    // no panel on the map: Prim's MST in O(N^2) so 100+ nodes animate smoothly
     const ps = list.map((n) => at.get(n)!)
-    const inTree = new Set<number>(ps.length ? [0] : [])
-    while (inTree.size < ps.length) {
-      let best: [number, number, number] = [-1, -1, Infinity]
-      for (const i of inTree)
-        for (let j = 0; j < ps.length; j++) {
-          if (inTree.has(j)) continue
-          const d = Math.hypot(ps[i].x - ps[j].x, ps[i].y - ps[j].y)
-          if (d < best[2]) best = [i, j, d]
+    const count = ps.length
+    const inTree = new Uint8Array(count)
+    const minD = new Float64Array(count).fill(Infinity)
+    const parent = new Int32Array(count).fill(-1)
+    inTree[0] = 1
+    for (let j = 1; j < count; j++) {
+      minD[j] = Math.hypot(ps[0].x - ps[j].x, ps[0].y - ps[j].y)
+      parent[j] = 0
+    }
+    for (let step = 1; step < count; step++) {
+      let u = -1
+      let best = Infinity
+      for (let j = 1; j < count; j++) {
+        if (!inTree[j] && minD[j] < best) {
+          best = minD[j]
+          u = j
         }
-      inTree.add(best[1])
-      links.set(`${list[best[0]].key}~${list[best[1]].key}`, [ps[best[0]], ps[best[1]], worst([list[best[0]].level, list[best[1]].level])])
+      }
+      if (u === -1) break
+      inTree[u] = 1
+      const p = parent[u]
+      links.set(`${list[p].key}~${list[u].key}`, [ps[p], ps[u], worst([list[p].level, list[u].level])])
+      for (let j = 1; j < count; j++) {
+        if (inTree[j]) continue
+        const d = Math.hypot(ps[u].x - ps[j].x, ps[u].y - ps[j].y)
+        if (d < minD[j]) {
+          minD[j] = d
+          parent[j] = u
+        }
+      }
     }
   }
   for (const [k, st] of strands) {
@@ -1090,26 +1102,59 @@ interface Box {
   y1: number
 }
 const lastSpot = new Map<string, [[number, number], number]>()
+const labelSizeCache = new WeakMap<MapNode, { full: [number, number]; name: [number, number] }>()
+const LABEL_DIRS_RIGHT: readonly [number, number][] = [
+  [1, 0],
+  [-1, 0],
+  [0.71, 0.71],
+  [0.71, -0.71],
+  [-0.71, 0.71],
+  [-0.71, -0.71],
+  [0, 1],
+  [0, -1],
+]
+const LABEL_DIRS_LEFT: readonly [number, number][] = [
+  [-1, 0],
+  [1, 0],
+  [0.71, 0.71],
+  [0.71, -0.71],
+  [-0.71, 0.71],
+  [-0.71, -0.71],
+  [0, 1],
+  [0, -1],
+]
+const sameDir = (a: readonly [number, number], b: readonly [number, number]) => a[0] === b[0] && a[1] === b[1]
 const hits = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
 
 // every point's words where they cover nothing: the first free place of eight around it (the busiest
 // points choose first); where none is free, the name alone; where even that is not, nothing until the
 // point is pointed at or chosen
-function placeLabels(at: Map<MapNode, { x: number; y: number }>, W: number, H: number, hp: { x: number; y: number } | null) {
+function placeLabels(at: Map<MapNode, { x: number; y: number }>, W: number, H: number, hp: { x: number; y: number } | null, animating = false) {
   const taken: Box[] = []
   for (const [n, p] of at) {
     const r = pinR(n)
     taken.push({ x0: p.x - r, y0: p.y - r, x1: p.x + r, y1: p.y + r })
   }
   if (hp) taken.push({ x0: hp.x - 6, y0: hp.y - 7, x1: hp.x + 48, y1: hp.y + 7 })
-  // sizes first, all at once (reading after each move would lay the page out again every time)
+  // sizes first, all at once (reused across zoom animation frames to avoid per-frame reflow)
   const size = new Map<MapNode, { full: [number, number]; name: [number, number] }>()
-  for (const n of at.keys()) n.el.classList.remove('tight', 'quiet')
+  const needMeasure: MapNode[] = []
   for (const n of at.keys()) {
-    const l = n.el.querySelector('.sd-pin-l') as HTMLElement
-    const b = l.firstElementChild as HTMLElement
-    size.set(n, { full: [l.offsetWidth, l.offsetHeight], name: [b.offsetWidth, b.offsetHeight] })
+    const cached = animating ? labelSizeCache.get(n) : undefined
+    if (cached) size.set(n, cached)
+    else needMeasure.push(n)
   }
+  if (needMeasure.length) {
+    for (const n of needMeasure) n.el.classList.remove('tight', 'quiet')
+    for (const n of needMeasure) {
+      const l = n.el.querySelector('.sd-pin-l') as HTMLElement
+      const b = l.firstElementChild as HTMLElement
+      const measured = { full: [l.offsetWidth, l.offsetHeight] as [number, number], name: [b.offsetWidth, b.offsetHeight] as [number, number] }
+      labelSizeCache.set(n, measured)
+      size.set(n, measured)
+    }
+  }
+  for (const n of at.keys()) n.el.classList.remove('tight', 'quiet')
   // the chosen point first, then the most servers; by key after that, so updates never reshuffle them
   const weight = (n: MapNode) => (n.el.hasAttribute('aria-pressed') ? 1e6 : 0) + n.ids.length
   const order = [...at.keys()].sort((a, b) => weight(b) - weight(a) || a.key.localeCompare(b.key))
@@ -1119,20 +1164,8 @@ function placeLabels(at: Map<MapNode, { x: number; y: number }>, W: number, H: n
     const l = n.el.querySelector('.sd-pin-l') as HTMLElement
     const sz = size.get(n)!
     if (!sz.full[0]) continue
-    // around the point in eight directions, right next to it and then further out (joined by a line):
-    // [left, top, side, how far] for a label w wide and h high, relative to the point
-    const dirs: [number, number][] = [
-      [1, 0],
-      [-1, 0],
-      [0.71, 0.71],
-      [0.71, -0.71],
-      [-0.71, 0.71],
-      [-0.71, -0.71],
-      [0, 1],
-      [0, -1],
-    ]
-    if (p.x > W * 0.72) [dirs[0], dirs[1]] = [dirs[1], dirs[0]]
-    const spot = (w: number, h: number, [ux, uy]: [number, number], d: number): [number, number, string, number, number, number] => {
+    const dirs = p.x > W * 0.72 ? LABEL_DIRS_LEFT : LABEL_DIRS_RIGHT
+    const spot = (w: number, h: number, [ux, uy]: readonly [number, number], d: number): [number, number, string, number, number, number] => {
       const ax = ux * d
       const ay = uy * d
       const x = ux > 0.3 ? ax : ux < -0.3 ? ax - w : ax - w / 2
@@ -1141,23 +1174,29 @@ function placeLabels(at: Map<MapNode, { x: number; y: number }>, W: number, H: n
     }
     // where its words were last time comes first, so they stay put while that place is free
     const was = lastSpot.get(n.key)
+    const padX = W < 500 || at.size > 12 ? 5 : 10
+    const padY = W < 500 || at.size > 12 ? 3 : 4
     const fit = (w: number, h: number, d: number) => {
-      const tries = was && was[1] === d ? [was[0], ...dirs.filter((x) => x !== was[0])] : dirs
+      const tries = was && was[1] === d ? [was[0], ...dirs.filter((x) => !sameDir(x, was[0]))] : dirs
       for (const dir of tries) {
         const sp = spot(w, h, dir, d)
         // room around words, more across (side by side, two names would read as one)
-        const box = { x0: p.x + sp[0] - 10, y0: p.y + sp[1] - 4, x1: p.x + sp[0] + w + 10, y1: p.y + sp[1] + h + 4 }
+        const box = { x0: p.x + sp[0] - padX, y0: p.y + sp[1] - padY, x1: p.x + sp[0] + w + padX, y1: p.y + sp[1] + h + padY }
         if (box.x0 < 0 || box.y0 < 0 || box.x1 > W || box.y1 > H) continue
         if (taken.some((t) => hits(t, box))) continue
         taken.push(box)
-        lastSpot.set(n.key, [dir, d])
+        lastSpot.set(n.key, [[dir[0], dir[1]], d])
         return sp
       }
       return null
     }
     const rings = [r + 3, r + 26, r + 52].sort((x, y) => (y === was?.[1] ? 1 : 0) - (x === was?.[1] ? 1 : 0))
     let place: [number, number, string, number, number, number] | null = null
-    for (const d of rings) if (!place) place = fit(sz.full[0], sz.full[1], d)
+    // In dense views (>12 pins), prefer compact name labels so every server stays readable
+    // instead of a few wide throughput blocks crowding neighbours into .quiet.
+    if (at.size <= 12) {
+      for (const d of rings) if (!place) place = fit(sz.full[0], sz.full[1], d)
+    }
     if (!place)
       for (const d of rings)
         if (!place) {
@@ -1194,6 +1233,7 @@ const pulse = () => s('path', { class: 'sd-link-pulse', pathLength: '100', style
 
 let zoomRaf = 0
 let pendingMap: [StatusPayload, Level] | null = null
+let pendingCityRefresh = false
 function animateView(to: View, done?: () => void) {
   cancelAnimationFrame(zoomRaf)
   zoomRaf = 0
@@ -1206,7 +1246,7 @@ function animateView(to: View, done?: () => void) {
     const e = ease(k)
     view = { lon0: from.lon0 + (to.lon0 - from.lon0) * e, lon1: from.lon1 + (to.lon1 - from.lon1) * e, lat0: from.lat0 + (to.lat0 - from.lat0) * e, lat1: from.lat1 + (to.lat1 - from.lat1) * e }
     drawMap()
-    placeNodes()
+    placeNodes(k < 1)
     if (k < 1) {
       zoomRaf = requestAnimationFrame(tick)
       return
@@ -1218,13 +1258,89 @@ function animateView(to: View, done?: () => void) {
       pendingMap = null
       renderMap(p, lv)
     }
+    if (pendingCityRefresh) {
+      pendingCityRefresh = false
+      refreshCountryAfterCities()
+    }
   }
   tick()
 }
 
-function countryView(): View {
-  const list = mapServers.filter((x) => x.cc === zoomCc && x.loc)
-  return fitView(list.map((x) => x.loc!), 14, mapAspect())
+function cityRingOffsets(count: number, maxRx: number, maxRy: number): [number, number][] {
+  if (count <= 1) return [[0, 0]]
+  if (count <= 8) {
+    const r = Math.min(26 + count * 3.5, Math.min(54, maxRy))
+    return Array.from({ length: count }, (_, k) => {
+      const a = (k / count) * TAU - Math.PI / 2
+      return [Math.cos(a) * r, Math.sin(a) * r]
+    })
+  }
+  // Concentric ellipses sized to the map's aspect ratio: inner capacities 8, 14, 20, ...
+  const rings: number[] = []
+  let left = count
+  for (let cap = 8; left > 0; cap += 6) {
+    const take = Math.min(left, cap)
+    rings.push(take)
+    left -= take
+  }
+  const stepX = Math.min(110, maxRx / rings.length)
+  const stepY = Math.min(58, maxRy / rings.length)
+  const out: [number, number][] = []
+  rings.forEach((n, ri) => {
+    const rx = (ri + 1) * stepX
+    const ry = (ri + 1) * stepY
+    const phase = (ri % 2) * (Math.PI / n) - Math.PI / 2
+    for (let k = 0; k < n; k++) {
+      const a = (k / n) * TAU + phase
+      out.push([Math.cos(a) * rx, Math.sin(a) * ry])
+    }
+  })
+  return out
+}
+
+// Single source of truth for a country's rendered coordinates so buildNodes()
+// and countryView() always agree — keeping coastal cities (LA, NYC, Beijing,
+// Shanghai, London, Sydney...) inside the viewport instead of clipped out.
+function countryLayout(cc: string) {
+  const ours = mapServers.filter((x) => x.cc === cc && x.loc)
+  const byCity = new Map<string, { spot: CitySpot; list: StatusServer[] }>()
+  const rawUnplaced: StatusServer[] = []
+  for (const sv of ours) {
+    const spot = cityOfServer(sv.id, sv.name, sv.cc)
+    if (!spot) {
+      rawUnplaced.push(sv)
+      continue
+    }
+    const was = byCity.get(spot.key)
+    if (was) was.list.push(sv)
+    else byCity.set(spot.key, { spot, list: [sv] })
+  }
+  rawUnplaced.sort((a, b) => a.id - b.id)
+  const unplaced = rawUnplaced.map((sv, i) => {
+    const [lat, lon] = scatterAround(sv.loc![0], sv.loc![1], i)
+    return { sv, lat, lon }
+  })
+  const points: [number, number][] = []
+  for (const { spot } of byCity.values()) points.push([spot.lat, spot.lon])
+  for (const u of unplaced) points.push([u.lat, u.lon])
+  return { byCity, unplaced, points }
+}
+
+function countryView(cc: string | null = zoomCc): View {
+  if (!cc) return homeView()
+  const { points } = countryLayout(cc)
+  return points.length ? fitView(points, 14, mapAspect()) : homeView()
+}
+
+function refreshCountryAfterCities() {
+  if (!zoomCc || zoomCity) return
+  if (zoomRaf) {
+    pendingCityRefresh = true
+    return
+  }
+  pendingCityRefresh = false
+  buildNodes()
+  animateView(countryView(zoomCc))
 }
 
 function zoomTo(cc: string) {
@@ -1233,12 +1349,17 @@ function zoomTo(cc: string) {
   closeDossier()
   void loadCoast()
   void loadBorders()
-  void loadCities()
+  const hadCities = citiesLoaded()
   zoomCc = cc
   zoomCity = null
   zoomCityName = ''
   buildNodes()
-  animateView(fitView(list.map((x) => x.loc!), 14, mapAspect()))
+  animateView(countryView(cc))
+  if (!hadCities) {
+    void loadCities().then((ok) => {
+      if (ok && zoomCc === cc && !zoomCity) refreshCountryAfterCities()
+    })
+  }
   ;(app?.querySelector('.sd-map-back') as HTMLElement | null)?.focus({ preventScroll: true })
 }
 
@@ -1384,7 +1505,7 @@ function openDossier(id: number, from: HTMLElement) {
   fillDossier() // once it is shown, so the curve has its size
   void loadNodeHistory(id)
   void loadLatency(id)
-  for (const n of nodes.values()) if (!n.key.startsWith('c')) n.el.toggleAttribute('aria-pressed', n.ids[0] === id)
+  for (const n of nodes.values()) if (n.key.startsWith('s')) n.el.toggleAttribute('aria-pressed', n.ids[0] === id)
   ;(dos.root.querySelector('.sd-dos-close') as HTMLElement | null)?.focus({ preventScroll: true })
 }
 
@@ -1436,8 +1557,9 @@ function fillDossier() {
   dos.root.dataset.level = lv
   setText(dos.state, stateText(sv, lv))
   setText(dos.index, t('{i} of {n}', { i: i + 1, n: mapServers.length }))
+  const spot = cityOfServer(sv.id, sv.name, sv.cc)
   setText(dos.name, sv.name)
-  setText(dos.place, placeOf(sv.city, sv.cc) || t('No location'))
+  setText(dos.place, placeOf(spot?.name || sv.city, sv.cc) || t('No location'))
   setText(dos.up, rate(sv.speed?.up))
   setText(dos.down, rate(sv.speed?.down))
   const vals = [sv.sys?.cpu, sv.sys?.mem, sv.sys?.disk]
@@ -1470,14 +1592,17 @@ function fillDossier() {
   const fact = (k: string, v: string) => dos!.facts.append(h('div', h('dt', k), h('dd', v)))
   if (sv.os) fact(t('System'), sv.os)
   if (sv.price !== undefined) {
+    const amount = `${sv.price}${sv.currency ? ` ${sv.currency}` : ''}`
     const cycle = sv.billing ? t(sv.billing) : ''
-    fact(t('Price'), `${sv.price}${sv.currency ? ` ${sv.currency}` : ''}${cycle ? ` / ${cycle}` : ''}`)
+    const priceText = !cycle ? amount : sv.billing === 'once' ? `${amount} · ${cycle}` : `${amount} / ${cycle}`
+    fact(t('Price'), priceText)
   }
   if (sv.expires) fact(t('Paid until'), isoLong(sv.expires))
-  if (sv.loc)
+  const pos: [number, number] | undefined = spot ? [spot.lat, spot.lon] : sv.loc
+  if (pos)
     fact(
       t('Position'),
-      `${Math.abs(sv.loc[0]).toFixed(1)}° ${sv.loc[0] >= 0 ? 'N' : 'S'}  ${Math.abs(sv.loc[1]).toFixed(1)}° ${sv.loc[1] >= 0 ? 'E' : 'W'}${t(' (approximate)')}`,
+      `${Math.abs(pos[0]).toFixed(1)}° ${pos[0] >= 0 ? 'N' : 'S'}  ${Math.abs(pos[1]).toFixed(1)}° ${pos[1] >= 0 ? 'E' : 'W'}${t(' (approximate)')}`,
     )
   dos.facts.hidden = !dos.facts.children.length
 }

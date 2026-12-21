@@ -2,15 +2,15 @@
   "name": "Death Stranding",
   "short": "roselune-lite-stranding",
   "description": "Rosélune’s Stranding status page for Monitor, with a live world map, rain and network activity.",
-  "version": "0.1.0",
+  "version": "0.2.2",
   "author": "Dokoyamo-Lisa",
-  "url": "https://github.com/Dokoyamo-Lisa/roselune-lite",
+  "url": "https://github.com/wwx0wwx/one-monitor",
   "config": [
     {
       "key": "hub_country",
-      "type": "text",
+      "type": "string",
       "label": "Hub country code",
-      "description": "Two-letter country code for the optional hub marker and map connections, e.g. GB.",
+      "help": "Two-letter country code for the optional hub marker and map connections, e.g. GB.",
       "default": ""
     }
   ]

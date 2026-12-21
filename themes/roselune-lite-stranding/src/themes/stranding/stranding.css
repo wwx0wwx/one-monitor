@@ -340,8 +340,8 @@ button { font: inherit; }
   .sd-num { font-size: 56px; }
   .sd-ch-h h2 { font-size: 20px; letter-spacing: .3em; }
   .sd-map { aspect-ratio: 5 / 4; }
-  .sd-pin:not(.sd-cluster) .sd-pin-l { display: none; }
-  .sd-cluster .sd-pin-l small { display: none; }
+  .sd-pin-l :is(small, .sd-pin-rate) { display: none; }
+  .sd-pin-l b { font-size: 9.5px; letter-spacing: .12em; }
   /* the opened server rises from the bottom of the screen */
   .sd-dossier { top: auto; left: 0; right: 0; bottom: 0; z-index: 60; width: auto; max-height: 86vh; }
   .sd-dossier.in { animation-name: sd-open-up; }

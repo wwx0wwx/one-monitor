@@ -25,11 +25,15 @@ EXTRA_CITIES = {
 }
 MIN_POP = 200_000
 CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]")
+KANA_OR_HANGUL = re.compile(r"[\u3040-\u30ff\uac00-\ud7af]")
 
 # GeoNames often lists only one Chinese spelling (frequently the Taiwanese one),
 # and some mainland renderings are missing entirely. Merged into whatever the
 # dump carries, keyed by ascii name, lowercase.
 EXTRA_ZH = {
+    "shenzhen": ["深圳"], "new york city": ["纽约"], "seoul": ["首尔"], "tokyo": ["东京"],
+    "yokohama": ["横滨"], "kobe": ["神户"], "edinburgh": ["爱丁堡"], "koeln": ["科隆"],
+    "duesseldorf": ["杜塞尔多夫"], "frankfurt am main": ["法兰克福"], "kowloon": ["九龙"],
     "san jose": ["圣何塞"], "santa clara": ["圣克拉拉"], "phoenix": ["凤凰城"],
     "houston": ["休斯敦", "休斯顿"], "buffalo": ["水牛城"], "kansas city": ["堪萨斯城"],
     "st. louis": ["圣路易斯"], "salt lake city": ["盐湖城"], "falkenstein": ["法尔肯施泰因"],
@@ -97,12 +101,16 @@ def build_borders(src: Path, dst: Path) -> None:
 
 
 def chinese(names: str) -> list[str]:
-    out = []
+    han = []
+    other = []
     for part in names.split(","):
         part = part.strip()
-        if len(part) >= 2 and CJK.search(part) and part not in out:
-            out.append(part)
-    return out[:4]
+        if len(part) < 2 or not CJK.search(part):
+            continue
+        bucket = other if KANA_OR_HANGUL.search(part) else han
+        if part not in bucket:
+            bucket.append(part)
+    return (han + other)[:4]
 
 
 def build_cities(src: Path, dst: Path) -> None:
@@ -129,10 +137,12 @@ def build_cities(src: Path, dst: Path) -> None:
         best = by_key.get(key)
         if best is not None and best["pop"] >= pop:
             continue
+        base_zh = chinese(f[3] or "")
+        extra_zh = EXTRA_ZH.get(en.lower(), [])
         by_key[key] = {
             "pop": pop,
             "en": en,
-            "zh": chinese(f[3] or "") + [z for z in EXTRA_ZH.get(en.lower(), []) if z not in chinese(f[3] or "")],
+            "zh": extra_zh + [z for z in base_zh if z not in extra_zh],
             "lat": round(lat, 3),
             "lon": round(lon, 3),
         }
