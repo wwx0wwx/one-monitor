@@ -9,10 +9,21 @@ export interface Land {
   resize(): void
   // w: how far the weather has turned to Timefall, 0 clear .. 1 Timefall
   draw(t: number, dt: number, w: number): void
+  // custom wallpapers from the theme settings, '' meaning the bundled picture
+  wallpapers(clear: string, timefall: string): void
 }
 
 type Kind = 'clear' | 'timefall'
-const src = (kind: Kind) => `/status/stranding-${kind}${window.innerWidth * Math.min(window.devicePixelRatio || 1, 2) > 1600 ? '' : '-small'}.webp`
+const builtin = (kind: Kind) => `/status/stranding-${kind}${window.innerWidth * Math.min(window.devicePixelRatio || 1, 2) > 1600 ? '' : '-small'}.webp`
+let custom: Record<Kind, string> = { clear: '', timefall: '' }
+const src = (kind: Kind) => custom[kind] || builtin(kind)
+
+// The rain may be switched off from the theme settings; the weather itself --
+// which picture shows, how dark the mood -- still follows the servers' state.
+let rainOn = true
+export function setRain(on: boolean) {
+  rainOn = on
+}
 
 interface Pic {
   el: HTMLElement
@@ -49,6 +60,14 @@ export function landImage(): Land {
       p.aw = img.naturalWidth || p.aw
       p.ah = img.naturalHeight || p.ah
       place(k)
+    }
+    img.onerror = () => {
+      // a custom picture that will not load falls back to the bundled one
+      if (custom[k]) {
+        custom[k] = ''
+        p.asked = false
+        ask(k)
+      }
     }
     img.src = url
     p.el.style.backgroundImage = `url("${url}")`
@@ -140,6 +159,15 @@ export function landImage(): Land {
   return {
     el,
     resize,
+    wallpapers(clear: string, timefall: string) {
+      const changed = custom.clear !== clear || custom.timefall !== timefall
+      custom = { clear, timefall }
+      if (!changed) return
+      // asked again on the next frame; shown = -1 re-applies the fade
+      pics.clear.asked = false
+      pics.timefall.asked = false
+      shown = -1
+    },
     draw(t, dt, w) {
       if (w < 0.999) ask('clear')
       if (w > 0.001) ask('timefall')
@@ -152,7 +180,7 @@ export function landImage(): Land {
       const W = window.innerWidth
       const H = window.innerHeight
       const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
-      if (w < 0.02) {
+      if (w < 0.02 || !rainOn) {
         if (!blank) {
           g.setTransform(dpr, 0, 0, dpr, 0, 0)
           g.clearRect(0, 0, W, H)

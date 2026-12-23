@@ -1,17 +1,135 @@
 {
   "name": "Death Stranding",
   "short": "roselune-lite-stranding",
-  "description": "Rosélune’s Stranding status page for Monitor, with a live world map, rain and network activity.",
-  "version": "0.2.2",
-  "author": "Dokoyamo-Lisa",
+  "description": "死亡搁浅风格状态页：点阵世界地图、时间雨与开罗尔尘埃、国界与城市三级下钻。",
+  "version": "0.3.0",
+  "author": "wwx0wwx",
   "url": "https://github.com/wwx0wwx/one-monitor",
   "config": [
+    { "type": "title", "label": "站点" },
+    {
+      "key": "announcement",
+      "type": "string",
+      "label": "首页公告 / 维护提示",
+      "default": "",
+      "help": "显示在首页状态语下方的蓝光提示条，适合维护通知。留空不显示。"
+    },
+    {
+      "key": "footer_text",
+      "type": "string",
+      "label": "页脚附加文字",
+      "default": "",
+      "help": "显示在页面最末尾的一行文字。留空不显示。"
+    },
+    { "type": "title", "label": "章节" },
+    {
+      "key": "show_map_chapter",
+      "type": "boolean",
+      "label": "显示第一章「地图」",
+      "default": true
+    },
+    {
+      "key": "show_weather_chapter",
+      "type": "boolean",
+      "label": "显示第二章「流量」",
+      "default": true
+    },
+    {
+      "key": "show_log_chapter",
+      "type": "boolean",
+      "label": "显示第三章「日志」",
+      "default": true
+    },
+    {
+      "key": "show_servers_chapter",
+      "type": "boolean",
+      "label": "显示第四章「服务器」",
+      "default": true
+    },
+    { "type": "title", "label": "场景与动画" },
+    {
+      "key": "rain_effect",
+      "type": "boolean",
+      "label": "时间雨滴动画",
+      "default": true
+    },
+    {
+      "key": "ambient_fx",
+      "type": "boolean",
+      "label": "漂浮粒子与离线手印",
+      "default": true,
+      "help": "关闭后尘埃粒子、焦油手印、连线光点与缩放过渡一并停止，等同系统级的减少动态效果。"
+    },
+    {
+      "key": "wallpaper_clear_url",
+      "type": "string",
+      "label": "晴天壁纸 URL",
+      "default": "",
+      "help": "留空用内置晴天山谷。加载失败自动回退内置图。"
+    },
+    {
+      "key": "wallpaper_rain_url",
+      "type": "string",
+      "label": "雨天壁纸 URL",
+      "default": "",
+      "help": "留空用内置时间雨海岸。加载失败自动回退内置图。"
+    },
+    { "type": "title", "label": "背景音乐" },
+    {
+      "key": "bgm_urls",
+      "type": "text",
+      "label": "歌单（每行一个直链 URL）",
+      "default": "",
+      "help": "留空不显示音乐按钮。音频需直链（浏览器可播放的 mp3/ogg/m3u8 等）。"
+    },
+    {
+      "key": "bgm_shuffle",
+      "type": "boolean",
+      "label": "随机播放",
+      "default": false
+    },
+    {
+      "key": "bgm_volume",
+      "type": "number",
+      "label": "初始音量（0-100）",
+      "default": 60,
+      "min": 0,
+      "max": 100
+    },
+    {
+      "key": "bgm_autostart",
+      "type": "boolean",
+      "label": "进入页面即尝试播放",
+      "default": false,
+      "help": "浏览器通常会在访客第一次点击前拦截自动播放；被拦截时改为首次点击后开始。"
+    },
+    { "type": "title", "label": "服务器章节" },
+    {
+      "key": "default_server_view",
+      "type": "select",
+      "label": "默认视图",
+      "default": "cards",
+      "options": [
+        { "value": "cards", "label": "卡片" },
+        { "value": "list", "label": "列表" }
+      ]
+    },
+    {
+      "key": "server_sort",
+      "type": "select",
+      "label": "默认排序",
+      "default": "name",
+      "options": [
+        { "value": "name", "label": "按名称" },
+        { "value": "status", "label": "按状态（在线在前）" }
+      ]
+    },
     {
       "key": "hub_country",
       "type": "string",
-      "label": "Hub country code",
-      "help": "Two-letter country code for the optional hub marker and map connections, e.g. GB.",
-      "default": ""
+      "label": "枢纽国家码",
+      "default": "",
+      "help": "两位国家码，地图据此显示枢纽标记与连线，如 JP。"
     }
   ]
 }

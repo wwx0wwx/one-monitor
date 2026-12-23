@@ -3,6 +3,7 @@ export interface StatusServer {
   name: string
   cc: string
   city: string
+  group?: string
   loc?: [number, number]
   online: boolean
   since: number

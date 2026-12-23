@@ -95,6 +95,7 @@ export function adaptSnapshot(data: unknown, now: number) {
       name: string(n.name).trim() || `#${id}`,
       cc: /^[A-Z]{2}$/.test(cc) ? cc : '',
       city: '',
+      group: string(n.group).trim() || undefined,
       loc: countryPosition(cc),
       online: n.online,
       since: sinceAgo === undefined ? n.last_seen_ago === null ? 0 : number(n.last_seen) ?? 0 : now - sinceAgo,

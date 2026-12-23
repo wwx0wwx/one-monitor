@@ -1,11 +1,11 @@
 import { detectBrowserLang, loadLang, t } from './i18n'
 import { adaptSnapshot, countryPosition, HttpError, readJSON, visitorPreview } from './monitor'
-import { setConnection, startStranding, strandingUpdate } from './themes/stranding/stranding'
+import { setConnection, startStranding, strandingApplyConfig, strandingUpdate } from './themes/stranding/stranding'
 import type { StatusEvent } from './themes/stranding/types'
 import './themes/stranding/stranding.css'
 
 type Site = { site_name?: string; public_page?: boolean }
-type Config = { hub_country?: string }
+type Config = Record<string, unknown> & { hub_country?: string }
 
 let site: Site = {}
 let hub: [number, number] | undefined
@@ -121,10 +121,9 @@ async function resume() {
   if (brand.status === 'fulfilled' && brand.value) site = brand.value
   const name = typeof site.site_name === 'string' ? site.site_name.trim() : ''
   document.title = name || 'Death Stranding'
-  if (config.status === 'fulfilled') {
-    const hubCountry = config.value?.hub_country
-    hub = typeof hubCountry === 'string' ? countryPosition(hubCountry) : undefined
-  }
+  if (config.status === 'fulfilled' && config.value) strandingApplyConfig(config.value)
+  const hubCountry = config.status === 'fulfilled' ? config.value?.hub_country : undefined
+  hub = typeof hubCountry === 'string' ? countryPosition(hubCountry) : undefined
   void poll(run, 0)
 }
 

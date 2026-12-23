@@ -1,13 +1,57 @@
-// Rosélune’s Stranding status page, adapted to Monitor metrics.
+// Rosélune's Stranding status page, adapted to Monitor metrics.
 import { t, tCount } from '../../i18n.ts'
 import { nodeHistory, nodeLatency, type ProbeLatency, type Reading } from '../../monitor'
-import { type Land, landImage } from './sdland'
+import { type Land, landImage, setRain } from './sdland'
+import { applyBgm, bgmButton, type BgmOptions } from './sdaudio'
 import { citiesLoaded, cityOfServer, loadCities, scatterAround, type CitySpot } from './sdplaces'
 import { clear, h, s, setText } from './dom'
 import { bytes, dayLabel, dur, hm, isoLong, now, pctText, placeOf, rate, regionName } from './fmt'
 import type { StatusPayload, StatusServer } from './types'
 
-const still = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
+// ================================================================ theme settings
+
+// What the hub's theme configuration may set; everything optional with a default.
+export interface ThemeSettings {
+  announcement: string
+  footerText: string
+  showMap: boolean
+  showWeather: boolean
+  showLog: boolean
+  showServers: boolean
+  rain: boolean
+  ambient: boolean
+  wallClear: string
+  wallRain: string
+  bgm: BgmOptions
+  serverView: 'cards' | 'list'
+  serverSort: 'name' | 'status'
+}
+
+const DEFAULT_SETTINGS: ThemeSettings = {
+  announcement: '',
+  footerText: '',
+  showMap: true,
+  showWeather: true,
+  showLog: true,
+  showServers: true,
+  rain: true,
+  ambient: true,
+  wallClear: '',
+  wallRain: '',
+  bgm: { urls: [], shuffle: false, volume: 60, autostart: false },
+  serverView: 'cards',
+  serverSort: 'name',
+}
+
+let settings: ThemeSettings = { ...DEFAULT_SETTINGS, bgm: { ...DEFAULT_SETTINGS.bgm } }
+let lastConfig = ''
+
+// Whether the page's ambient animation runs at all: off from the settings or
+// the system's own reduce-motion request. Everything decorative — dust,
+// handprints, pulses, eased zooms — follows this one answer.
+let ambientOn = true
+
+const still = () => !ambientOn || window.matchMedia('(prefers-reduced-motion: reduce)').matches
 const TAU = Math.PI * 2
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v))
 
@@ -178,6 +222,8 @@ function overlay(c: HTMLCanvasElement) {
 // ================================================================ the world: land and overlay, one loop
 
 let mood = 0 // 0 calm .. 1 a storm (servers down)
+// the land scene, for the wallpaper to be swapped on a settings change
+let landRef: Land | null = null
 // each visit picks one picture at random, the valley or Timefall; while a server is down it is Timefall
 const fair = Math.random() < 0.5
 const weather = () => (mood > 0 || !fair ? 1 : 0) // 0 clear .. 1 Timefall
@@ -227,6 +273,7 @@ function world() {
       host = h('div.sd-world', { 'aria-hidden': 'true' })
       const oc = h('canvas.sd-fx') as HTMLCanvasElement
       land = landImage()
+      landRef = land
       host.append(land.el, oc)
       document.body.prepend(host)
       fx = overlay(oc)
@@ -252,15 +299,22 @@ function world() {
 
 // ================================================================ the page
 
-const CHAPTERS: [string, string, string][] = [
-  // id, numeral, title
-  ['sdTitle', '', 'Title'],
-  ['sdMapCh', 'I', 'The map'],
-  ['sdWeatherCh', 'II', 'The weather'],
-  ['sdLogCh', 'III', 'The log'],
-]
+// id, numeral, title — only the chapters the settings leave open
+function chapterList(): [string, string, string][] {
+  const out: [string, string, string][] = [['sdTitle', '', 'Title']]
+  if (settings.showMap) out.push(['sdMapCh', 'I', 'The map'])
+  if (settings.showWeather) out.push(['sdWeatherCh', 'II', 'The weather'])
+  if (settings.showLog) out.push(['sdLogCh', 'III', 'The log'])
+  if (settings.showServers) out.push(['sdServersCh', 'IV', 'The servers'])
+  return out
+}
 
 type Level = (sv: StatusServer) => string
+
+// the servers chapter's own controls, living across the list's redraws so
+// typing in the search box never costs the box its focus
+const srv = { q: '', group: '', state: 'all', sort: 'name' as 'name' | 'status', view: 'cards' as 'cards' | 'list' }
+const srvNodes = new Map<number, HTMLElement>()
 
 let app: HTMLElement | null = null
 let last: StatusPayload | null = null
@@ -275,17 +329,22 @@ function chapterHead(num: string, title: string, sub: string) {
 
 function build(): HTMLElement {
   const chTitle = (title: string) => t(title)
+  const chapters = chapterList()
   const where = h('span.sd-where', t('Title'))
   const nav = h(
     'nav.sd-chap-nav',
     { 'aria-label': t('Chapters') },
-    CHAPTERS.map(([id, num, title]) =>
+    chapters.map(([id, num, title]) =>
       h('button', { type: 'button', 'data-to': id, title: chTitle(title) }, h('i', { 'aria-hidden': 'true' }), h('span', num ? `${num} · ${chTitle(title)}` : chTitle(title))),
     ),
   )
+  // where the title page's single button leads: the first chapter still shown
+  const firstChapter = chapters.find((c) => c[1])?.[0] || 'sdTitle'
+  const viewBtn = (v: 'cards' | 'list', glyph: string, label: string) =>
+    h(`button.sd-srv-view${srv.view === v ? '.on' : ''}`, { type: 'button', 'data-view': v, title: label, 'aria-label': label, 'aria-pressed': srv.view === v ? 'true' : 'false' }, glyph)
   const el = h(
     'div#sdApp.sd-app',
-    h('footer.sd-hud', h('div.sd-hud-l', h('i.sd-diamond', { 'aria-hidden': 'true' }), where, h('span.sd-clock#sdClock'), h('span.sd-connection#sdConnection', { role: 'status' })), h('div.sd-hud-r.sd-tools', h('a.pill-btn', { href: '/admin' }, t('Admin')))),
+    h('footer.sd-hud', h('div.sd-hud-l', h('i.sd-diamond', { 'aria-hidden': 'true' }), where, h('span.sd-clock#sdClock'), h('span.sd-connection#sdConnection', { role: 'status' })), h('div.sd-hud-r.sd-tools', bgmButton(), h('a.pill-btn', { href: '/admin' }, t('Admin')))),
     nav,
     h(
       'div.sd-chapters',
@@ -297,39 +356,103 @@ function build(): HTMLElement {
         h('h1.sd-name#sdName'),
         h('i.sd-rule', { 'aria-hidden': 'true' }),
         h('p.sd-verdict#sdVerdict', { 'aria-live': 'polite' }, t('Reading the network…')),
+        settings.announcement ? h('p.sd-note#sdNote', settings.announcement) : null,
         h('dl.sd-figs#sdFigs'),
-        h('button.sd-begin', { type: 'button', 'data-to': 'sdMapCh' }, h('span', t('See the map')), h('i', { 'aria-hidden': 'true' })),
+        h('button.sd-begin', { type: 'button', 'data-to': firstChapter }, h('span', t('See the map')), h('i', { 'aria-hidden': 'true' })),
       ),
-      h(
-        'section.sd-ch#sdMapCh',
-        { 'aria-label': t('The map') },
-        chapterHead('I', t('The map'), t('Choose a country or a server. Map pins show approximate locations.')),
-        h(
-          'div.sd-mapwrap',
-          h(
-            'div.sd-map',
-            h('canvas#sdMapCanvas', { 'aria-hidden': 'true' }),
-            s('svg', { class: 'sd-links', 'aria-hidden': 'true', preserveAspectRatio: 'none' }),
-            h('div.sd-pins#sdPins'),
-            h('button.sd-map-back', { type: 'button', hidden: true, onclick: () => zoomOut() }, h('i', { 'aria-hidden': 'true' }), h('span')),
-          ),
-          h('p.sd-nowhere#sdNowhere', { hidden: true }),
-        ),
-      ),
-      h(
-        'section.sd-ch#sdWeatherCh',
-        { 'aria-label': t('The weather') },
-        chapterHead('II', t('The weather'), t('How much data is moving through all servers, over the last half hour.')),
-        h('dl.sd-readouts#sdReadouts'),
-        h('div.sd-ridge', h('canvas#sdRidge', { role: 'img', 'aria-label': t('Throughput of all servers over the last 30 minutes') }), h('p.sd-ridge-note#sdRidgeNote', t('Reading the weather…'))),
-      ),
-      h(
-        'section.sd-ch#sdLogCh',
-        { 'aria-label': t('The log') },
-        chapterHead('III', t('The log'), t('Status changes observed since this page opened.')),
-        h('div.sd-log', h('ol.sd-trail#sdTrail')),
-      ),
+      settings.showMap
+        ? h(
+            'section.sd-ch#sdMapCh',
+            { 'aria-label': t('The map') },
+            chapterHead('I', t('The map'), t('Choose a country or a server. Map pins show approximate locations.')),
+            h(
+              'div.sd-mapwrap',
+              h(
+                'div.sd-map',
+                h('canvas#sdMapCanvas', { 'aria-hidden': 'true' }),
+                s('svg', { class: 'sd-links', 'aria-hidden': 'true', preserveAspectRatio: 'none' }),
+                h('div.sd-pins#sdPins'),
+                h('button.sd-map-back', { type: 'button', hidden: true, onclick: () => zoomOut() }, h('i', { 'aria-hidden': 'true' }), h('span')),
+              ),
+              h('p.sd-nowhere#sdNowhere', { hidden: true }),
+            ),
+          )
+        : null,
+      settings.showWeather
+        ? h(
+            'section.sd-ch#sdWeatherCh',
+            { 'aria-label': t('The weather') },
+            chapterHead('II', t('The weather'), t('How much data is moving through all servers, over the last half hour.')),
+            h('dl.sd-readouts#sdReadouts'),
+            h('div.sd-ridge', h('canvas#sdRidge', { role: 'img', 'aria-label': t('Throughput of all servers over the last 30 minutes') }), h('p.sd-ridge-note#sdRidgeNote', t('Reading the weather…'))),
+          )
+        : null,
+      settings.showLog
+        ? h(
+            'section.sd-ch#sdLogCh',
+            { 'aria-label': t('The log') },
+            chapterHead('III', t('The log'), t('Status changes observed since this page opened.')),
+            h('div.sd-log', h('ol.sd-trail#sdTrail')),
+          )
+        : null,
+      settings.showServers
+        ? h(
+            'section.sd-ch#sdServersCh',
+            { 'aria-label': t('The servers') },
+            chapterHead('IV', t('The servers'), t('Every server, with its load and its traffic. Choose one to find it on the map.')),
+            h(
+              'div.sd-srv-bar',
+              h('input#sdSrvQ', { type: 'search', placeholder: t('Search'), 'aria-label': t('Search'), value: srv.q }),
+              h('select#sdSrvGroup', { 'aria-label': t('Group') }),
+              h(
+                'select#sdSrvState',
+                { 'aria-label': t('Status') },
+                h('option', { value: 'all' }, t('All')),
+                h('option', { value: 'online' }, t('Up')),
+                h('option', { value: 'offline' }, t('Down')),
+              ),
+              h(
+                'select#sdSrvSort',
+                { 'aria-label': t('Sort') },
+                h('option', { value: 'name' }, t('Name')),
+                h('option', { value: 'status' }, t('Status')),
+              ),
+              h('span.sd-srv-views', viewBtn('cards', '▦', t('Cards')), viewBtn('list', '☰', t('List'))),
+            ),
+            h('div.sd-srv#sdSrv'),
+          )
+        : null,
+      settings.footerText ? h('p.sd-footer#sdFooter', settings.footerText) : null,
     ),
+  )
+  // the servers chapter's controls drive its own list, never rebuilding the bar
+  const q = el.querySelector('#sdSrvQ') as HTMLInputElement | null
+  q?.addEventListener('input', () => {
+    srv.q = q.value
+    if (last) renderServers(last)
+  })
+  el.querySelector('#sdSrvGroup')?.addEventListener('change', (e) => {
+    srv.group = (e.target as HTMLSelectElement).value
+    if (last) renderServers(last)
+  })
+  el.querySelector('#sdSrvState')?.addEventListener('change', (e) => {
+    srv.state = (e.target as HTMLSelectElement).value
+    if (last) renderServers(last)
+  })
+  el.querySelector('#sdSrvSort')?.addEventListener('change', (e) => {
+    srv.sort = (e.target as HTMLSelectElement).value as 'name' | 'status'
+    if (last) renderServers(last)
+  })
+  el.querySelectorAll('.sd-srv-view').forEach((b) =>
+    b.addEventListener('click', () => {
+      srv.view = (b as HTMLElement).dataset.view === 'list' ? 'list' : 'cards'
+      el.querySelectorAll('.sd-srv-view').forEach((x) => {
+        const on = (x as HTMLElement).dataset.view === srv.view
+        x.classList.toggle('on', on)
+        x.setAttribute('aria-pressed', on ? 'true' : 'false')
+      })
+      if (last) renderServers(last)
+    }),
   )
   // chapters: buttons scroll; the bar and the marks follow the reading
   el.addEventListener('click', (e) => {
@@ -342,7 +465,7 @@ function build(): HTMLElement {
       for (const en of ents) {
         if (!en.isIntersecting) continue
         const id = (en.target as HTMLElement).id
-        const ch = CHAPTERS.find((c) => c[0] === id)
+        const ch = chapters.find((c) => c[0] === id)
         if (!ch) continue
         setText(where, ch[1] ? `${ch[1]} · ${t(ch[2])}` : t(ch[2]))
         nav.querySelectorAll('button').forEach((x) => x.toggleAttribute('aria-current', x.dataset.to === id))
@@ -350,7 +473,7 @@ function build(): HTMLElement {
     },
     { rootMargin: '-45% 0px -50% 0px' },
   )
-  CHAPTERS.forEach(([id]) => {
+  chapters.forEach(([id]) => {
     const sec = el.querySelector(`#${id}`)
     if (sec) seen.observe(sec)
   })
@@ -440,6 +563,7 @@ export function strandingUpdate(p: StatusPayload | null, message?: string) {
   if (!p) {
     closeDossier()
     hist.length = 0
+    renderServers(null)
     return
   }
   renderMap(p, warnLevel)
@@ -447,6 +571,57 @@ export function strandingUpdate(p: StatusPayload | null, message?: string) {
   renderReadouts(p)
   drawRidge()
   renderLog(p)
+  renderServers(p)
+}
+
+// The hub's theme configuration arrived (or changed): everything reads it on
+// the way up, so the page is simply raised again — except music and wallpaper,
+// which apply to the living scene at once.
+export function strandingApplyConfig(raw: Record<string, unknown>) {
+  const text = JSON.stringify(raw)
+  if (text === lastConfig) return
+  lastConfig = text
+  const str = (k: string) => (typeof raw[k] === 'string' ? (raw[k] as string).trim() : '')
+  const bool = (k: string, d: boolean) => (typeof raw[k] === 'boolean' ? (raw[k] as boolean) : d)
+  const vol = Number(raw.bgm_volume)
+  settings = {
+    ...settings,
+    announcement: str('announcement'),
+    footerText: str('footer_text'),
+    showMap: bool('show_map_chapter', true),
+    showWeather: bool('show_weather_chapter', true),
+    showLog: bool('show_log_chapter', true),
+    showServers: bool('show_servers_chapter', true),
+    rain: bool('rain_effect', true),
+    ambient: bool('ambient_fx', true),
+    wallClear: str('wallpaper_clear_url'),
+    wallRain: str('wallpaper_rain_url'),
+    bgm: {
+      urls: str('bgm_urls').split('\n').map((x) => x.trim()).filter(Boolean),
+      shuffle: bool('bgm_shuffle', false),
+      volume: Number.isFinite(vol) ? clamp(vol, 0, 100) : 60,
+      autostart: bool('bgm_autostart', false),
+    },
+    serverView: raw.default_server_view === 'list' ? 'list' : 'cards',
+    serverSort: raw.server_sort === 'status' ? 'status' : 'name',
+  }
+  ambientOn = settings.ambient
+  setRain(settings.rain)
+  landRef?.wallpapers(settings.wallClear, settings.wallRain)
+  applyBgm(settings.bgm.urls.length ? settings.bgm : null)
+  if (app) {
+    app.remove()
+    app = null
+    dos = null
+    openId = null
+    openFrom = null
+    srvNodes.clear()
+    nodes.clear()
+    srv.sort = settings.serverSort
+    srv.view = settings.serverView
+    mount()
+    if (last) strandingUpdate(last)
+  }
 }
 
 export function setConnection(text: string) {
@@ -1041,7 +1216,7 @@ function placeNodes(animating = false) {
     let st = strands.get(k)
     if (st && st.lv !== lv) {
       st.base.setAttribute('class', `sd-link ${lv}`)
-      if (lv === 'crit') {
+      if (lv === 'crit' || still()) {
         st.pulse?.remove()
         st.pulse = null
       } else if (!st.pulse) st.base.after((st.pulse = pulse()))
@@ -1049,7 +1224,7 @@ function placeNodes(animating = false) {
     }
     if (!st) {
       const base = s('path', { class: `sd-link ${lv}` })
-      const p = lv === 'crit' ? null : pulse()
+      const p = lv === 'crit' || still() ? null : pulse()
       svg.append(base)
       if (p) svg.append(p)
       st = { base, pulse: p, lv }
@@ -1800,4 +1975,132 @@ function renderLog(p: StatusPayload) {
       h('div', h('b', t(offline ? '{name} went offline' : '{name} came back', { name: names.get(e.server_id) || t('A server') }))),
     ))
   }
+}
+
+// ---------------------------------------------------------------- IV. the servers
+
+const srvHay = (sv: StatusServer) => [sv.name, sv.city, countryName(sv.cc), sv.group].join(' ').toLowerCase()
+
+// The chapter's list: filtered, sorted and grouped by the bar's choices. Cards
+// are kept and updated in place by node id, so the two-second snapshot refresh
+// never flickers; the compact list view is rebuilt, its rows being cheap.
+function renderServers(p: StatusPayload | null) {
+  const box = app?.querySelector('#sdSrv') as HTMLElement | null
+  if (!box) return
+  if (!p) {
+    srvNodes.clear()
+    clear(box).append(h('p.sd-quiet', t('Reading the network…')))
+    return
+  }
+  // the group choices follow the data; a choice still present is kept
+  const sel = app?.querySelector('#sdSrvGroup') as HTMLSelectElement | null
+  const groups = [...new Set(p.servers.map((x) => x.group).filter((g): g is string => !!g))].sort((a, b) => a.localeCompare(b))
+  if (sel) {
+    const key = `|${groups.join('|')}`
+    if (sel.dataset.key !== key) {
+      sel.dataset.key = key
+      const was = srv.group
+      clear(sel).append(h('option', { value: '' }, t('All groups')), ...groups.map((g) => h('option', { value: g }, g)))
+      sel.value = groups.includes(was) ? was : ''
+      srv.group = sel.value
+    } else if (sel.value !== srv.group) {
+      sel.value = srv.group
+    }
+  }
+  const stateSel = app?.querySelector('#sdSrvState') as HTMLSelectElement | null
+  if (stateSel && stateSel.value !== srv.state) stateSel.value = srv.state
+  const sortSel = app?.querySelector('#sdSrvSort') as HTMLSelectElement | null
+  if (sortSel && sortSel.value !== srv.sort) sortSel.value = srv.sort
+  let list = p.servers.filter((x) => !srv.q || srvHay(x).includes(srv.q.toLowerCase()))
+  if (srv.group) list = list.filter((x) => x.group === srv.group)
+  if (srv.state === 'online') list = list.filter((x) => x.online)
+  else if (srv.state === 'offline') list = list.filter((x) => !x.online)
+  list.sort(srv.sort === 'status' ? (a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name) : (a, b) => a.name.localeCompare(b.name))
+  if (!list.length) {
+    srvNodes.clear()
+    clear(box).append(h('p.sd-quiet', t('No servers match.')))
+    return
+  }
+  if (srv.view === 'list') {
+    srvNodes.clear()
+    const head = h('div.sd-srv-row.sd-srv-head', h('b', t('Name')), h('b', t('Region')), h('b', t('Status')), h('b', 'CPU'), h('b', 'MEM'), h('b', 'DISK'), h('b', t('Throughput')))
+    clear(box).append(h('div.sd-srv-list', head, list.map((sv) => srvRow(sv))))
+    return
+  }
+  const keep = new Set(list.map((x) => x.id))
+  for (const [id, el] of srvNodes) {
+    if (!keep.has(id)) {
+      el.remove()
+      srvNodes.delete(id)
+    }
+  }
+  // anything in the box that is not a kept card (the empty-state line) goes
+  for (const c of [...box.children]) {
+    if (!srvNodes.has(Number((c as HTMLElement).dataset.id))) c.remove()
+  }
+  // the cards in the sorted order, a new one inserted where it belongs
+  let next: HTMLElement | null = null
+  for (const sv of [...list].reverse()) {
+    let el = srvNodes.get(sv.id)
+    if (!el) {
+      el = h('button.sd-srv-card', { type: 'button' }) as HTMLElement
+      el.dataset.id = String(sv.id)
+      el.addEventListener('click', () => focusServer(sv.id))
+      srvNodes.set(sv.id, el)
+    }
+    if (el.nextSibling !== next) box.insertBefore(el, next)
+    fillSrvCard(el, sv)
+    next = el
+  }
+}
+
+function fillSrvCard(el: HTMLElement, sv: StatusServer) {
+  const lv = levelOf(sv)
+  if (el.dataset.level !== lv) {
+    el.dataset.level = lv
+    el.setAttribute('aria-label', t('{name}, {place}: {state}.', { name: sv.name, place: placeOf(sv.city, sv.cc) || t('unknown place'), state: stateText(sv, lv) }))
+    el.replaceChildren(
+      h('div.sd-srv-top', h('b', sv.name), h('i', { 'aria-hidden': 'true' })),
+      h('small', placeOf(sv.city, sv.cc) || countryName(sv.cc)),
+      h('span.sd-srv-bars', [t('CPU'), t('Memory'), t('Disk')].map((label, i) => h('span.sd-srv-bar', { title: label }, h('i')))),
+      h('span.sd-srv-rate', h('i.up'), h('i.down')),
+    )
+  }
+  const vals = [sv.sys?.cpu, sv.sys?.mem, sv.sys?.disk]
+  el.querySelectorAll('.sd-srv-bar i').forEach((bar, i) => {
+    const v = vals[i]
+    const pct = v == null || !sv.online ? 0 : clamp(v, 0, 100)
+    ;(bar as HTMLElement).style.width = `${pct}%`
+    ;(bar as HTMLElement).dataset.level = pct >= 90 ? 'crit' : pct >= 75 ? 'warn' : ''
+  })
+  const rate = el.querySelector('.sd-srv-rate') as HTMLElement
+  setText(rate.querySelector('.up'), `↑ ${rate0(sv.speed?.up)}`)
+  setText(rate.querySelector('.down'), `↓ ${rate0(sv.speed?.down)}`)
+}
+
+const rate0 = (v?: number) => (v === undefined ? '—' : rate(v))
+
+function srvRow(sv: StatusServer) {
+  const lv = levelOf(sv)
+  const cell = (v?: number) => (v == null || !sv.online ? '—' : `${Math.round(v)}%`)
+  return h(`div.sd-srv-row${lv === 'crit' ? '.crit' : ''}`, { role: 'button', tabindex: '0', onclick: () => focusServer(sv.id) },
+    h('b', sv.name),
+    h('span', placeOf(sv.city, sv.cc) || countryName(sv.cc)),
+    h('span.sd-srv-state', stateText(sv, lv)),
+    h('span', cell(sv.sys?.cpu)),
+    h('span', cell(sv.sys?.mem)),
+    h('span', cell(sv.sys?.disk)),
+    h('span', `${rate0(sv.speed?.up)} / ${rate0(sv.speed?.down)}`),
+  )
+}
+
+// From the servers chapter to the node on the map: into its country, with the
+// node's dossier open beside it.
+function focusServer(id: number) {
+  const sv = mapServers.find((x) => x.id === id)
+  if (!sv) return
+  document.getElementById('sdMapCh')?.scrollIntoView({ behavior: still() ? 'auto' : 'smooth', block: 'start' })
+  if (sv.loc && zoomCc !== sv.cc) zoomTo(sv.cc)
+  const from = nodes.get(`s${sv.id}`)?.el || (app?.querySelector('.sd-map') as HTMLElement | null)
+  if (from) openDossier(sv.id, from)
 }
