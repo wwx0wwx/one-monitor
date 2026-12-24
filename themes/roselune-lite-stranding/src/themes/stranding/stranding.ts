@@ -4,6 +4,7 @@ import { nodeHistory, nodeLatency, type ProbeLatency, type Reading } from '../..
 import { type Land, landImage, setRain } from './sdland'
 import { applyBgm, bgmButton, type BgmOptions } from './sdaudio'
 import { layoutSrv } from './srvlayout'
+import { createScrollGuard } from './scrollguard'
 import { citiesLoaded, cityOfServer, loadCities, scatterAround, type CitySpot } from './sdplaces'
 import landUrl from '../../assets/status/land.json?url'
 import coastUrl from '../../assets/status/coast.json?url'
@@ -565,13 +566,24 @@ document.addEventListener(
   },
   true,
 )
+const scrollGuard = createScrollGuard()
+
+function mapInView(): boolean {
+  const r = app?.querySelector('.sd-map')?.getBoundingClientRect()
+  return !r || (r.bottom >= window.innerHeight * 0.15 && r.top <= window.innerHeight * 0.85)
+}
+
 // the panel stays on screen while the map does; once the map has scrolled away, it closes
 window.addEventListener(
   'scroll',
   () => {
     if (openId == null) return
-    const r = app?.querySelector('.sd-map')?.getBoundingClientRect()
-    if (r && (r.bottom < window.innerHeight * 0.15 || r.top > window.innerHeight * 0.85)) closeDossier()
+    const inView = mapInView()
+    if (scrollGuard.active()) {
+      scrollGuard.onScroll(inView)
+      return
+    }
+    if (!inView) closeDossier()
   },
   { passive: true },
 )
@@ -667,6 +679,7 @@ export function strandingApplyConfig(raw: Record<string, unknown>) {
   landRef?.wallpapers(settings.wallClear, settings.wallRain)
   applyBgm(settings.bgm.urls.length ? settings.bgm : null)
   if (app) {
+    scrollGuard.clear()
     ro?.disconnect()
     ro = null
     chapterIo?.disconnect()
@@ -1761,6 +1774,7 @@ function openDossier(id: number, from: HTMLElement) {
 }
 
 function closeDossier() {
+  scrollGuard.clear()
   if (!dos || dos.root.hidden || dos.root.classList.contains('out')) return
   const root = dos.root
   historyRequest?.abort()
@@ -2179,9 +2193,16 @@ const rate0 = (v?: number) => (v === undefined ? '—' : rate(v))
 // node's dossier open beside it.
 function focusServer(id: number) {
   const sv = mapServers.find((x) => x.id === id)
-  if (!sv) return
-  document.getElementById('sdMapCh')?.scrollIntoView({ behavior: still() ? 'auto' : 'smooth', block: 'start' })
+  const mapCh = document.getElementById('sdMapCh')
+  if (!sv || !mapCh) return
+  if (mapDirty && last) {
+    mapDirty = false
+    renderMap(last, warnLevel)
+  }
   if (sv.loc && zoomCc !== sv.cc) zoomTo(sv.cc)
+  const smooth = !still()
+  if (smooth && !mapInView()) scrollGuard.begin()
+  mapCh.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' })
   const from = nodes.get(`s${sv.id}`)?.el || (app?.querySelector('.sd-map') as HTMLElement | null)
   if (from) openDossier(sv.id, from)
 }

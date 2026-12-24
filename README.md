@@ -17,7 +17,7 @@ agent (Linux)  ──WebSocket / JSON-RPC 2.0──▶  hub (axum + SQLite)  ─
 | [`agent/`](agent/) | monitor-agent | Rust 单文件静态链接，直读 /proc 上报 hub |
 | [`themes/default/`](themes/default/) | 默认主题（1.4.0） | React + Vite，纯黑白极简配色（无背景图叠加），支持卡片/紧凑表格自动切换、搜索排序、`v=2&gzip` 增量推送与后台标签页暂停 |
 | [`themes/komari-likely/`](themes/komari-likely/) | komari 风格主题（1.4.0） | 默认主题的完整独立副本改造：三色用量条、国旗与系统图标、紧凑表格、到期/洲筛选、剩余价值（实时汇率）、站内外观与背景图抽屉（标准 `theme_config` + 版本冲突保护与加载失败保护）、访客 IP 胶囊、`v=2&gzip` 增量推送与后台标签页暂停 |
-| [`themes/roselune-lite-stranding/`](themes/roselune-lite-stranding/) | Death Stranding 主题（0.4.0） | 死亡搁浅风格状态页：点阵世界地图、时间雨与开罗尔尘埃、国界与城市三级下钻、`v=2&gzip` 增量推送、哈希 `/assets/*` 不可变 CDN 缓存与响应式壁纸 |
+| [`themes/roselune-lite-stranding/`](themes/roselune-lite-stranding/) | Death Stranding 主题（0.4.1） | 死亡搁浅风格状态页：点阵世界地图、时间雨与开罗尔尘埃、国界与城市三级下钻、`v=2&gzip` 增量推送、哈希 `/assets/*` 不可变 CDN 缓存与响应式壁纸 |
 
 ## 部署
 
@@ -32,7 +32,7 @@ sudo cat /opt/monitor/data/initial-password            # 初始密码文件（06
 # 2. 节点：面板「服务器」→ 添加，复制生成的命令到目标 VPS 执行（精简系统无 curl 时 install.sh 自动回退 wget）
 curl -fsSL https://hub.example.com/install.sh | sh -s -- --server https://hub.example.com --token <TOKEN>
 
-# 3. 主题：后台「主题」上传 release 里的 theme.tar.gz 并启用（如 theme-komari-likely-v1.4.0 / theme-roselune-lite-stranding-v0.4.0，亦兼容上游 Monitor 生态主题包，详见 hub/README）
+# 3. 主题：后台「主题」上传 release 里的 theme.tar.gz 并启用（如 theme-komari-likely-v1.4.0 / theme-roselune-lite-stranding-v0.4.1，亦兼容上游 Monitor 生态主题包，详见 hub/README）
 ```
 
 升级同样一条命令：`sudo sh install-hub.sh --version v1.9.0 --yes`（省略 `--version` 默认装最新稳定版；没写的参数沿用上一次的）。
