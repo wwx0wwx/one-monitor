@@ -539,7 +539,7 @@ mod tests {
 
     #[test]
     fn v2_delta_omits_unchanged_nodes_and_computes_exact_increments() {
-        let prev_list = vec![state(1, 100, 1000, 2000), state(2, 200, 5000, 6000)];
+        let prev_list = [state(1, 100, 1000, 2000), state(2, 200, 5000, 6000)];
         let prev: HashMap<i64, NodeLiveState> = prev_list.iter().cloned().map(|s| (s.id, s)).collect();
         // Node 1 unchanged (uptime advances by dt=4 automatically on client);
         // node 2 changes cpu & traffic (swap/disk unchanged -> null).

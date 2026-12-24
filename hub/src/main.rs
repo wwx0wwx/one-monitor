@@ -1286,7 +1286,7 @@ async fn telemetry_flusher(
         let today = Local::now().date_naive();
         let day_rolled = today != last_day;
         last_day = today;
-        let include_history = day_rolled || ticks % 5 == 0 || app.db.telemetry_needs_flush();
+        let include_history = day_rolled || ticks.is_multiple_of(5) || app.db.telemetry_needs_flush();
         if day_rolled {
             api::invalidate_snapshot(&app);
         }
