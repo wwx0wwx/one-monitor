@@ -1,5 +1,13 @@
 import { expect, test, vi } from "vitest"
-import { api, clearSpeedSamples, recordSpeedSample, safeNodes, speedSeriesFor, type Node } from "./api.ts"
+import {
+  api,
+  clearSpeedSamples,
+  createStreamDecoder,
+  recordSpeedSample,
+  safeNodes,
+  speedSeriesFor,
+  type Node,
+} from "./api.ts"
 
 const node = { id: 1, metrics: { uptime: 100, cpu: 1, load: [0.1, 0.2, 0.3],
   mem_total: 1024, mem_used: 512, swap_total: 0, swap_used: 0, disk_total: 2048, disk_used: 1024,
@@ -89,4 +97,77 @@ test("speedSeriesFor aggregates only the requested node subset", () => {
   expect(speedSeriesFor([b])).toEqual([{ rx: 280, tx: 140 }])
   expect(speedSeriesFor([])).toEqual([{ rx: 0, tx: 0 }])
   clearSpeedSamples()
+})
+
+test("createStreamDecoder applies v2 full + delta frames, advances omitted nodes, and falls back to v1", () => {
+  const dec = createStreamDecoder()
+  const baseNode: Node = {
+    ...node,
+    id: 1,
+    name: "jp-1",
+    sort: 1,
+    public: true,
+    online: true,
+    country: "JP",
+    tag: "",
+    group: "",
+    last_seen: 1000,
+    os: "Linux",
+    kernel: "6.8",
+    arch: "amd64",
+    virt: "kvm",
+    cpu_name: "EPYC",
+    cpu_cores: 4,
+    mem_total: 1024,
+    swap_total: 512,
+    disk_total: 2048,
+    agent_version: "1.0.0",
+    price: 0,
+    currency: "USD",
+    billing_cycle: "monthly",
+    expires_at: null,
+    traffic_limit: 0,
+    traffic_mode: "both",
+    traffic_reset_day: 1,
+    total_rx: 100,
+    total_tx: 200,
+    month_rx: 50,
+    month_tx: 100,
+    month_start: "2026-12-01",
+    day_rx: 10,
+    day_tx: 20,
+    metrics: { ...node.metrics!, swap_used: 64, disk_used: 1024 },
+  }
+  const idleNode: Node = { ...baseNode, id: 2, name: "us-2", metrics: { ...baseNode.metrics!, uptime: 500 } }
+
+  const full = dec.apply({ type: "full", v: 2, rev: 3, seq: 10, ts: 1000, admin: true, nodes: [baseNode, idleNode] })
+  expect(full).not.toBe("resync")
+  expect((full as { nodes: Node[] }).nodes).toHaveLength(2)
+
+  // Node 1 updates (swap/disk null = preserved); node 2 omitted (uptime advances by dt=4).
+  const delta = dec.apply({
+    type: "delta",
+    v: 2,
+    rev: 3,
+    base: 10,
+    seq: 11,
+    ts: 1004,
+    u: [[1, 1, 1004, 40, 60, 235, 600, null, null, 90, 80, 104, 15, 25, 35, 7, 8, 22]],
+  })
+  expect(delta).not.toBe("resync")
+  const [n1, n2] = (delta as { nodes: Node[]; admin: boolean }).nodes
+  expect(n1.total_rx).toBe(140)
+  expect(n1.month_used).toBe(250)
+  expect(n1.metrics?.cpu).toBe(23.5)
+  expect(n1.metrics?.swap_used).toBe(64)
+  expect(n1.metrics?.disk_used).toBe(1024)
+  expect(n1.metrics?.load).toEqual([0.15, 0.25, 0.35])
+  expect(n2.metrics?.uptime).toBe(504)
+
+  // Sequence gap triggers resync.
+  expect(dec.apply({ type: "delta", v: 2, rev: 3, base: 99, seq: 100, ts: 1010, u: [] })).toBe("resync")
+
+  // Legacy v1 payload from older hub still works transparently.
+  const v1 = dec.apply({ nodes: [baseNode], admin: false })
+  expect(v1).toEqual({ nodes: [baseNode], admin: false })
 })
