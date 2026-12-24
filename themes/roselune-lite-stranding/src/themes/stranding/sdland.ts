@@ -3,6 +3,11 @@
 // at random. Over the Timefall picture rain falls.
 
 import { h } from './dom'
+import clearFullUrl from '../../assets/status/stranding-clear.webp?url'
+import clearSmallUrl from '../../assets/status/stranding-clear-small.webp?url'
+import clearMobileUrl from '../../assets/status/stranding-clear-mobile.webp?url'
+import timefallFullUrl from '../../assets/status/stranding-timefall.webp?url'
+import timefallSmallUrl from '../../assets/status/stranding-timefall-small.webp?url'
 
 export interface Land {
   el: HTMLElement
@@ -14,7 +19,17 @@ export interface Land {
 }
 
 type Kind = 'clear' | 'timefall'
-const builtin = (kind: Kind) => `/status/stranding-${kind}${window.innerWidth * Math.min(window.devicePixelRatio || 1, 2) > 1600 ? '' : '-small'}.webp`
+// Tiered responsive wallpapers imported via Vite `?url` so they ship as
+// content-hashed immutable `/assets/*` files instead of `no-cache` `/status/*`.
+const builtin = (kind: Kind) => {
+  const px = window.innerWidth * Math.min(window.devicePixelRatio || 1, 2)
+  if (kind === 'clear') {
+    if (px <= 1280) return clearMobileUrl
+    if (px <= 2400) return clearSmallUrl
+    return clearFullUrl
+  }
+  return px <= 1280 ? timefallSmallUrl : timefallFullUrl
+}
 let custom: Record<Kind, string> = { clear: '', timefall: '' }
 const src = (kind: Kind) => custom[kind] || builtin(kind)
 

@@ -28,12 +28,12 @@ export function citiesLoaded(): boolean {
   return byCountry !== null
 }
 
-export async function loadCities(): Promise<boolean> {
+export async function loadCities(url = '/status/cities.json'): Promise<boolean> {
   if (byCountry) return true
   if (loading) return loading
   loading = (async () => {
     try {
-      const r = await fetch('/status/cities.json')
+      const r = await fetch(url)
       if (!r.ok) return false
       const d = (await r.json()) as { kind?: string; countries?: Record<string, unknown> }
       if (d.kind !== 'cities' || !d.countries) return false

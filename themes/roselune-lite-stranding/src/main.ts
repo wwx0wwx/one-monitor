@@ -1,5 +1,5 @@
 import { detectBrowserLang, loadLang, t } from './i18n'
-import { adaptSnapshot, countryPosition, HttpError, readJSON, visitorPreview } from './monitor'
+import { adaptSnapshot, countryPosition, createStreamDecoder, HttpError, readJSON, visitorPreview } from './monitor'
 import { setConnection, startStranding, strandingApplyConfig, strandingUpdate } from './themes/stranding/stranding'
 import type { StatusEvent } from './themes/stranding/types'
 import './themes/stranding/stranding.css'
@@ -49,11 +49,12 @@ function stopStream() {
 }
 
 function connect(run: number) {
-  const gzip = typeof DecompressionStream === 'function' ? '?gzip' : ''
-  const url = new URL(`/api/ws${gzip}`, location.href)
+  const gzip = typeof DecompressionStream === 'function' ? '&gzip' : ''
+  const url = new URL(`/api/ws?v=2${gzip}`, location.href)
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
   const socket = new WebSocket(url)
   stream = socket
+  const decoder = createStreamDecoder()
   let queue = Promise.resolve()
   const active = () => generation === run && socket === stream
   const fallback = () => {
@@ -63,7 +64,7 @@ function connect(run: number) {
   }
   const resetWatchdog = () => {
     clearTimeout(watchdog)
-    watchdog = window.setTimeout(fallback, 12000)
+    watchdog = window.setTimeout(fallback, 20000)
   }
   resetWatchdog()
   socket.onclose = fallback
@@ -74,7 +75,14 @@ function connect(run: number) {
       const text = typeof event.data === 'string' ? event.data
         : await new Response((event.data as Blob).stream().pipeThrough(new DecompressionStream('gzip'))).text()
       if (!active()) return
-      render(JSON.parse(text))
+      const applied = decoder.apply(JSON.parse(text))
+      if (applied === 'resync') {
+        stopStream()
+        connect(run)
+        return
+      }
+      if (!applied) return
+      render(applied)
       resetWatchdog()
     }).catch(() => {
       // The watchdog reconnects if the hub stops sending valid snapshots.
@@ -121,9 +129,11 @@ async function resume() {
   if (brand.status === 'fulfilled' && brand.value) site = brand.value
   const name = typeof site.site_name === 'string' ? site.site_name.trim() : ''
   document.title = name || 'Death Stranding'
-  if (config.status === 'fulfilled' && config.value) strandingApplyConfig(config.value)
-  const hubCountry = config.status === 'fulfilled' ? config.value?.hub_country : undefined
-  hub = typeof hubCountry === 'string' ? countryPosition(hubCountry) : undefined
+  if (config.status === 'fulfilled' && config.value) {
+    strandingApplyConfig(config.value)
+    const hubCountry = config.value.hub_country
+    hub = typeof hubCountry === 'string' ? countryPosition(hubCountry) : undefined
+  }
   void poll(run, 0)
 }
 

@@ -7,6 +7,16 @@
   <link rel="icon" href="/favicon.svg">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <title>Death Stranding</title>
+  <script>
+    if (typeof fetch === "function") {
+      var c = new URLSearchParams(location.search).get("visitor") === "1" ? "omit" : "same-origin";
+      window.__boot = {
+        "/api/me": fetch("/api/me", { credentials: c, cache: "no-store" }),
+        "/api/nodes": fetch("/api/nodes", { credentials: c, cache: "no-store" }),
+        "/api/themes/roselune-lite-stranding/config": fetch("/api/themes/roselune-lite-stranding/config", { credentials: c, cache: "no-store" }),
+      };
+    }
+  </script>
 </head>
 <body>
   <script type="module" src="/src/main.ts"></script>

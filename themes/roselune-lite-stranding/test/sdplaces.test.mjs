@@ -17,7 +17,7 @@ globalThis.fetch = async (url) => {
     failFetchOnce = false
     return { ok: false, status: 502, json: async () => ({}) }
   }
-  const file = readFileSync(join(process.cwd(), 'public', new URL(url, 'http://x').pathname))
+  const file = readFileSync(join(process.cwd(), 'src', 'assets', new URL(url, 'http://x').pathname))
   return { ok: true, json: async () => JSON.parse(file) }
 }
 

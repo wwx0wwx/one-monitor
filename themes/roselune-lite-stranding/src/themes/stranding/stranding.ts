@@ -5,6 +5,10 @@ import { type Land, landImage, setRain } from './sdland'
 import { applyBgm, bgmButton, type BgmOptions } from './sdaudio'
 import { layoutSrv } from './srvlayout'
 import { citiesLoaded, cityOfServer, loadCities, scatterAround, type CitySpot } from './sdplaces'
+import landUrl from '../../assets/status/land.json?url'
+import coastUrl from '../../assets/status/coast.json?url'
+import bordersUrl from '../../assets/status/borders.json?url'
+import citiesUrl from '../../assets/status/cities.json?url'
 import { clear, h, s, setText } from './dom'
 import { bytes, dayLabel, dur, hm, isoLong, now, pctText, placeOf, rate, regionName } from './fmt'
 import type { StatusPayload, StatusServer } from './types'
@@ -320,6 +324,15 @@ const srvRows = new Map<number, HTMLElement>()
 
 let app: HTMLElement | null = null
 let last: StatusPayload | null = null
+// Viewport gating: skip heavy off-screen map pin layouts and 150-row server
+// table updates while the visitor is reading another chapter, flushing the
+// latest snapshot immediately when the chapter scrolls within 400px.
+let mapNear = true
+let serversNear = true
+let mapDirty = false
+let serversDirty = false
+let chapterIo: IntersectionObserver | null = null
+let viewportIo: IntersectionObserver | null = null
 
 const words = ['no', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve']
 const count = (n: number) => (n < words.length ? words[n] : String(n))
@@ -462,7 +475,8 @@ function build(): HTMLElement {
     if (!b) return
     document.getElementById(b.dataset.to || '')?.scrollIntoView({ behavior: still() ? 'auto' : 'smooth', block: 'start' })
   })
-  const seen = new IntersectionObserver(
+  chapterIo?.disconnect()
+  chapterIo = new IntersectionObserver(
     (ents) => {
       for (const en of ents) {
         if (!en.isIntersecting) continue
@@ -477,8 +491,40 @@ function build(): HTMLElement {
   )
   chapters.forEach(([id]) => {
     const sec = el.querySelector(`#${id}`)
-    if (sec) seen.observe(sec)
+    if (sec) chapterIo?.observe(sec)
   })
+  viewportIo?.disconnect()
+  mapNear = true
+  serversNear = true
+  mapDirty = false
+  serversDirty = false
+  if (typeof IntersectionObserver === 'function') {
+    viewportIo = new IntersectionObserver(
+      (ents) => {
+        for (const en of ents) {
+          const id = (en.target as HTMLElement).id
+          if (id === 'sdMapCh') {
+            mapNear = en.isIntersecting
+            if (mapNear && mapDirty && last) {
+              mapDirty = false
+              renderMap(last, warnLevel)
+            }
+          } else if (id === 'sdServersCh') {
+            serversNear = en.isIntersecting
+            if (serversNear && serversDirty && last) {
+              serversDirty = false
+              renderServers(last)
+            }
+          }
+        }
+      },
+      { rootMargin: '400px 0px' },
+    )
+    const mapSec = el.querySelector('#sdMapCh')
+    if (mapSec) viewportIo.observe(mapSec)
+    const srvSec = el.querySelector('#sdServersCh')
+    if (srvSec) viewportIo.observe(srvSec)
+  }
   return el
 }
 
@@ -495,20 +541,13 @@ function mount() {
       if (dos && openId !== null) drawSpark(dos.spark, openReadings)
     }
   })
-  ro.observe(app.querySelector('.sd-map')!)
-  ro.observe(app.querySelector('.sd-ridge')!)
+  const mapEl = app.querySelector('.sd-map')
+  if (mapEl) ro.observe(mapEl)
+  const ridgeEl = app.querySelector('.sd-ridge')
+  if (ridgeEl) ro.observe(ridgeEl)
   window.setInterval(tick, 1000)
   tick()
   void loadMask()
-  // the city list is wanted only inside a country: fetched in the first idle
-  // moment, so it costs the opening page nothing, and again at the first zoom
-  const whenIdle = (cb: () => void) =>
-    typeof window.requestIdleCallback === 'function' ? window.requestIdleCallback(cb, { timeout: 1500 }) : window.setTimeout(cb, 800)
-  whenIdle(() => {
-    void loadCities().then((ok) => {
-      if (ok && zoomCc && !zoomCity) refreshCountryAfterCities()
-    })
-  })
 }
 
 document.addEventListener('keydown', (e) => {
@@ -565,15 +604,31 @@ export function strandingUpdate(p: StatusPayload | null, message?: string) {
   if (!p) {
     closeDossier()
     hist.length = 0
+    mapServers = []
+    mapDirty = false
+    serversDirty = false
     renderServers(null)
     return
   }
-  renderMap(p, warnLevel)
+  mapServers = p.servers
+  mapLevel = warnLevel
+  mapHub = p.hub?.loc ? { lat: p.hub.loc[0], lon: p.hub.loc[1] } : null
+  if (mapNear || openId != null) {
+    mapDirty = false
+    renderMap(p, warnLevel)
+  } else {
+    mapDirty = true
+  }
   record(p)
   renderReadouts(p)
   drawRidge()
   renderLog(p)
-  renderServers(p)
+  if (serversNear) {
+    serversDirty = false
+    renderServers(p)
+  } else {
+    serversDirty = true
+  }
 }
 
 // The hub's theme configuration arrived (or changed): everything reads it on
@@ -612,6 +667,12 @@ export function strandingApplyConfig(raw: Record<string, unknown>) {
   landRef?.wallpapers(settings.wallClear, settings.wallRain)
   applyBgm(settings.bgm.urls.length ? settings.bgm : null)
   if (app) {
+    ro?.disconnect()
+    ro = null
+    chapterIo?.disconnect()
+    chapterIo = null
+    viewportIo?.disconnect()
+    viewportIo = null
     app.remove()
     app = null
     dos = null
@@ -766,7 +827,7 @@ async function loadMask() {
   if (mask || maskAsked) return
   maskAsked = true
   try {
-    const r = await fetch('/status/land.json')
+    const r = await fetch(landUrl)
     if (!r.ok) return
     const d = (await r.json()) as { kind?: string; res: number; h: number; rows: number[][] }
     if (d.kind !== 'mask' || !Array.isArray(d.rows)) return
@@ -794,7 +855,7 @@ async function loadCoast() {
   if (coast || coastAsked) return
   coastAsked = true
   try {
-    const r = await fetch('/status/coast.json')
+    const r = await fetch(coastUrl)
     if (!r.ok) return
     const d = (await r.json()) as { kind?: string; q: number; lines: number[][] }
     if (d.kind !== 'coast' || !Array.isArray(d.lines)) return
@@ -810,7 +871,7 @@ async function loadBorders() {
   if (borders || bordersAsked) return
   bordersAsked = true
   try {
-    const r = await fetch('/status/borders.json')
+    const r = await fetch(bordersUrl)
     if (!r.ok) return
     const d = (await r.json()) as { kind?: string; q: number; lines: number[][] }
     if (d.kind !== 'borders' || !Array.isArray(d.lines)) return
@@ -1085,6 +1146,13 @@ function buildNodes() {
       ) as HTMLButtonElement
       n = { ...w, el }
       const node = n
+      const warmCities = () => {
+        if (node.key[0] === 'c' && !citiesLoaded()) {
+          void loadCities(citiesUrl)
+        }
+      }
+      el.addEventListener('pointerenter', warmCities, { passive: true })
+      el.addEventListener('focus', warmCities)
       el.addEventListener('click', (e) => {
         e.stopPropagation()
         if (node.key[0] === 'c') zoomTo(node.key.slice(1))
@@ -1539,7 +1607,7 @@ function zoomTo(cc: string) {
   buildNodes()
   animateView(countryView(cc))
   if (!hadCities) {
-    void loadCities().then((ok) => {
+    void loadCities(citiesUrl).then((ok) => {
       if (ok && zoomCc === cc && !zoomCity) refreshCountryAfterCities()
     })
   }
@@ -2093,8 +2161,11 @@ function fillSrvCard(el: HTMLElement, sv: StatusServer) {
   el.querySelectorAll('.sd-srv-bar i').forEach((bar, i) => {
     const v = vals[i]
     const pct = v == null || !sv.online ? 0 : clamp(v, 0, 100)
-    ;(bar as HTMLElement).style.width = `${pct}%`
-    ;(bar as HTMLElement).dataset.level = pct >= 90 ? 'crit' : pct >= 75 ? 'warn' : ''
+    const elBar = bar as HTMLElement
+    const nextW = `${Math.round(pct)}%`
+    if (elBar.style.width !== nextW) elBar.style.width = nextW
+    const nextLv = pct >= 90 ? 'crit' : pct >= 75 ? 'warn' : ''
+    if (elBar.dataset.level !== nextLv) elBar.dataset.level = nextLv
   })
   const rate = el.querySelector('.sd-srv-rate') as HTMLElement
   setText(rate.querySelector('.up'), `↑ ${rate0(sv.speed?.up)}`)
