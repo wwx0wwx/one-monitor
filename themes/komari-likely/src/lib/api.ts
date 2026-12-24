@@ -39,6 +39,7 @@ export type Node = {
   /** Filter dimension; empty means no group. */
   group: string
   last_seen: number
+  last_seen_ago?: number | null
   metrics: Metrics | null
   os: string
   kernel: string
@@ -61,6 +62,7 @@ export type Node = {
   total_tx: number
   month_rx: number
   month_tx: number
+  month_used?: number
   month_start: string
   day_rx: number
   day_tx: number
@@ -94,11 +96,28 @@ const TIMEOUT = 15_000
 const UNREACHABLE = "连不上服务器：网络断了，或服务器没有响应"
 
 async function fetchWithTimeout(path: string, init?: RequestInit): Promise<Response> {
+  const boot = (globalThis as { __boot?: Record<string, Promise<Response>> }).__boot
+  const canPrefetch =
+    boot !== undefined &&
+    (!init?.method || init.method === "GET") &&
+    !init?.body &&
+    !init?.headers &&
+    Object.hasOwn(boot, path)
+  const pending = canPrefetch ? boot[path] : undefined
+  if (canPrefetch) delete boot[path]
   const control = new AbortController()
-  const timer = setTimeout(() => control.abort(), TIMEOUT)
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
+    if (pending) {
+      return await new Promise<Response>((resolve, reject) => {
+        timer = setTimeout(() => reject(new ApiError(0, "请求超时")), TIMEOUT)
+        pending.then(resolve, reject)
+      })
+    }
+    timer = setTimeout(() => control.abort(), TIMEOUT)
     return await fetch(path, { ...init, credentials: preview ? "omit" : "same-origin", signal: control.signal })
   } catch (e) {
+    if (e instanceof ApiError) throw e
     if (control.signal.aborted) throw new ApiError(0, "请求超时")
     // Nothing answered at all -- no connection, or the one there was dropped.
     // fetch reports that as a TypeError carrying the browser's own message, in
@@ -199,9 +218,145 @@ export function safeNodes(nodes: Node[]): Node[] {
   })
 }
 
+function monthUsedFor(mode: string, rx: number, tx: number): number {
+  if (mode === "up") return tx
+  if (mode === "down") return rx
+  if (mode === "max") return Math.max(rx, tx)
+  return rx + tx
+}
+
 /**
- * Live node list. Uses the WebSocket the hub pushes every two seconds, falling
- * back to polling if it cannot be established.
+ * Stateful decoder for `/api/ws?v=2&gzip` (compact delta frames) with seamless
+ * fallback to v1 full JSON frames from older hubs.
+ */
+export function createStreamDecoder() {
+  let state: { nodes: Node[]; admin: boolean; rev: number; seq: number; ts: number } | null = null
+
+  return {
+    reset() {
+      state = null
+    },
+    apply(raw: unknown): { nodes: Node[]; admin: boolean } | "resync" | null {
+      if (!raw || typeof raw !== "object") return null
+      const frame = raw as Record<string, unknown>
+      if (!("type" in frame)) {
+        if (!Array.isArray(frame.nodes)) return null
+        state = null
+        return { nodes: frame.nodes as Node[], admin: Boolean(frame.admin) }
+      }
+      if (frame.type === "full") {
+        if (!Array.isArray(frame.nodes)) return null
+        const nodes = frame.nodes as Node[]
+        const admin = Boolean(frame.admin)
+        state = {
+          nodes,
+          admin,
+          rev: Number(frame.rev) || 0,
+          seq: Number(frame.seq) || 0,
+          ts: Number(frame.ts) || 0,
+        }
+        return { nodes, admin }
+      }
+      if (frame.type === "delta") {
+        if (!Array.isArray(frame.u)) return "resync"
+        const rev = Number(frame.rev) || 0
+        const base = Number(frame.base) || 0
+        const seq = Number(frame.seq) || 0
+        const ts = Number(frame.ts) || 0
+        if (!state || state.rev !== rev || state.seq !== base) return "resync"
+        const dt = Math.max(0, ts - state.ts)
+        const updates = new Map<number, unknown[]>()
+        for (const item of frame.u) {
+          if (Array.isArray(item) && item.length >= 5) {
+            updates.set(Number(item[0]), item)
+          }
+        }
+        const nextNodes = state.nodes.map((node) => {
+          const row = updates.get(node.id)
+          if (!row) {
+            if (node.online && node.metrics && dt > 0) {
+              return {
+                ...node,
+                last_seen_ago: node.last_seen > 0 ? Math.max(0, ts - node.last_seen) : null,
+                metrics: { ...node.metrics, uptime: node.metrics.uptime + dt },
+              }
+            }
+            if (!node.online && node.last_seen > 0) {
+              return { ...node, last_seen_ago: Math.max(0, ts - node.last_seen) }
+            }
+            return node
+          }
+          const online = row[1] === 1
+          const last_seen = Number(row[2]) || 0
+          const d_rx = Number(row[3]) || 0
+          const d_tx = Number(row[4]) || 0
+          const total_rx = node.total_rx + d_rx
+          const total_tx = node.total_tx + d_tx
+          const month_rx = node.month_rx + d_rx
+          const month_tx = node.month_tx + d_tx
+          const day_rx = node.day_rx + d_rx
+          const day_tx = node.day_tx + d_tx
+          const month_used = monthUsedFor(node.traffic_mode, month_rx, month_tx)
+          const last_seen_ago = last_seen > 0 ? Math.max(0, ts - last_seen) : null
+          if (online && row.length >= 18) {
+            const metrics: Metrics = {
+              cpu: Number(row[5]) / 10,
+              mem_total: node.mem_total,
+              mem_used: Number(row[6]),
+              swap_total: node.swap_total,
+              swap_used: row[7] === null ? (node.metrics?.swap_used ?? 0) : Number(row[7]),
+              disk_total: node.disk_total,
+              disk_used: row[8] === null ? (node.metrics?.disk_used ?? 0) : Number(row[8]),
+              net_rx: Number(row[9]),
+              net_tx: Number(row[10]),
+              uptime: Number(row[11]),
+              load: [Number(row[12]) / 100, Number(row[13]) / 100, Number(row[14]) / 100],
+              tcp: Number(row[15]),
+              udp: Number(row[16]),
+              procs: Number(row[17]),
+              total_rx,
+              total_tx,
+              month_rx,
+              month_tx,
+            }
+            return { ...node, online, last_seen, last_seen_ago, total_rx, total_tx, month_rx, month_tx, month_used, day_rx, day_tx, metrics }
+          }
+          return {
+            ...node,
+            online,
+            last_seen,
+            last_seen_ago,
+            total_rx,
+            total_tx,
+            month_rx,
+            month_tx,
+            month_used,
+            day_rx,
+            day_tx,
+            metrics: online ? node.metrics : null,
+          }
+        })
+        state = { ...state, nodes: nextNodes, seq, ts }
+        return { nodes: nextNodes, admin: state.admin }
+      }
+      return null
+    },
+  }
+}
+
+async function decodeWsData(data: unknown): Promise<unknown> {
+  if (typeof data === "string") return JSON.parse(data)
+  if (data instanceof Blob && typeof DecompressionStream === "function") {
+    const text = await new Response(data.stream().pipeThrough(new DecompressionStream("gzip"))).text()
+    return JSON.parse(text)
+  }
+  return null
+}
+
+/**
+ * Live node list. Uses `/api/ws?v=2&gzip` (delta + gzip) with transparent v1
+ * fallback on older hubs, pauses streaming while the tab is hidden, and falls
+ * back to polling if WebSockets cannot be established.
  */
 export function useNodes() {
   const [nodes, setNodes] = useState<Node[] | null>(null)
@@ -218,10 +373,10 @@ export function useNodes() {
     let poll: ReturnType<typeof setInterval> | null = null
     let retry: ReturnType<typeof setTimeout> | null = null
     let stopped = false
+    let paused = false
+    const decoder = createStreamDecoder()
 
-    const stop = () => {
-      stopped = true
-      socket?.close()
+    const clearTimers = () => {
       if (poll) {
         clearInterval(poll)
         poll = null
@@ -230,6 +385,20 @@ export function useNodes() {
         clearTimeout(retry)
         retry = null
       }
+    }
+
+    const closeSocket = () => {
+      const current = socket
+      socket = null
+      decoder.reset()
+      current?.close()
+    }
+
+    const stop = () => {
+      stopped = true
+      document.removeEventListener("visibilitychange", onVisibility)
+      closeSocket()
+      clearTimers()
     }
 
     const receive = (list: Node[], admin: boolean) => {
@@ -257,38 +426,80 @@ export function useNodes() {
           }
         })
 
-    fetchOnce()
-
-    const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws`
+    const hasGzip = typeof DecompressionStream === "function"
+    const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws?v=2${hasGzip ? "&gzip" : ""}`
     // A hub restart closes every stream. Without reconnecting, a page that
     // outlives a deploy would remain on the fallback poll for the rest of its
     // life, refreshing at a fifth of the live rate with no indication.
     const connect = () => {
-      if (stopped) return
+      if (stopped || paused || preview) return
+      closeSocket()
+      let current: WebSocket
       try {
-        socket = new WebSocket(url)
+        current = new WebSocket(url)
       } catch {
         poll ??= setInterval(fetchOnce, 5000)
         return
       }
-      socket.onmessage = (event) => {
-        const frame = JSON.parse(event.data)
-        receive(frame.nodes, frame.admin)
-        // The stream has returned; the poll was only covering for it.
-        if (poll) {
-          clearInterval(poll)
-          poll = null
-        }
+      socket = current
+      let queue = Promise.resolve()
+      current.onmessage = (event) => {
+        queue = queue
+          .then(async () => {
+            if (stopped || paused || socket !== current) return
+            const parsed = await decodeWsData(event.data)
+            if (stopped || paused || socket !== current) return
+            const applied = decoder.apply(parsed)
+            if (applied === "resync") {
+              closeSocket()
+              connect()
+              return
+            }
+            if (!applied) return
+            receive(applied.nodes, applied.admin)
+            // The stream has returned; the poll was only covering for it.
+            if (poll) {
+              clearInterval(poll)
+              poll = null
+            }
+          })
+          .catch(() => {
+            if (!stopped && !paused && socket === current) current.close()
+          })
       }
-      socket.onerror = () => socket?.close()
-      socket.onclose = () => {
-        if (stopped) return
+      current.onerror = () => current.close()
+      current.onclose = () => {
+        if (stopped || paused || socket !== current) return
+        socket = null
+        decoder.reset()
         poll ??= setInterval(fetchOnce, 5000)
         retry = setTimeout(connect, 5000)
       }
     }
-    if (preview) poll = setInterval(fetchOnce, 5000)
-    else connect()
+
+    const onVisibility = () => {
+      if (stopped) return
+      if (document.hidden) {
+        paused = true
+        closeSocket()
+        clearTimers()
+      } else if (paused) {
+        paused = false
+        void fetchOnce()
+        if (preview) poll ??= setInterval(fetchOnce, 5000)
+        else connect()
+      }
+    }
+
+    document.addEventListener("visibilitychange", onVisibility)
+    void fetchOnce()
+    if (document.hidden) {
+      paused = true
+    } else if (preview) {
+      poll = setInterval(fetchOnce, 5000)
+    } else {
+      connect()
+    }
 
     return stop
   }, [])

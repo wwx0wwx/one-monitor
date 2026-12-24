@@ -10,6 +10,16 @@
     <meta property="og:title" content="Monitor" />
     <meta name="twitter:card" content="summary" />
     <title>Monitor</title>
+    <script>
+      if (typeof fetch === "function") {
+        var c = new URLSearchParams(location.search).get("visitor") === "1" ? "omit" : "same-origin";
+        window.__boot = {
+          "/api/me": fetch("/api/me", { credentials: c }),
+          "/api/nodes": fetch("/api/nodes", { credentials: c }),
+          "/api/themes/komari-likely/config": fetch("/api/themes/komari-likely/config", { credentials: c }),
+        };
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>
