@@ -1930,6 +1930,12 @@ impl Db {
         counters: Option<(i64, i64)>,
         today: NaiveDate,
     ) -> Result<Traffic> {
+        let missing =
+            !self.telemetry.lock().unwrap_or_else(|e| e.into_inner()).traffic.contains_key(&node_id);
+        if missing {
+            let conn = self.read();
+            let _ = self.reload_node_traffic(&conn, node_id);
+        }
         let mut buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         let state = buf.traffic.get_mut(&node_id).ok_or(rusqlite::Error::QueryReturnedNoRows)?;
 
