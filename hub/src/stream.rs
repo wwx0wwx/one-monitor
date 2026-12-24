@@ -314,13 +314,8 @@ impl LiveHub {
         };
 
         let base_seq = if is_full { 0 } else { st.last_seq };
-        let frame = Arc::new(TickFrame {
-            full: snap.clone(),
-            base_seq,
-            is_full,
-            v2_delta_raw,
-            v2_delta_gzip,
-        });
+        let frame =
+            Arc::new(TickFrame { full: snap.clone(), base_seq, is_full, v2_delta_raw, v2_delta_gzip });
 
         st.last_snap = Some(snap);
         st.last_states.clear();
@@ -488,7 +483,9 @@ pub async fn run_broadcaster(app: Shared, shutdown: tokio::sync::watch::Receiver
                 continue;
             }
             let app2 = app.clone();
-            if let Ok(frame) = tokio::task::spawn_blocking(move || app2.live.publish_tick(&app2, full, true)).await {
+            if let Ok(frame) =
+                tokio::task::spawn_blocking(move || app2.live.publish_tick(&app2, full, true)).await
+            {
                 if !full || app.live.active_viewers(false) == 0 {
                     node_count = frame.full.node_count;
                 }

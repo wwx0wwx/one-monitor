@@ -1147,9 +1147,8 @@ impl Db {
                 }
             }
             if !seen_rows.is_empty() {
-                let mut stmt = tx.prepare_cached(
-                    "UPDATE node SET last_seen=MAX(last_seen, ?2) WHERE id=?1",
-                )?;
+                let mut stmt =
+                    tx.prepare_cached("UPDATE node SET last_seen=MAX(last_seen, ?2) WHERE id=?1")?;
                 for (id, ts) in &seen_rows {
                     stmt.execute(params![id, ts])?;
                 }
@@ -1895,11 +1894,8 @@ impl Db {
                 let period = period_start(today, r.reset_day).to_string();
                 let (month_rx, month_tx) = current(&r.month_start, &period, r.month_rx, r.month_tx);
                 let (day_rx, day_tx) = current(&r.day_start, &day, r.day_rx, r.day_tx);
-                let month_start = if r.month_start.as_str() > period.as_str() {
-                    r.month_start.clone()
-                } else {
-                    period
-                };
+                let month_start =
+                    if r.month_start.as_str() > period.as_str() { r.month_start.clone() } else { period };
                 (
                     node_id,
                     Traffic {

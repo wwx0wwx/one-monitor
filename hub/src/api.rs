@@ -297,7 +297,8 @@ pub(crate) fn visible_nodes_with_state(
                 ]
             })
             .unwrap_or([0, 0, 0]);
-        let live_or = |k: &str, stored: i64| m.and_then(|o| o.get(k)).and_then(Value::as_i64).unwrap_or(stored);
+        let live_or =
+            |k: &str, stored: i64| m.and_then(|o| o.get(k)).and_then(Value::as_i64).unwrap_or(stored);
         let last_seen = current.map(|a| a.last_seen).filter(|t| *t > 0).unwrap_or(n.last_seen);
         states.push(crate::stream::NodeLiveState {
             id: n.id,
@@ -613,10 +614,7 @@ fn encode_full(snap: &crate::stream::LiveSnapshot, v2: bool, gzip: bool) -> Mess
 }
 
 async fn send_bounded(socket: &mut WebSocket, msg: Message) -> bool {
-    tokio::time::timeout(VIEWER_SEND_DEADLINE, socket.send(msg))
-        .await
-        .map(|r| r.is_ok())
-        .unwrap_or(false)
+    tokio::time::timeout(VIEWER_SEND_DEADLINE, socket.send(msg)).await.map(|r| r.is_ok()).unwrap_or(false)
 }
 
 async fn stream_live(
