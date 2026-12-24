@@ -244,9 +244,35 @@ async fn handle_text(
         debug!("node {node_id}: dropped a frame from a replaced connection");
         return Ok(false);
     }
-    let _slot = app.agent_db_gate.acquire().await.expect("agent db gate open");
-    let (app2, ip2) = (app.clone(), ip.to_owned());
-    tokio::task::spawn_blocking(move || dispatch(&app2, node_id, session, &ip2, &text)).await?
+    let rpc: Rpc = serde_json::from_str(&text)?;
+    match rpc.method.as_str() {
+        // `hello` writes static node metadata into SQLite -> keep off runtime threads.
+        "hello" => {
+            let _slot = app.agent_db_gate.acquire().await.expect("agent db gate open");
+            let (app2, ip2, params) = (app.clone(), ip.to_owned(), rpc.params);
+            let need_geo = tokio::task::spawn_blocking(move || {
+                let res = app2.db.save_facts(node_id, &params, &ip2)?;
+                crate::api::invalidate_snapshot(&app2);
+                anyhow::Ok(res)
+            })
+            .await??;
+            Ok(need_geo)
+        }
+        // `report` and `ping.result` update in-memory telemetry buffers only
+        // (zero SQLite disk I/O or blocking pool contention on the hot path).
+        "report" => {
+            report(app, node_id, session, rpc.params)?;
+            Ok(false)
+        }
+        "ping.result" => {
+            record_ping_result(app, node_id, &rpc.params)?;
+            Ok(false)
+        }
+        other => {
+            debug!("node {node_id} sent unknown method {other}");
+            Ok(false)
+        }
+    }
 }
 
 async fn serve(app: Shared, node_id: i64, ip: String, mut socket: WebSocket) -> Result<()> {
@@ -266,13 +292,8 @@ async fn serve(app: Shared, node_id: i64, ip: String, mut socket: WebSocket) -> 
     if let Some(seen) = release(&app, node_id, session) {
         info!("node {node_id} went offline");
         if seen > 0 {
-            let _slot = app.agent_db_gate.acquire().await.expect("agent db gate open");
-            let app2 = app.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || app2.db.touch_seen(node_id, seen))
-                .await
-                .unwrap_or_else(|e| Err(anyhow::anyhow!(e)))
-            {
-                warn!("node {node_id}: persisting last_seen on disconnect failed: {e:#}");
+            if let Err(e) = app.db.touch_seen(node_id, seen) {
+                warn!("node {node_id}: recording last_seen on disconnect failed: {e:#}");
             }
         }
     }
@@ -411,6 +432,20 @@ fn current(app: &App, node_id: i64, session: u64) -> bool {
 /// the stale figure, so the successor's next report bills the overlap twice.
 /// Nothing a replaced connection says is worth more than what the live one
 /// reports a second later, so none of it is parsed at all.
+fn record_ping_result(app: &App, node_id: i64, params: &serde_json::Value) -> Result<()> {
+    let task_id = params.get("task_id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let latency = if params.get("skipped").and_then(|v| v.as_bool()) == Some(true) {
+        Some(crate::db::SKIPPED_PROBE)
+    } else {
+        params.get("latency_ms").and_then(|v| v.as_i64()).map(|ms| ms.max(-1))
+    };
+    if let (true, Some(latency)) = (task_id > 0, latency) {
+        app.db.insert_ping(node_id, task_id, Utc::now().timestamp(), latency)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn dispatch(app: &App, node_id: i64, session: u64, ip: &str, text: &str) -> Result<bool> {
     if !current(app, node_id, session) {
         debug!("node {node_id}: dropped a frame from a replaced connection");
@@ -418,23 +453,13 @@ fn dispatch(app: &App, node_id: i64, session: u64, ip: &str, text: &str) -> Resu
     }
     let rpc: Rpc = serde_json::from_str(text)?;
     match rpc.method.as_str() {
-        "hello" => return app.db.save_facts(node_id, &rpc.params, ip),
-        "report" => report(app, node_id, session, rpc.params)?,
-        "ping.result" => {
-            let task_id = rpc.params.get("task_id").and_then(|v| v.as_i64()).unwrap_or(0);
-            // A missing reading is not a reading of -1: `close_bucket` counts
-            // every negative latency as a lost packet, so defaulting here would
-            // render a malformed frame as an outage. The accumulator follows the
-            // same rule for a counter it cannot read.
-            let latency = if rpc.params.get("skipped").and_then(|v| v.as_bool()) == Some(true) {
-                Some(crate::db::SKIPPED_PROBE)
-            } else {
-                rpc.params.get("latency_ms").and_then(|v| v.as_i64()).map(|ms| ms.max(-1))
-            };
-            if let (true, Some(latency)) = (task_id > 0, latency) {
-                app.db.insert_ping(node_id, task_id, Utc::now().timestamp(), latency)?;
-            }
+        "hello" => {
+            let need = app.db.save_facts(node_id, &rpc.params, ip)?;
+            crate::api::invalidate_snapshot(app);
+            return Ok(need);
         }
+        "report" => report(app, node_id, session, rpc.params)?,
+        "ping.result" => record_ping_result(app, node_id, &rpc.params)?,
         other => debug!("node {node_id} sent unknown method {other}"),
     }
     Ok(false)
@@ -551,6 +576,8 @@ fn locate(app: Shared, node_id: i64, ip: String) {
         }
         if let Err(e) = app.db.set_country(node_id, &cc, &ip) {
             warn!("node {node_id}: storing country {cc} failed: {e:#}");
+        } else {
+            crate::api::invalidate_snapshot(&app);
         }
     });
 }

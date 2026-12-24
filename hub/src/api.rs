@@ -1,7 +1,7 @@
 //! The panel and public-status HTTP surface.
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
@@ -254,30 +254,80 @@ fn node_view(node: &Node, current: Option<&Agent>, traffic: &Traffic, full: bool
     view
 }
 
+#[cfg(test)]
 fn visible_nodes(app: &App, full: bool) -> Result<Vec<Value>, anyhow::Error> {
-    // One traffic query and one lock for the whole list, since this is what every
-    // visitor to the public page loads.
+    visible_nodes_with_state(app, full).map(|(views, _)| views)
+}
+
+pub(crate) fn visible_nodes_with_state(
+    app: &App,
+    full: bool,
+) -> Result<(Vec<Value>, Vec<crate::stream::NodeLiveState>), anyhow::Error> {
     let nodes = app.db.nodes()?;
     let billing = full || app.db.checked_setting("billing_public")?.as_deref() == Some("on");
     let traffic = app.db.all_traffic();
     let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
     let none = Traffic::default();
-    Ok(nodes
-        .iter()
-        .filter(|n| full || n.public)
-        .map(|n| {
-            let mut view = node_view(n, agents.get(&n.id), traffic.get(&n.id).unwrap_or(&none), full);
-            if !billing {
-                if let Some(object) = view.as_object_mut() {
-                    for key in ["price", "currency", "billing_cycle", "expires_at", "expires_in"] {
-                        object.remove(key);
-                    }
-                    object.insert("billing_hidden".into(), json!(true));
+    let mut views = Vec::with_capacity(nodes.len());
+    let mut states = Vec::with_capacity(nodes.len());
+    for n in nodes.iter().filter(|n| full || n.public) {
+        let current = agents.get(&n.id);
+        let tr = traffic.get(&n.id).unwrap_or(&none);
+        let mut view = node_view(n, current, tr, full);
+        if !billing {
+            if let Some(object) = view.as_object_mut() {
+                for key in ["price", "currency", "billing_cycle", "expires_at", "expires_in"] {
+                    object.remove(key);
                 }
+                object.insert("billing_hidden".into(), json!(true));
             }
-            view
-        })
-        .collect())
+        }
+        let m = current.and_then(|a| a.metrics.as_object());
+        let f_num = |k: &str| m.and_then(|o| o.get(k)).and_then(Value::as_f64).unwrap_or(0.0);
+        let i_num = |k: &str| m.and_then(|o| o.get(k)).and_then(Value::as_i64).unwrap_or(0);
+        let load = m
+            .and_then(|o| o.get("load"))
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 3)
+            .map(|a| {
+                [
+                    (a[0].as_f64().unwrap_or(0.0) * 100.0).round() as i64,
+                    (a[1].as_f64().unwrap_or(0.0) * 100.0).round() as i64,
+                    (a[2].as_f64().unwrap_or(0.0) * 100.0).round() as i64,
+                ]
+            })
+            .unwrap_or([0, 0, 0]);
+        let live_or = |k: &str, stored: i64| m.and_then(|o| o.get(k)).and_then(Value::as_i64).unwrap_or(stored);
+        let last_seen = current.map(|a| a.last_seen).filter(|t| *t > 0).unwrap_or(n.last_seen);
+        states.push(crate::stream::NodeLiveState {
+            id: n.id,
+            online: current.is_some(),
+            has_metrics: m.is_some(),
+            last_seen,
+            mem_total: live_or("mem_total", n.mem_total),
+            swap_total: live_or("swap_total", n.swap_total),
+            disk_total: live_or("disk_total", n.disk_total),
+            cpu_x10: (f_num("cpu") * 10.0).round() as i64,
+            mem_used: i_num("mem_used"),
+            swap_used: i_num("swap_used"),
+            disk_used: i_num("disk_used"),
+            net_rx: i_num("net_rx"),
+            net_tx: i_num("net_tx"),
+            uptime: i_num("uptime"),
+            load_x100: load,
+            tcp: i_num("tcp"),
+            udp: i_num("udp"),
+            procs: i_num("procs"),
+            total_rx: tr.total_rx,
+            total_tx: tr.total_tx,
+            month_rx: tr.month_rx,
+            month_tx: tr.month_tx,
+            day_rx: tr.day_rx,
+            day_tx: tr.day_tx,
+        });
+        views.push(view);
+    }
+    Ok((views, states))
 }
 
 pub async fn nodes(State(app): State<Shared>, headers: HeaderMap) -> Response {
@@ -285,10 +335,26 @@ pub async fn nodes(State(app): State<Shared>, headers: HeaderMap) -> Response {
     if !full && !app.public_page() {
         return (StatusCode::UNAUTHORIZED, "sign-in required").into_response();
     }
-    // The same rendered frame the browser streams receive, for the same reason:
-    // otherwise every visitor would rebuild every node's row with two queries
-    // against the pooled read connections.
-    ([(axum::http::header::CONTENT_TYPE, "application/json")], live_snapshot(&app, full).as_str().to_owned())
+    let snap = app.live.snapshot(&app, full);
+    let accepts_gzip = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|p| p.split(';').next().map(str::trim) == Some("gzip")));
+    if accepts_gzip {
+        return (
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CONTENT_ENCODING, "gzip"),
+                (header::VARY, "accept-encoding"),
+            ],
+            snap.gzip.clone(),
+        )
+            .into_response();
+    }
+    (
+        [(header::CONTENT_TYPE, "application/json"), (header::VARY, "accept-encoding")],
+        snap.raw.as_str().to_owned(),
+    )
         .into_response()
 }
 
@@ -451,67 +517,20 @@ pub const SOCKET_BUFFER: usize = 4 * 1024;
 /// streams.
 pub const MAX_FRAME: usize = 64 * 1024;
 
-/// How long one rendered snapshot is reused. Just under the push interval, so
-/// every tick rebuilds once and no viewer receives a stale frame twice.
-const SNAPSHOT_TTL_MS: i64 = 1_900;
-
-/// The payload every browser stream sends, built at most once per tick however
-/// many tabs are watching: the public page is anonymous, so a per-connection
-/// build would make viewer count a multiplier on database work. Two slots,
-/// because the admin view carries fields the public one must never expose.
-fn live_snapshot(app: &App, full: bool) -> Utf8Bytes {
-    let now = Utc::now().timestamp_millis();
-    let slot = usize::from(full);
-    let mut cache = app.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-    // A cached frame's age must be non-negative. A wall clock can step backwards
-    // -- NTP correcting a fresh boot -- and against a bare upper bound the
-    // resulting negative reads as young, pinning the panel to a stale frame until
-    // real time catches up.
-    if (0..SNAPSHOT_TTL_MS).contains(&now.saturating_sub(cache[slot].0)) {
-        return cache[slot].1.clone();
-    }
-    let nodes = match visible_nodes(app, full) {
-        Ok(nodes) => nodes,
-        Err(e) => {
-            tracing::warn!("building live snapshot failed: {e:#}");
-            // Keep serving the last good frame if present, rather than caching
-            // an empty list for the whole TTL.
-            if !cache[slot].1.is_empty() {
-                return cache[slot].1.clone();
-            }
-            return Utf8Bytes::from(json!({"nodes": [], "admin": full}).to_string());
-        }
-    };
-    // `admin` is included so the panel's first fetch and its stream share one
-    // cached frame.
-    let payload = Utf8Bytes::from(json!({"nodes": nodes, "admin": full}).to_string());
-    cache[slot] = (now, payload.clone());
-    payload
+#[cfg(test)]
+fn live_snapshot(app: &App, full: bool) -> axum::extract::ws::Utf8Bytes {
+    app.live.snapshot(app, full).raw.clone()
 }
 
-/// Drops the cached frames so the next push rebuilds. Without it a node just
-/// added in the panel would disappear from the list until the frame expires.
-fn invalidate_snapshot(app: &App) {
-    for slot in app.snapshot.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
-        slot.0 = 0;
-    }
+/// Drops the cached frames and bumps the catalog revision so the next push
+/// rebuilds immediately and `v=2` clients receive a fresh `full` frame.
+pub(crate) fn invalidate_snapshot(app: &App) {
+    app.live.invalidate();
     // The site's facts with them: a setting just saved is on the page now, not
     // up to a second from now.
     app.facts.lock().unwrap_or_else(|e| e.into_inner()).0 = 0;
 }
 
-/// What one tick of a browser stream may send: the admin frame while the session
-/// that opened it remains live, the public frame while the status page remains
-/// open to anonymous callers, and nothing once either ceases to hold.
-///
-/// Both are checked every tick rather than at the handshake alone, because a
-/// socket outlives both answers. An admin frame includes private node data.
-/// The public frame is what an operator withdraws by
-/// switching the status page off, and a socket opened a minute earlier would
-/// continue sending it for as long as the tab stayed open: `live_ws` refuses new
-/// anonymous connections from that moment and `nodes` answers them 401, leaving
-/// this the only remaining route. Whatever the handshake tested must be tested
-/// here as well.
 fn stream_audience(app: &App, session: Option<&str>) -> Option<bool> {
     match session {
         Some(hash) => app.db.session_valid(hash).then_some(true),
@@ -519,28 +538,44 @@ fn stream_audience(app: &App, session: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Live stream for the browser. Each connection runs its own timer -- simpler to
-/// reason about than a fan-out channel -- over a shared snapshot, so a timer
-/// costs no more than a send.
+fn query_flag(query: Option<&str>, name: &str) -> bool {
+    let Some(q) = query else { return false };
+    q.split('&').any(|pair| {
+        if pair == name {
+            return true;
+        }
+        match pair.split_once('=') {
+            Some((k, v)) if k == name => !matches!(v, "0" | "false" | "off"),
+            _ => false,
+        }
+    })
+}
+
+fn query_u8(query: Option<&str>, name: &str) -> Option<u8> {
+    let q = query?;
+    q.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == name).then(|| v.parse().ok()).flatten()
+    })
+}
+
+/// Live stream for the browser, driven by a single shared broadcaster per
+/// audience (`stream::LiveHub`).
 ///
-/// Anonymous streams are capped: each costs a timer task and a socket held open
-/// indefinitely, and the public page is reachable by anyone. Past the cap the
-/// upgrade is refused with 503 and the browser falls back to the same polling
-/// it already uses when a stream dies -- a slower public page, not a dead one.
-/// Signed-in streams are not counted against the same gate: the panel is one
-/// operator, and an operator must not be locked out of the live view by
-/// visitors.
-pub async fn live_ws(State(app): State<Shared>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
-    // Cross-site WebSocket hijacking: a page on another origin cannot set a
-    // cookie SameSite=Lax would keep off its handshake, but that is a browser
-    // courtesy this hub should not be the last line of. An Origin naming
-    // another host is refused here, exactly as a cross-site write is below;
-    // requests without one (curl, the agent installer) pass untouched.
+/// Protocol options (all backward-compatible):
+/// - `/api/ws`: v1 uncompressed full JSON text frames (upstream default)
+/// - `/api/ws?gzip`: v1 gzip-compressed full JSON binary frames
+/// - `/api/ws?v=2` / `/api/ws?v=2&gzip`: v2 static/dynamic separation with
+///   incremental delta frames after the initial `full` snapshot
+pub async fn live_ws(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    upgrade: WebSocketUpgrade,
+) -> Response {
     if !crate::origin_matches_request(&app, &headers) {
         return (StatusCode::FORBIDDEN, "cross-origin WebSocket refused").into_response();
     }
-    // The digest rather than the result: signing out must reach a stream already
-    // running, and only the row it names can report whether it has.
     let session = current_session(&headers).filter(|hash| app.db.session_valid(hash));
     if session.is_none() && !app.public_page() {
         return (StatusCode::UNAUTHORIZED, "sign-in required").into_response();
@@ -550,38 +585,65 @@ pub async fn live_ws(State(app): State<Shared>, headers: HeaderMap, upgrade: Web
         return (StatusCode::SERVICE_UNAVAILABLE, "too many viewers, retry or poll /api/nodes")
             .into_response();
     }
+    let gzip = query_flag(uri.query(), "gzip");
+    let v2 = query_u8(uri.query(), "v") == Some(2);
     upgrade
         .read_buffer_size(SOCKET_BUFFER)
         .max_message_size(MAX_FRAME)
-        .on_upgrade(move |socket| stream_live(app, socket, session, slot))
+        .on_upgrade(move |socket| stream_live(app, socket, session, slot, v2, gzip))
 }
 
-/// How many anonymous live streams may run at once. A public page should carry
-/// far fewer viewers than this; the number exists so that "open ten thousand
-/// tabs" costs an attacker ten thousand refusals, not ten thousand tasks.
-const VIEWER_SLOTS: usize = 1000;
+/// How many anonymous live streams may run at once. Sized for a 256 MiB VPS so
+/// even slow clients cannot push write buffers toward OOM; past the cap the
+/// browser smoothly falls back to pre-compressed `/api/nodes` polling.
+const VIEWER_SLOTS: usize = 256;
 static VIEWER_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(VIEWER_SLOTS);
 
-/// How often a quiet viewer is probed, how long the hub waits for a sign of
-/// life before abandoning the connection, and how long one frame may take to
-/// leave. Mirrors the agent stream's heartbeat: without it a connection that
-/// stops reading -- a stalled tab, a half-open TCP session the kernel has not
-/// given up on -- parks this loop on a send that never completes, holding an
-/// anonymous viewer slot for as long as the connection is nominally open.
 const VIEWER_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(30);
 const VIEWER_SILENCE: std::time::Duration = std::time::Duration::from_secs(120);
 const VIEWER_SEND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn encode_full(snap: &crate::stream::LiveSnapshot, v2: bool, gzip: bool) -> Message {
+    match (v2, gzip) {
+        (true, true) => Message::Binary(snap.v2_full_gzip.clone()),
+        (true, false) => Message::Text(snap.v2_full_raw.clone()),
+        (false, true) => Message::Binary(snap.gzip.clone()),
+        (false, false) => Message::Text(snap.raw.clone()),
+    }
+}
+
+async fn send_bounded(socket: &mut WebSocket, msg: Message) -> bool {
+    tokio::time::timeout(VIEWER_SEND_DEADLINE, socket.send(msg))
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false)
+}
 
 async fn stream_live(
     app: Shared,
     mut socket: WebSocket,
     session: Option<String>,
-    // Held until the stream ends; dropped with everything else in this frame.
     _slot: Option<tokio::sync::SemaphorePermit<'static>>,
+    v2: bool,
+    gzip: bool,
 ) {
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+    let Some(initial_full) = stream_audience(&app, session.as_deref()) else { return };
+    // Subscribe BEFORE snapshotting so no tick can be missed between initial
+    // send and the first broadcast receive.
+    let (mut rx, _viewer) = app.live.subscribe(initial_full);
+    let initial = {
+        let app2 = app.clone();
+        match tokio::task::spawn_blocking(move || app2.live.snapshot(&app2, initial_full)).await {
+            Ok(snap) => snap,
+            Err(_) => return,
+        }
+    };
+    let mut last_seq = initial.seq;
+    if !send_bounded(&mut socket, encode_full(&initial, v2, gzip)).await {
+        return;
+    }
+
     let mut heartbeat = tokio::time::interval(VIEWER_HEARTBEAT);
-    // The first tick completes immediately; a frame just went out.
     heartbeat.tick().await;
     let mut last_pong = std::time::Instant::now();
     let shutdown = app.shutdown.clone();
@@ -589,30 +651,54 @@ async fn stream_live(
         tokio::select! {
             biased;
             _ = crate::wait_shutdown(shutdown.clone()) => break,
-            _ = ticker.tick() => {
-                // Closed rather than downgraded to the public frame, which would
-                // leave the panel rendering a list with every admin field missing.
-                // The close allows a client to re-query /api/me and determine its
-                // current state.
-                let Some(full) = stream_audience(&app, session.as_deref()) else { break };
-                let frame = socket.send(Message::Text(live_snapshot(&app, full)));
-                // A viewer that reads nothing fills its socket buffer and would
-                // otherwise park here for the life of the connection; the page
-                // reconnects through the poll fallback it already has.
-                // Timed out (Err(Elapsed)) or failed (Err(axum Error)): either way the
-                // viewer is not being served; the slot goes back.
-                if tokio::time::timeout(VIEWER_SEND_DEADLINE, frame).await.map(|r| r.is_err()).unwrap_or(true) {
+            recv = rx.recv() => {
+                if stream_audience(&app, session.as_deref()) != Some(initial_full) {
                     break;
                 }
+                match recv {
+                    Ok(frame) => {
+                        if frame.full.seq <= last_seq {
+                            continue;
+                        }
+                        let msg = if v2 {
+                            if frame.is_full || frame.base_seq != last_seq {
+                                Some(encode_full(&frame.full, true, gzip))
+                            } else if gzip {
+                                frame.v2_delta_gzip.clone().map(Message::Binary)
+                            } else {
+                                frame.v2_delta_raw.clone().map(Message::Text)
+                            }
+                        } else {
+                            Some(encode_full(&frame.full, false, gzip))
+                        };
+                        if let Some(msg) = msg {
+                            if !send_bounded(&mut socket, msg).await {
+                                break;
+                            }
+                            last_seq = frame.full.seq;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let app2 = app.clone();
+                        let Ok(snap) = tokio::task::spawn_blocking(move || app2.live.snapshot(&app2, initial_full)).await else {
+                            break;
+                        };
+                        last_seq = snap.seq;
+                        if !send_bounded(&mut socket, encode_full(&snap, v2, gzip)).await {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             }
-            // Browsers answer a ping with a pong without any page code running,
-            // so a quiet tab still counts as alive. Any frame in return would do.
             _ = heartbeat.tick() => {
+                if stream_audience(&app, session.as_deref()) != Some(initial_full) {
+                    break;
+                }
                 if last_pong.elapsed() > VIEWER_SILENCE {
                     break;
                 }
-                let ping = socket.send(Message::Ping(Default::default()));
-                if tokio::time::timeout(VIEWER_SEND_DEADLINE, ping).await.map(|r| r.is_err()).unwrap_or(true) {
+                if !send_bounded(&mut socket, Message::Ping(Default::default())).await {
                     break;
                 }
             }
@@ -2941,7 +3027,7 @@ mod tests {
 
         // NTP correcting a fresh boot leaves the cached stamp in the future, which
         // does not constitute a young frame.
-        app.snapshot.lock().unwrap()[0].0 = Utc::now().timestamp_millis() + 60_000;
+        app.live.set_built_ms_for_test(false, Utc::now().timestamp_millis() + 60_000);
         node(&app, "added-after", true);
         assert!(live_snapshot(&app, false).as_str().contains("added-after"));
     }
@@ -3903,5 +3989,91 @@ mod tests {
             .await;
             assert_eq!(res.status(), StatusCode::OK, "cycle {cycle} must be accepted");
         }
+    }
+
+    #[tokio::test]
+    async fn nodes_endpoint_serves_cached_gzip_and_matches_plain_json() {
+        use std::io::Read;
+        let app = std::sync::Arc::new(app());
+        node(&app, "gz-node", true);
+        invalidate_snapshot(&app);
+
+        let plain_res = nodes(State(app.clone()), HeaderMap::new()).await;
+        assert_eq!(plain_res.status(), StatusCode::OK);
+        assert!(plain_res.headers().get(axum::http::header::CONTENT_ENCODING).is_none());
+        let plain_body = axum::body::to_bytes(plain_res.into_body(), usize::MAX).await.unwrap();
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(axum::http::header::ACCEPT_ENCODING, "br, gzip, deflate".parse().unwrap());
+        let gz_res = nodes(State(app.clone()), hdrs).await;
+        assert_eq!(gz_res.status(), StatusCode::OK);
+        assert_eq!(
+            gz_res.headers().get(axum::http::header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let gz_body = axum::body::to_bytes(gz_res.into_body(), usize::MAX).await.unwrap();
+        let mut dec = flate2::read::GzDecoder::new(&gz_body[..]);
+        let mut unpacked = Vec::new();
+        dec.read_to_end(&mut unpacked).unwrap();
+        assert_eq!(unpacked, plain_body.as_ref());
+    }
+
+    #[tokio::test]
+    async fn live_hub_emits_v2_full_then_delta_and_resyncs_on_invalidate() {
+        use std::io::Read;
+        let app = std::sync::Arc::new(app());
+        let id = node(&app, "delta-node", true);
+        app.db.accumulate(id, "b1", Some((100, 200))).unwrap();
+        app.agents.write().unwrap().insert(
+            id,
+            crate::agent_ws::Agent {
+                tx: tokio::sync::mpsc::channel(1).0,
+                metrics: json!({
+                    "cpu": 12.5, "mem_total": 4096, "mem_used": 1024,
+                    "swap_total": 0, "swap_used": 0, "disk_total": 8192, "disk_used": 2048,
+                    "net_rx": 100, "net_tx": 50, "uptime": 60,
+                    "load": [0.1, 0.2, 0.3], "tcp": 2, "udp": 1, "procs": 40
+                }),
+                last_seen: 1_700_000_000,
+                session: 1,
+            },
+        );
+        let f1 = app.live.publish_tick(&app, false, false);
+        assert!(f1.v2_delta_raw.is_none(), "first tick has no prior state");
+        let full_v2: Value = serde_json::from_slice(f1.full.v2_full_raw.as_bytes()).unwrap();
+        assert_eq!(full_v2["type"], "full");
+        assert_eq!(full_v2["v"], 2);
+
+        // Next tick with updated report produces a compact delta frame + gzip matching raw.
+        app.db.accumulate(id, "b1", Some((600, 450))).unwrap();
+        app.agents.write().unwrap().get_mut(&id).unwrap().metrics["cpu"] = json!(33.4);
+        let f2 = app.live.publish_tick(&app, false, false);
+        let d_raw = f2.v2_delta_raw.as_ref().expect("second tick must emit delta");
+        let d_gz = f2.v2_delta_gzip.as_ref().expect("second tick must emit gzip delta");
+        let mut unpacked = Vec::new();
+        flate2::read::GzDecoder::new(&d_gz[..]).read_to_end(&mut unpacked).unwrap();
+        assert_eq!(unpacked, d_raw.as_bytes());
+        let delta: Value = serde_json::from_slice(d_raw.as_bytes()).unwrap();
+        assert_eq!(delta["type"], "delta");
+        assert_eq!(delta["base"], f1.full.seq);
+        assert_eq!(delta["seq"], f2.full.seq);
+        assert_eq!(delta["u"][0][0], id);
+        assert_eq!(delta["u"][0][3], 500);
+        assert_eq!(delta["u"][0][4], 250);
+        assert_eq!(delta["u"][0][5], 334);
+
+        // An idle tick with no changes still emits a tiny `u: []` delta so
+        // `base -> seq` stays strictly contiguous across quiet periods.
+        let f_idle = app.live.publish_tick(&app, false, false);
+        let idle_raw = f_idle.v2_delta_raw.as_ref().expect("idle tick emits empty delta");
+        let idle: Value = serde_json::from_slice(idle_raw.as_bytes()).unwrap();
+        assert_eq!(idle["base"], f2.full.seq);
+        assert_eq!(idle["u"], json!([]));
+
+        // Catalog invalidation forces the next tick to fall back to a full frame.
+        invalidate_snapshot(&app);
+        let f3 = app.live.publish_tick(&app, false, false);
+        assert!(f3.v2_delta_raw.is_none(), "catalog change must force full resync");
+        assert!(f3.full.rev > f_idle.full.rev);
     }
 }

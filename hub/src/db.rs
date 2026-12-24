@@ -4,9 +4,9 @@
 //! beside the writer without blocking it, so a dashboard chart no longer holds
 //! up the agents' reports (the single-connection design this grew out of did).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use anyhow::{Context, Result};
 use chrono::{Datelike, Local, NaiveDate, Utc};
@@ -32,6 +32,70 @@ pub fn reported_text(raw: &str, max: usize) -> String {
 /// another, without spending a per-connection page cache on more.
 const READERS: usize = 4;
 
+/// In-memory traffic row for one node, mirroring `traffic` + `node.traffic_reset_day`.
+#[derive(Clone, Debug)]
+struct TrafficRow {
+    boot_id: String,
+    last_rx: i64,
+    last_tx: i64,
+    total_rx: i64,
+    total_tx: i64,
+    month_rx: i64,
+    month_tx: i64,
+    month_start: String,
+    day_rx: i64,
+    day_tx: i64,
+    day_start: String,
+    reset_day: u32,
+    dirty: bool,
+}
+
+#[derive(Clone, Debug)]
+struct MetricSample {
+    node_id: i64,
+    ts: i64,
+    cpu: f64,
+    mem_used: i64,
+    swap_used: i64,
+    disk_used: i64,
+    net_rx: i64,
+    net_tx: i64,
+    tcp: i64,
+    udp: i64,
+    procs: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PingSample {
+    node_id: i64,
+    task_id: i64,
+    ts: i64,
+    latency: i64,
+}
+
+/// Coalesces high-frequency telemetry writes (`traffic`, `last_seen`, `metric`,
+/// `ping_record`) in memory so hot agent reports touch zero SQLite locks and
+/// disk writes land in periodic single transactions.
+///
+/// Lock order across `Db`: `flush_lock` -> `write` -> `telemetry`. Never inverted.
+#[derive(Default)]
+struct TelemetryBuffer {
+    traffic: HashMap<i64, TrafficRow>,
+    seen: HashMap<i64, i64>,
+    metrics: HashMap<i64, Vec<MetricSample>>,
+    metric_count: usize,
+    pings: HashMap<i64, Vec<PingSample>>,
+    ping_count: usize,
+    /// Cached active `(node_id, task_id)` pairs so `insert_ping` validates in O(1).
+    active_ping_pairs: Option<HashSet<(i64, i64)>>,
+}
+
+/// Emergency backstop: if a burst (or a tight test loop) buffers this many rows
+/// before the background flusher ticks, trigger an immediate flush so RAM stays
+/// strictly bounded.
+const MAX_BUFFERED_METRICS: usize = 8_000;
+const MAX_BUFFERED_PINGS: usize = 20_000;
+
 pub struct Db {
     write: Mutex<Connection>,
     /// The pool, absent for a private `:memory:` database where a second
@@ -40,6 +104,11 @@ pub struct Db {
     /// Round-robin cursor over the pool. Wrapping is harmless: it only picks
     /// which connection the next read takes.
     cursor: AtomicUsize,
+    /// Serializes telemetry buffer flushes against history chart reads (`metrics`
+    /// and `ping_records`) so the boundary between flushed SQLite rows and
+    /// in-memory pending rows is atomic with zero double-counting or gaps.
+    flush_lock: RwLock<()>,
+    telemetry: Mutex<TelemetryBuffer>,
 }
 
 const SCHEMA: &str = r#"
@@ -52,8 +121,10 @@ PRAGMA busy_timeout = 5000;
 PRAGMA cache_size = -8192;
 -- Without these the WAL grows to whatever the busiest minute needed and never
 -- gives the space back: a hub is a long-running process on a small VPS.
-PRAGMA wal_autocheckpoint = 256;
-PRAGMA journal_size_limit = 1048576;
+-- 1024 pages (~4 MiB) aligns with batched telemetry flushes without churning
+-- checkpoints mid-transaction.
+PRAGMA wal_autocheckpoint = 1024;
+PRAGMA journal_size_limit = 4194304;
 
 CREATE TABLE IF NOT EXISTS setting (
   key   TEXT PRIMARY KEY,
@@ -735,6 +806,73 @@ pub struct TrafficPatch {
     pub month_rx: Option<i64>,
     pub month_tx: Option<i64>,
 }
+
+fn load_all_traffic(conn: &Connection) -> Result<HashMap<i64, TrafficRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.node_id, t.boot_id, t.last_rx, t.last_tx, t.total_rx, t.total_tx,
+                t.month_rx, t.month_tx, t.month_start, t.day_rx, t.day_tx, t.day_start,
+                n.traffic_reset_day
+         FROM traffic t JOIN node n ON n.id = t.node_id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            TrafficRow {
+                boot_id: r.get(1)?,
+                last_rx: r.get(2)?,
+                last_tx: r.get(3)?,
+                total_rx: r.get(4)?,
+                total_tx: r.get(5)?,
+                month_rx: r.get(6)?,
+                month_tx: r.get(7)?,
+                month_start: r.get(8)?,
+                day_rx: r.get(9)?,
+                day_tx: r.get(10)?,
+                day_start: r.get(11)?,
+                reset_day: r.get(12)?,
+                dirty: false,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+}
+
+fn load_one_traffic(conn: &Connection, node_id: i64) -> Result<Option<TrafficRow>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT t.boot_id, t.last_rx, t.last_tx, t.total_rx, t.total_tx,
+                    t.month_rx, t.month_tx, t.month_start, t.day_rx, t.day_tx, t.day_start,
+                    n.traffic_reset_day
+             FROM traffic t JOIN node n ON n.id = t.node_id WHERE t.node_id=?1",
+        )?
+        .query_row([node_id], |r| {
+            Ok(TrafficRow {
+                boot_id: r.get(0)?,
+                last_rx: r.get(1)?,
+                last_tx: r.get(2)?,
+                total_rx: r.get(3)?,
+                total_tx: r.get(4)?,
+                month_rx: r.get(5)?,
+                month_tx: r.get(6)?,
+                month_start: r.get(7)?,
+                day_rx: r.get(8)?,
+                day_tx: r.get(9)?,
+                day_start: r.get(10)?,
+                reset_day: r.get(11)?,
+                dirty: false,
+            })
+        })
+        .optional()?)
+}
+
+fn sql_i128(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<i128> {
+    match row.get_ref(idx)? {
+        ValueRef::Integer(i) => Ok(i128::from(i)),
+        ValueRef::Real(f) => Ok(f as i128),
+        ValueRef::Null => Ok(0),
+        other => Err(rusqlite::Error::InvalidColumnType(idx, format!("{idx}"), other.data_type())),
+    }
+}
 fn usd() -> String {
     "USD".into()
 }
@@ -925,7 +1063,225 @@ impl Db {
             }
         }
         let readers = (!pool.is_empty()).then_some(pool);
-        Ok(Self { write: Mutex::new(conn), readers, cursor: AtomicUsize::new(0) })
+        let traffic = load_all_traffic(&conn)?;
+        Ok(Self {
+            write: Mutex::new(conn),
+            readers,
+            cursor: AtomicUsize::new(0),
+            flush_lock: RwLock::new(()),
+            telemetry: Mutex::new(TelemetryBuffer { traffic, ..Default::default() }),
+        })
+    }
+
+    /// Whether the telemetry buffer has grown large enough to warrant an
+    /// immediate background flush.
+    pub fn telemetry_needs_flush(&self) -> bool {
+        let buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        buf.metric_count >= MAX_BUFFERED_METRICS || buf.ping_count >= MAX_BUFFERED_PINGS
+    }
+
+    /// Flushes dirty telemetry rows to SQLite in a single `BEGIN IMMEDIATE`
+    /// transaction. When `include_history` is false, only `traffic` and
+    /// `last_seen` are written (tiny ~4-page flush every 60s); when true,
+    /// buffered `metric` and `ping_record` rows are also committed so 5-minute
+    /// clusters for the same node hit the same B-tree leaf page once.
+    pub fn flush_telemetry(&self, include_history: bool) -> Result<usize> {
+        let _flush_guard = self.flush_lock.write().unwrap_or_else(|e| e.into_inner());
+        let (dirty_traffic, seen_rows, metric_rows, ping_rows) = {
+            let mut buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dirty_traffic = Vec::new();
+            for (&id, row) in buf.traffic.iter_mut() {
+                if row.dirty {
+                    dirty_traffic.push((id, row.clone()));
+                    row.dirty = false;
+                }
+            }
+            let seen_rows: Vec<(i64, i64)> = buf.seen.drain().collect();
+            let (metric_rows, ping_rows) = if include_history {
+                let mut metrics = Vec::with_capacity(buf.metric_count);
+                for (_, list) in buf.metrics.drain() {
+                    metrics.extend(list);
+                }
+                buf.metric_count = 0;
+                let mut pings = Vec::with_capacity(buf.ping_count);
+                for (_, list) in buf.pings.drain() {
+                    pings.extend(list);
+                }
+                buf.ping_count = 0;
+                (metrics, pings)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            (dirty_traffic, seen_rows, metric_rows, ping_rows)
+        };
+
+        let total = dirty_traffic.len() + seen_rows.len() + metric_rows.len() + ping_rows.len();
+        if total == 0 {
+            return Ok(0);
+        }
+
+        let write_result = (|| -> Result<()> {
+            let mut conn = self.conn();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if !dirty_traffic.is_empty() {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE traffic SET boot_id=?2, last_rx=?3, last_tx=?4, total_rx=?5, total_tx=?6,
+                                        month_rx=?7, month_tx=?8, month_start=?9, day_rx=?10, day_tx=?11,
+                                        day_start=?12 WHERE node_id=?1",
+                )?;
+                for (id, r) in &dirty_traffic {
+                    stmt.execute(params![
+                        id,
+                        r.boot_id,
+                        r.last_rx,
+                        r.last_tx,
+                        r.total_rx,
+                        r.total_tx,
+                        r.month_rx,
+                        r.month_tx,
+                        r.month_start,
+                        r.day_rx,
+                        r.day_tx,
+                        r.day_start,
+                    ])?;
+                }
+            }
+            if !seen_rows.is_empty() {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE node SET last_seen=MAX(last_seen, ?2) WHERE id=?1",
+                )?;
+                for (id, ts) in &seen_rows {
+                    stmt.execute(params![id, ts])?;
+                }
+            }
+            if !metric_rows.is_empty() {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO metric
+                     (node_id, ts, cpu, mem_used, swap_used, disk_used, net_rx, net_tx, tcp, udp, procs)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                )?;
+                for m in &metric_rows {
+                    // Only skip foreign-key violations (e.g. concurrent node deletion);
+                    // propagate real I/O or disk-full errors so the whole batch rolls back.
+                    match stmt.execute(params![
+                        m.node_id,
+                        m.ts,
+                        m.cpu,
+                        m.mem_used,
+                        m.swap_used,
+                        m.disk_used,
+                        m.net_rx,
+                        m.net_tx,
+                        m.tcp,
+                        m.udp,
+                        m.procs,
+                    ]) {
+                        Ok(_) => {}
+                        Err(rusqlite::Error::SqliteFailure(err, _))
+                            if err.code == rusqlite::ErrorCode::ConstraintViolation => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+            if !ping_rows.is_empty() {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO ping_record (node_id, task_id, ts, latency)
+                     SELECT ?1, ?2, ?3, ?4
+                     WHERE EXISTS (SELECT 1 FROM ping_node JOIN ping_task ON id=task_id WHERE task_id = ?2 AND node_id = ?1 AND retired_at=0)",
+                )?;
+                for p in &ping_rows {
+                    stmt.execute(params![p.node_id, p.task_id, p.ts, p.latency])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            // Put rows back so a transient disk/lock error drops zero telemetry.
+            let mut buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, _) in dirty_traffic {
+                if let Some(cur) = buf.traffic.get_mut(&id) {
+                    cur.dirty = true;
+                }
+            }
+            for (id, ts) in seen_rows {
+                buf.seen.entry(id).and_modify(|v| *v = (*v).max(ts)).or_insert(ts);
+            }
+            for m in metric_rows {
+                if buf.traffic.contains_key(&m.node_id) {
+                    let list = buf.metrics.entry(m.node_id).or_default();
+                    if !list.iter().any(|x| x.ts == m.ts) {
+                        list.push(m);
+                        buf.metric_count += 1;
+                    }
+                }
+            }
+            for p in ping_rows {
+                if buf.traffic.contains_key(&p.node_id) {
+                    let list = buf.pings.entry(p.node_id).or_default();
+                    if !list.iter().any(|x| x.task_id == p.task_id && x.ts == p.ts) {
+                        list.push(p);
+                        buf.ping_count += 1;
+                    }
+                }
+            }
+            return Err(e);
+        }
+
+        Ok(total)
+    }
+
+    /// Flushes a single node's dirty traffic row into SQLite before an admin
+    /// mutation (`update_node` / `set_traffic`) modifies it directly in SQL.
+    fn flush_node_traffic(&self, conn: &Connection, node_id: i64) -> Result<()> {
+        let snapshot = {
+            let mut buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            buf.traffic.get_mut(&node_id).and_then(|r| {
+                if r.dirty {
+                    r.dirty = false;
+                    Some(r.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(r) = snapshot {
+            conn.prepare_cached(
+                "UPDATE traffic SET boot_id=?2, last_rx=?3, last_tx=?4, total_rx=?5, total_tx=?6,
+                                    month_rx=?7, month_tx=?8, month_start=?9, day_rx=?10, day_tx=?11,
+                                    day_start=?12 WHERE node_id=?1",
+            )?
+            .execute(params![
+                node_id,
+                r.boot_id,
+                r.last_rx,
+                r.last_tx,
+                r.total_rx,
+                r.total_tx,
+                r.month_rx,
+                r.month_tx,
+                r.month_start,
+                r.day_rx,
+                r.day_tx,
+                r.day_start,
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn reload_node_traffic(&self, conn: &Connection, node_id: i64) -> Result<()> {
+        let loaded = load_one_traffic(conn, node_id)?;
+        let mut buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        match loaded {
+            Some(row) => {
+                buf.traffic.insert(node_id, row);
+            }
+            None => {
+                buf.traffic.remove(&node_id);
+            }
+        }
+        Ok(())
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -1094,17 +1450,33 @@ impl Db {
     // ---- nodes ----
 
     pub fn nodes(&self) -> Result<Vec<Node>> {
-        let conn = self.read();
-        let mut stmt = conn.prepare("SELECT * FROM node ORDER BY sort, id")?;
-        let rows = stmt.query_map([], |r| Ok(row_to_node(r)))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut list = {
+            let conn = self.read();
+            let mut stmt = conn.prepare("SELECT * FROM node ORDER BY sort, id")?;
+            let rows = stmt.query_map([], |r| Ok(row_to_node(r)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        for n in &mut list {
+            if let Some(&ts) = buf.seen.get(&n.id) {
+                n.last_seen = n.last_seen.max(ts);
+            }
+        }
+        Ok(list)
     }
 
     pub fn node(&self, id: i64) -> Result<Option<Node>> {
-        Ok(self
+        let mut item = self
             .read()
             .query_row("SELECT * FROM node WHERE id = ?1", [id], |r| Ok(row_to_node(r)))
-            .optional()?)
+            .optional()?;
+        if let Some(n) = &mut item {
+            let buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&ts) = buf.seen.get(&n.id) {
+                n.last_seen = n.last_seen.max(ts);
+            }
+        }
+        Ok(item)
     }
 
     /// Creates a node and returns its id.
@@ -1170,6 +1542,7 @@ impl Db {
             }
         }
         tx.commit()?;
+        self.reload_node_traffic(&conn, id)?;
         Ok(id)
     }
 
@@ -1222,6 +1595,7 @@ impl Db {
         )?;
         tx.execute("INSERT INTO traffic (node_id) VALUES (?1)", [id])?;
         tx.commit()?;
+        self.reload_node_traffic(&conn, id)?;
         Ok(id)
     }
 
@@ -1231,16 +1605,21 @@ impl Db {
         Ok(self.read().query_row("SELECT COUNT(*) FROM node WHERE created_at >= ?1", [ts], |r| r.get(0))?)
     }
 
-    /// Records that the node reported. Written on the same cadence as the metric
-    /// row, so it costs one update per minute rather than one per report.
+    /// Records that the node reported. Buffered in memory and persisted by
+    /// `flush_telemetry` in a single batch transaction rather than one
+    /// autocommit per node per minute.
     pub fn touch_seen(&self, id: i64, ts: i64) -> Result<()> {
-        self.conn().execute("UPDATE node SET last_seen=?2 WHERE id=?1", params![id, ts])?;
+        let mut buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        buf.seen.entry(id).and_modify(|v| *v = (*v).max(ts)).or_insert(ts);
         Ok(())
     }
 
     /// False when no node has this id.
     pub fn update_node(&self, id: i64, n: &NodePatch) -> Result<bool> {
         let mut conn = self.conn();
+        if n.traffic_reset_day.is_some() || n.traffic.is_some() {
+            self.flush_node_traffic(&conn, id)?;
+        }
         let tx = conn.transaction()?;
         if let Some(name) = &n.name {
             if Self::name_exists(&tx, name, Some(id))? {
@@ -1322,6 +1701,9 @@ impl Db {
             Self::apply_traffic(&tx, id, patch, today)?;
         }
         tx.commit()?;
+        if found > 0 && (n.traffic_reset_day.is_some() || n.traffic.is_some()) {
+            self.reload_node_traffic(&conn, id)?;
+        }
         Ok(found > 0)
     }
 
@@ -1381,6 +1763,18 @@ impl Db {
         let deleted = tx.execute("DELETE FROM node WHERE id = ?1", [id])? > 0;
         sync_renew_anchor(&tx, id, None)?;
         tx.commit()?;
+        {
+            let mut buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            buf.traffic.remove(&id);
+            buf.seen.remove(&id);
+            if let Some(removed) = buf.metrics.remove(&id) {
+                buf.metric_count = buf.metric_count.saturating_sub(removed.len());
+            }
+            if let Some(removed) = buf.pings.remove(&id) {
+                buf.ping_count = buf.ping_count.saturating_sub(removed.len());
+            }
+            buf.active_ping_pairs = None;
+        }
         Ok(deleted)
     }
 
@@ -1485,60 +1879,50 @@ impl Db {
     /// offline since before a boundary still holds the previous period's bytes on
     /// disk. This is the only reader, so the rule lives in one place.
     pub fn all_traffic(&self) -> HashMap<i64, Traffic> {
-        let conn = self.read();
-        let Ok(mut stmt) = conn.prepare_cached(
-            "SELECT t.node_id, t.total_rx, t.total_tx, t.month_rx, t.month_tx, t.month_start,
-                    t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day
-                 FROM traffic t JOIN node n ON n.id = t.node_id",
-        ) else {
-            return HashMap::new();
-        };
         let today = Local::now().date_naive();
         let day = today.to_string();
-        let rows = stmt.query_map([], |r| {
-            // Zero rather than absent: a theme drawing a meter requires a
-            // number. Lexicographic `>=` on ISO dates keeps counters visible
-            // across a temporary backward clock jump while zeroing expired
-            // periods (`stored < now`).
-            let current = |stored: &str, now: &str, rx: i64, tx: i64| {
-                if !stored.is_empty() && stored >= now {
-                    (rx, tx)
+        let current = |stored: &str, now: &str, rx: i64, tx: i64| {
+            if !stored.is_empty() && stored >= now {
+                (rx, tx)
+            } else {
+                (0, 0)
+            }
+        };
+        let buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        buf.traffic
+            .iter()
+            .map(|(&node_id, r)| {
+                let period = period_start(today, r.reset_day).to_string();
+                let (month_rx, month_tx) = current(&r.month_start, &period, r.month_rx, r.month_tx);
+                let (day_rx, day_tx) = current(&r.day_start, &day, r.day_rx, r.day_tx);
+                let month_start = if r.month_start.as_str() > period.as_str() {
+                    r.month_start.clone()
                 } else {
-                    (0, 0)
-                }
-            };
-            let period = period_start(today, r.get(9)?).to_string();
-            let stored_month: String = r.get(5)?;
-            let stored_day: String = r.get(8)?;
-            let (month_rx, month_tx) = current(&stored_month, &period, r.get(3)?, r.get(4)?);
-            let (day_rx, day_tx) = current(&stored_day, &day, r.get(6)?, r.get(7)?);
-            let month_start = if stored_month.as_str() > period.as_str() { stored_month } else { period };
-            Ok((
-                r.get::<_, i64>(0)?,
-                Traffic {
-                    observed: (0, 0),
-                    total_rx: r.get(1)?,
-                    total_tx: r.get(2)?,
-                    month_rx,
-                    month_tx,
-                    month_start,
-                    day_rx,
-                    day_tx,
-                },
-            ))
-        });
-        rows.map(|r| r.flatten().collect()).unwrap_or_default()
+                    period
+                };
+                (
+                    node_id,
+                    Traffic {
+                        observed: (0, 0),
+                        total_rx: r.total_rx,
+                        total_tx: r.total_tx,
+                        month_rx,
+                        month_tx,
+                        month_start,
+                        day_rx,
+                        day_tx,
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Folds one report's raw kernel counters into the node's running totals.
     ///
-    /// A changed boot_id, or a counter that moved backwards, means the kernel
-    /// restarted its counting; the total must not follow it downward. `None`
-    /// denotes a report carrying no readable counters at all -- see below.
-    ///
-    /// The billing reset day is read here rather than passed in: it is one join
-    /// from a row this already reads, and fetching it separately would cost every
-    /// report a second acquisition of the single write connection.
+    /// Updated purely in memory (zero SQLite locks on the hot agent path) and
+    /// flushed in one batched transaction by `flush_telemetry`. Because the
+    /// agent's `/proc/net/dev` counter is monotonic under `boot_id`, even an
+    /// ungraceful hub crash recovers 100% of unflushed bytes upon reconnect.
     pub fn accumulate(&self, node_id: i64, boot_id: &str, counters: Option<(i64, i64)>) -> Result<Traffic> {
         self.accumulate_on(node_id, boot_id, counters, Local::now().date_naive())
     }
@@ -1550,138 +1934,71 @@ impl Db {
         counters: Option<(i64, i64)>,
         today: NaiveDate,
     ) -> Result<Traffic> {
-        let conn = self.conn();
-        let (
-            prev_boot,
-            last_rx,
-            last_tx,
-            mut total_rx,
-            mut total_tx,
-            mut month_rx,
-            mut month_tx,
-            month_start,
-            mut day_rx,
-            mut day_tx,
-            day_start,
-            reset_day,
-        ) = conn
-            .prepare_cached(
-                "SELECT t.boot_id, t.last_rx, t.last_tx, t.total_rx, t.total_tx, t.month_rx, t.month_tx,
-                    t.month_start, t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day
-                 FROM traffic t JOIN node n ON n.id = t.node_id WHERE t.node_id=?1",
-            )?
-            .query_row([node_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, String>(10)?,
-                    r.get::<_, u32>(11)?,
-                ))
-            })?;
+        let mut buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        let state = buf.traffic.get_mut(&node_id).ok_or(rusqlite::Error::QueryReturnedNoRows)?;
 
-        // Only bytes this hub observed a counter climb through are booked.
-        // Without a baseline under this exact boot there is nothing to subtract
-        // from, and a bare reading represents the machine's entire history.
-        //
-        // The baseline can be missing in three ways, all handled identically. A
-        // first report has none. A reading that shrank under the same boot lost
-        // one -- an interface included in the sum has disappeared -- so the
-        // reading is the remainder of that history and booking it would count it
-        // twice. A changed boot_id means the counters restarted or,
-        // indistinguishably from here, that a second machine shares the token.
-        // Realigning costs the seconds since the reboot; the alternative costs
-        // hundreds of gigabytes against a total that only increases.
-        //
-        // A fourth case: no reading at all. The row is left exactly as it was,
-        // since writing zero would realign the baseline to zero and book the next
-        // report's lifetime counter as a single delta.
         let (d_rx, d_tx) = match counters {
             None => (0, 0),
-            Some(_) if prev_boot.is_empty() || prev_boot != boot_id => {
-                // Logged in either case: on a healthy node this is a reboot,
-                // while one every few seconds indicates two machines sharing a
-                // token.
-                if !prev_boot.is_empty() {
+            Some(_) if state.boot_id.is_empty() || state.boot_id != boot_id => {
+                if !state.boot_id.is_empty() {
                     info!("node {node_id} reports a new boot; re-aligning");
                 }
                 (0, 0)
             }
-            Some((rx, tx)) => ((rx.saturating_sub(last_rx)).max(0), (tx.saturating_sub(last_tx)).max(0)),
+            Some((rx, tx)) => {
+                ((rx.saturating_sub(state.last_rx)).max(0), (tx.saturating_sub(state.last_tx)).max(0))
+            }
         };
-        // Saturating rather than a plain `+`: the release profile disables
-        // overflow checks, so a total near i64::MAX would wrap to a large
-        // negative -- a lifetime figure that has decreased. Two paths reach this
-        // column: a node's own counters, which arrive from another repository's
-        // binary, and `set_traffic`, through which the panel writes corrections.
-        // Clamping here covers both rather than each caller separately.
-        total_rx = total_rx.saturating_add(d_rx);
-        total_tx = total_tx.saturating_add(d_tx);
-        month_rx = month_rx.saturating_add(d_rx);
-        month_tx = month_tx.saturating_add(d_tx);
-        day_rx = day_rx.saturating_add(d_rx);
-        day_tx = day_tx.saturating_add(d_tx);
+        let total_rx = state.total_rx.saturating_add(d_rx);
+        let total_tx = state.total_tx.saturating_add(d_tx);
+        let mut month_rx = state.month_rx.saturating_add(d_rx);
+        let mut month_tx = state.month_tx.saturating_add(d_tx);
+        let mut day_rx = state.day_rx.saturating_add(d_rx);
+        let mut day_tx = state.day_tx.saturating_add(d_tx);
 
-        // Both boundaries are calendar dates -- the day a provider resets an
-        // allowance, the day a person means by "today" -- so both follow the
-        // hub's local timezone rather than UTC. Only advance on a strictly newer
-        // ISO date so a temporary backward NTP/clock step never resets period
-        // counters twice.
-        let period = period_start(today, reset_day).to_string();
-        let active_month_start = if month_start.is_empty() || period > month_start {
-            // A new billing period restarts the month counter but not the total.
+        let period = period_start(today, state.reset_day).to_string();
+        let active_month_start = if state.month_start.is_empty() || period > state.month_start {
             month_rx = d_rx;
             month_tx = d_tx;
             period
-        } else if period < month_start {
+        } else if period < state.month_start {
             tracing::warn!(
-                "node {node_id}: local date {today} precedes stored month_start {month_start}; keeping current period"
+                "node {node_id}: local date {today} precedes stored month_start {}; keeping current period",
+                state.month_start
             );
-            month_start
+            state.month_start.clone()
         } else {
-            month_start
+            state.month_start.clone()
         };
         let today_str = today.to_string();
-        let active_day_start = if day_start.is_empty() || today_str > day_start {
+        let active_day_start = if state.day_start.is_empty() || today_str > state.day_start {
             day_rx = d_rx;
             day_tx = d_tx;
             today_str
-        } else if today_str < day_start {
+        } else if today_str < state.day_start {
             tracing::warn!(
-                "node {node_id}: local date {today} precedes stored day_start {day_start}; keeping current day"
+                "node {node_id}: local date {today} precedes stored day_start {}; keeping current day",
+                state.day_start
             );
-            day_start
+            state.day_start.clone()
         } else {
-            day_start
+            state.day_start.clone()
         };
 
         if let Some((rx, tx)) = counters {
-            conn.prepare_cached(
-                "UPDATE traffic SET boot_id=?2, last_rx=?3, last_tx=?4, total_rx=?5, total_tx=?6,
-                                month_rx=?7, month_tx=?8, month_start=?9, day_rx=?10, day_tx=?11,
-                                day_start=?12 WHERE node_id=?1",
-            )?
-            .execute(params![
-                node_id,
-                boot_id,
-                rx,
-                tx,
-                total_rx,
-                total_tx,
-                month_rx,
-                month_tx,
-                active_month_start,
-                day_rx,
-                day_tx,
-                active_day_start
-            ])?;
+            state.boot_id.clear();
+            state.boot_id.push_str(boot_id);
+            state.last_rx = rx;
+            state.last_tx = tx;
+            state.total_rx = total_rx;
+            state.total_tx = total_tx;
+            state.month_rx = month_rx;
+            state.month_tx = month_tx;
+            state.month_start = active_month_start.clone();
+            state.day_rx = day_rx;
+            state.day_tx = day_tx;
+            state.day_start = active_day_start;
+            state.dirty = true;
         }
         Ok(Traffic {
             observed: (d_rx, d_tx),
@@ -1695,17 +2012,14 @@ impl Db {
         })
     }
 
-    /// Allows the panel to correct a total, for example after moving a node to
-    /// new hardware.
-    ///
-    /// The corrected month figures are stamped with the current period; otherwise
-    /// they would belong to whichever period the row still held, `all_traffic`
-    /// would read them back as zero, and the node's next report would restart the
-    /// counter and discard the correction.
-    ///
-    /// False when no node has this id.
     pub fn set_traffic(&self, node_id: i64, p: &TrafficPatch) -> Result<bool> {
-        Self::apply_traffic(&self.conn(), node_id, p, Local::now().date_naive())
+        let conn = self.conn();
+        self.flush_node_traffic(&conn, node_id)?;
+        let ok = Self::apply_traffic(&conn, node_id, p, Local::now().date_naive())?;
+        if ok {
+            self.reload_node_traffic(&conn, node_id)?;
+        }
+        Ok(ok)
     }
 
     fn apply_traffic(
@@ -1736,68 +2050,121 @@ impl Db {
     pub fn insert_metric(&self, node_id: i64, ts: i64, m: &serde_json::Value) -> Result<()> {
         let f = |k: &str| m.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
         let n = |k: &str| m.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
-        self.conn()
-            .prepare_cached(
-                "INSERT OR REPLACE INTO metric
-               (node_id, ts, cpu, mem_used, swap_used, disk_used, net_rx, net_tx, tcp, udp, procs)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            )?
-            .execute(params![
-                node_id,
-                ts,
-                f("cpu"),
-                n("mem_used"),
-                n("swap_used"),
-                n("disk_used"),
-                n("net_rx"),
-                n("net_tx"),
-                n("tcp"),
-                n("udp"),
-                n("procs")
-            ])?;
+        let sample = MetricSample {
+            node_id,
+            ts,
+            cpu: f("cpu"),
+            mem_used: n("mem_used"),
+            swap_used: n("swap_used"),
+            disk_used: n("disk_used"),
+            net_rx: n("net_rx"),
+            net_tx: n("net_tx"),
+            tcp: n("tcp"),
+            udp: n("udp"),
+            procs: n("procs"),
+        };
+        let should_flush = {
+            let mut buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            let list = buf.metrics.entry(node_id).or_default();
+            if let Some(existing) = list.iter_mut().find(|x| x.ts == ts) {
+                *existing = sample;
+            } else {
+                list.push(sample);
+                buf.metric_count += 1;
+            }
+            buf.metric_count >= MAX_BUFFERED_METRICS
+        };
+        if should_flush {
+            self.flush_telemetry(true)?;
+        }
         Ok(())
     }
 
     /// History for one node, thinned to one sample every `step` seconds.
-    ///
-    /// Bucketed rather than filtered on a multiple of `step`: rows normally land
-    /// on the minute, but nothing enforces it, and a filter would return nothing
-    /// for a stamp falling between grid lines.
-    ///
-    /// Averaged over the bucket rather than sampled from it. Keeping one row per
-    /// bucket would reintroduce the 1/60 sampling the write side already rejects:
-    /// the seven-day window integrated to 53.69 GB against the 27.52 GB the
-    /// minutes hold, while averaging gives 28.02 GB, matching the accumulator.
-    ///
-    /// All stored metric columns are returned averaged over each bucket alongside
-    /// `minutes` (the number of samples in the bucket) so upstream themes can
-    /// render swap, socket, process and hourly coverage charts without schema
-    /// changes.
-    ///
-    /// The stamp is the bucket's start rather than a row inside it, so every
-    /// series lands on one grid and the probe rows below can be shared.
+    /// Transparently merges flushed SQLite buckets with unflushed in-memory
+    /// samples under `flush_lock` so charts stay 0-second real-time even while
+    /// SQLite commits are batched every 5 minutes.
     pub fn metrics(&self, node_id: i64, since: i64, step: i64) -> Result<Vec<serde_json::Value>> {
-        let conn = self.read();
-        let mut stmt = conn.prepare_cached(
-            "SELECT (MIN(ts)/?3)*?3, AVG(cpu), CAST(AVG(mem_used) AS INTEGER),
-                    CAST(AVG(disk_used) AS INTEGER),
-                    CAST(AVG(net_rx) AS INTEGER), CAST(AVG(net_tx) AS INTEGER),
-                    CAST(AVG(swap_used) AS INTEGER),
-                    CAST(ROUND(AVG(tcp)) AS INTEGER), CAST(ROUND(AVG(udp)) AS INTEGER),
-                    CAST(ROUND(AVG(procs)) AS INTEGER), COUNT(*)
-             FROM metric WHERE node_id=?1 AND ts>=?2 GROUP BY ts/?3 ORDER BY ts/?3",
-        )?;
-        let rows = stmt.query_map(params![node_id, since, step], |r| {
-            Ok(serde_json::json!({
-                "ts": r.get::<_, i64>(0)?, "cpu": r.get::<_, f64>(1)?,
-                "mem_used": r.get::<_, i64>(2)?, "disk_used": r.get::<_, i64>(3)?,
-                "net_rx": r.get::<_, i64>(4)?, "net_tx": r.get::<_, i64>(5)?,
-                "swap_used": r.get::<_, i64>(6)?, "tcp": r.get::<_, i64>(7)?,
-                "udp": r.get::<_, i64>(8)?, "procs": r.get::<_, i64>(9)?,
-                "minutes": r.get::<_, i64>(10)?,
-            }))
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        #[derive(Default)]
+        struct Acc {
+            count: i64,
+            cpu: f64,
+            mem_used: i128,
+            swap_used: i128,
+            disk_used: i128,
+            net_rx: i128,
+            net_tx: i128,
+            tcp: i128,
+            udp: i128,
+            procs: i128,
+        }
+        let _read_guard = self.flush_lock.read().unwrap_or_else(|e| e.into_inner());
+        let mut buckets: BTreeMap<i64, Acc> = BTreeMap::new();
+        {
+            let conn = self.read();
+            let mut stmt = conn.prepare_cached(
+                "SELECT ts/?3, COUNT(*), SUM(cpu), SUM(mem_used), SUM(swap_used), SUM(disk_used),
+                        SUM(net_rx), SUM(net_tx), SUM(tcp), SUM(udp), SUM(procs)
+                 FROM metric WHERE node_id=?1 AND ts>=?2 GROUP BY ts/?3 ORDER BY ts/?3",
+            )?;
+            let mut rows = stmt.query(params![node_id, since, step])?;
+            while let Some(r) = rows.next()? {
+                let b = r.get::<_, i64>(0)?;
+                let entry = buckets.entry(b).or_default();
+                entry.count += r.get::<_, i64>(1)?;
+                entry.cpu += r.get::<_, f64>(2)?;
+                entry.mem_used += sql_i128(r, 3)?;
+                entry.swap_used += sql_i128(r, 4)?;
+                entry.disk_used += sql_i128(r, 5)?;
+                entry.net_rx += sql_i128(r, 6)?;
+                entry.net_tx += sql_i128(r, 7)?;
+                entry.tcp += sql_i128(r, 8)?;
+                entry.udp += sql_i128(r, 9)?;
+                entry.procs += sql_i128(r, 10)?;
+            }
+        }
+        {
+            let buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pending) = buf.metrics.get(&node_id) {
+                for m in pending {
+                    if m.ts < since {
+                        continue;
+                    }
+                    let entry = buckets.entry(m.ts / step).or_default();
+                    entry.count += 1;
+                    entry.cpu += m.cpu;
+                    entry.mem_used += i128::from(m.mem_used);
+                    entry.swap_used += i128::from(m.swap_used);
+                    entry.disk_used += i128::from(m.disk_used);
+                    entry.net_rx += i128::from(m.net_rx);
+                    entry.net_tx += i128::from(m.net_tx);
+                    entry.tcp += i128::from(m.tcp);
+                    entry.udp += i128::from(m.udp);
+                    entry.procs += i128::from(m.procs);
+                }
+            }
+        }
+        Ok(buckets
+            .into_iter()
+            .filter(|(_, b)| b.count > 0)
+            .map(|(bucket, b)| {
+                let c_f = b.count as f64;
+                let c_i = i128::from(b.count);
+                serde_json::json!({
+                    "ts": bucket * step,
+                    "cpu": b.cpu / c_f,
+                    "mem_used": (b.mem_used / c_i) as i64,
+                    "disk_used": (b.disk_used / c_i) as i64,
+                    "net_rx": (b.net_rx / c_i) as i64,
+                    "net_tx": (b.net_tx / c_i) as i64,
+                    "swap_used": (b.swap_used / c_i) as i64,
+                    "tcp": (b.tcp as f64 / c_f).round() as i64,
+                    "udp": (b.udp as f64 / c_f).round() as i64,
+                    "procs": (b.procs as f64 / c_f).round() as i64,
+                    "minutes": b.count,
+                })
+            })
+            .collect())
     }
 
     /// History is keyed by node first, so each statement names its node and the
@@ -1896,6 +2263,7 @@ impl Db {
     /// Like [`Self::prune`], stopping cleanly between batches when `stop()`
     /// turns true (e.g. during graceful hub shutdown).
     pub fn prune_until(&self, keep_metrics: i64, keep_ping: i64, stop: impl Fn() -> bool) -> Result<usize> {
+        let _ = self.flush_telemetry(true);
         let now = Utc::now().timestamp();
         let ids = {
             let conn = self.read();
@@ -2052,6 +2420,7 @@ impl Db {
             );
         }
         tx.commit()?;
+        self.telemetry.lock().unwrap_or_else(|e| e.into_inner()).active_ping_pairs = None;
         Ok(id)
     }
 
@@ -2076,17 +2445,12 @@ impl Db {
             "INSERT OR IGNORE INTO ping_node (task_id, node_id) SELECT id, ?1 FROM ping_task WHERE retired_at=0",
             [node_id],
         )?;
+        self.telemetry.lock().unwrap_or_else(|e| e.into_inner()).active_ping_pairs = None;
         Ok(())
     }
 
-    /// Deletes a probe and the results filed under it.
-    ///
-    /// `ping_record` carries no foreign key -- it is WITHOUT ROWID and keyed for
-    /// the chart query -- so it is cleared explicitly, as in `delete_node`.
-    /// Retargeted generations are removed with their active task.
-    /// The delete is a scan -- the key begins at `node_id` -- comparable in cost
-    /// to `prune`, for an action taken manually a few times a year.
     pub fn delete_ping_task(&self, id: i64) -> Result<()> {
+        self.flush_telemetry(true)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute(
@@ -2095,6 +2459,7 @@ impl Db {
         )?;
         tx.execute("DELETE FROM ping_task WHERE id=?1 OR successor=?1", [id])?;
         tx.commit()?;
+        self.telemetry.lock().unwrap_or_else(|e| e.into_inner()).active_ping_pairs = None;
         Ok(())
     }
 
@@ -2159,51 +2524,84 @@ impl Db {
     /// The chart's `task_id IN (assignments)` filter hides both afterwards, but
     /// does not prevent the write, its storage, or the id being reused.
     pub fn insert_ping(&self, node_id: i64, task_id: i64, ts: i64, latency: i64) -> Result<()> {
-        self.conn().execute(
-            "INSERT OR REPLACE INTO ping_record (node_id, task_id, ts, latency)
-             SELECT ?1, ?2, ?3, ?4
-             WHERE EXISTS (SELECT 1 FROM ping_node JOIN ping_task ON id=task_id WHERE task_id = ?2 AND node_id = ?1 AND retired_at=0)",
-            params![node_id, task_id, ts, latency],
-        )?;
+        // Validate assignment against the cached active `(node_id, task_id)` set
+        // without touching SQLite on the hot path. Never hold `telemetry` across
+        // a SQLite read so lock ordering stays strictly acyclic.
+        let need_load = self.telemetry.lock().unwrap_or_else(|e| e.into_inner()).active_ping_pairs.is_none();
+        if need_load {
+            let pairs = {
+                let conn = self.read();
+                let mut stmt = conn.prepare(
+                    "SELECT n.node_id, n.task_id FROM ping_node n
+                     JOIN ping_task t ON t.id = n.task_id WHERE t.retired_at = 0",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?;
+                rows
+            };
+            let mut buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            if buf.active_ping_pairs.is_none() {
+                buf.active_ping_pairs = Some(pairs);
+            }
+        }
+        let should_flush = {
+            let mut buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            if !buf.active_ping_pairs.as_ref().is_some_and(|s| s.contains(&(node_id, task_id))) {
+                return Ok(());
+            }
+            let sample = PingSample { node_id, task_id, ts, latency };
+            let list = buf.pings.entry(node_id).or_default();
+            if let Some(existing) = list.iter_mut().find(|x| x.task_id == task_id && x.ts == ts) {
+                *existing = sample;
+            } else {
+                list.push(sample);
+                buf.ping_count += 1;
+            }
+            buf.ping_count >= MAX_BUFFERED_PINGS
+        };
+        if should_flush {
+            self.flush_telemetry(true)?;
+        }
         Ok(())
     }
 
-    /// Probe results for one node, one sample per probe per `step` seconds: the
-    /// bucket's median round trip, its range, and the proportion lost.
-    ///
-    /// These stamps fall wherever the probe finished rather than on a minute, so
-    /// the thinning buckets them instead of matching a multiple, as in `metrics`
-    /// above. This is the larger half of that response, since a probe reports far
-    /// more often than once a minute.
-    ///
-    /// [`PING_ROWS`] returns rows in time order, so a bucket is complete the
-    /// moment the next opens and only one is held at a time -- at most the probes
-    /// assigned to the node times the results one bucket spans.
-    ///
-    /// Returns the buckets and, alongside them, the proportion of the whole
-    /// window each probe lost. The latter cannot be recovered from the former:
-    /// [`close_bucket`] divides within each bucket and keeps only the quotient,
-    /// so averaging those percentages would weight a bucket holding one sample
-    /// equally with one holding twelve. The buckets are necessarily unequal --
-    /// the window's first and last are partial by construction, and a probe that
-    /// starts, stops, loses its node or skips a round produces more. The
-    /// denominators are available only here, in the pass that already reads every
-    /// row. Probes that lost nothing are omitted, as `loss` is per bucket.
     pub fn ping_records(&self, node_id: i64, since: i64, step: i64) -> Result<PingHistory> {
-        let conn = self.read();
-        let mut stmt = conn.prepare_cached(PING_ROWS)?;
-        let mut rows = stmt.query(params![node_id, since, step])?;
+        let _read_guard = self.flush_lock.read().unwrap_or_else(|e| e.into_inner());
+        let mut merged: Vec<(i64, i64, i64)> = Vec::new();
+        let mut assigned: HashSet<i64> = HashSet::new();
+        {
+            let conn = self.read();
+            let mut assign_stmt = conn.prepare_cached("SELECT task_id FROM ping_node WHERE node_id=?1")?;
+            for row in assign_stmt.query_map([node_id], |r| r.get::<_, i64>(0))? {
+                assigned.insert(row?);
+            }
+            let mut stmt = conn.prepare_cached(PING_ROWS)?;
+            let mut rows = stmt.query(params![node_id, since, step])?;
+            while let Some(row) = rows.next()? {
+                merged.push((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?));
+            }
+        }
+        {
+            let buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pending) = buf.pings.get(&node_id) {
+                let mut added = false;
+                for p in pending {
+                    if p.ts >= since && assigned.contains(&p.task_id) {
+                        merged.push((p.ts / step, p.task_id, p.latency));
+                        added = true;
+                    }
+                }
+                if added {
+                    merged.sort_by_key(|&(b, _, _)| b);
+                }
+            }
+        }
         let mut out = Vec::new();
-        // Per probe in the bucket being filled: what answered, and how many did
-        // not.
         let mut open: Vec<(i64, Vec<i64>, i64)> = Vec::new();
-        // Per probe across the whole window: how many were lost, out of how many.
-        // Folded in the same pass rather than queried from SQLite a second time,
-        // for the same reason the bucket fold itself is in Rust.
         let mut totals: HashMap<i64, ProbeStats> = HashMap::new();
         let mut bucket = 0;
-        while let Some(row) = rows.next()? {
-            let (b, task, latency) = (row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?);
+        for (b, task, latency) in merged {
             if b != bucket {
                 close_bucket(&mut out, &mut open, bucket * step);
                 bucket = b;
@@ -2222,8 +2620,6 @@ impl Db {
                     open.last_mut().expect("just pushed")
                 }
             };
-            // A timeout is stored as -1: excluded from the median and counted
-            // instead.
             if latency < 0 {
                 probe.2 += 1;
                 seen.failed += 1;
@@ -2233,8 +2629,6 @@ impl Db {
             }
         }
         close_bucket(&mut out, &mut open, bucket * step);
-        // Unrounded: the caller decides how to render it, and rounding here would
-        // turn 0.14% into the 0% that denotes no loss at all.
         let loss: serde_json::Map<String, serde_json::Value> = totals
             .iter()
             .filter(|(_, stats)| stats.failed > 0)
@@ -2271,6 +2665,7 @@ impl Db {
     /// `oldest` against `retention` is the one pair here that can indicate a
     /// fault: history older than the window means `prune` has not been running.
     pub fn stats(&self) -> Result<serde_json::Value> {
+        let _ = self.flush_telemetry(true);
         // Before acquiring the connection: a guard on a plain Mutex must not be
         // taken twice by one thread, and the retention reads take one too.
         let (retention_metrics, retention_ping) = (self.retention_metrics_days(), self.retention_ping_days());
@@ -2309,6 +2704,7 @@ impl Db {
     /// reads the whole file, so the caller runs it off the runtime -- every other
     /// statement here is sub-millisecond, this one is not.
     pub fn backup_into(&self, dest: &str) -> Result<()> {
+        self.flush_telemetry(true)?;
         // A second connection to the same file. `VACUUM INTO` only reads, and WAL
         // allows it to read a consistent snapshot while the agents continue
         // writing through the first -- exporting is the one heavy operation here
@@ -2357,6 +2753,7 @@ impl Db {
     /// In WAL mode the rewrite lands in the WAL first, so without the checkpoint
     /// the file on disk grows rather than shrinking.
     pub fn vacuum(&self) -> Result<i64> {
+        self.flush_telemetry(true)?;
         let conn = self.conn();
         let file = main_file(&conn);
         let before = on_disk(&file);
@@ -2493,6 +2890,7 @@ impl Db {
     /// Like the other two, this reads and writes the whole file and belongs off
     /// the runtime.
     pub fn restore_from(&self, src: &str) -> Result<()> {
+        let _flush_guard = self.flush_lock.write().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn();
         // The ids this database has already issued, read before the backup's
         // setting table replaces it: an id handed out after the backup was
@@ -2531,6 +2929,11 @@ impl Db {
         if let Err(e) = bookkeeping() {
             tracing::warn!("database restored, but the bookkeeping after the copy failed: {e:#}");
         }
+        // Reload in-memory telemetry cache from the restored database and discard
+        // any pre-restore buffered rows.
+        let traffic = load_all_traffic(&conn)?;
+        let mut buf = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        *buf = TelemetryBuffer { traffic, ..Default::default() };
         Ok(())
     }
 
@@ -2714,8 +3117,8 @@ mod tests {
         let conn = db.conn();
         let read = |p: &str| conn.query_row(&format!("PRAGMA {p}"), [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(read("cache_size"), -8192, "8 MiB of page cache");
-        assert_eq!(read("wal_autocheckpoint"), 256);
-        assert_eq!(read("journal_size_limit"), 1_048_576);
+        assert_eq!(read("wal_autocheckpoint"), 1024);
+        assert_eq!(read("journal_size_limit"), 4_194_304);
         assert_eq!(read("busy_timeout"), 5_000);
     }
 
@@ -3185,14 +3588,18 @@ mod tests {
         assert_eq!((t.month_rx, t.month_tx), (8_000, 4_000));
 
         // Midnight passes, forced through the stored date the rollover reads.
+        db.flush_telemetry(false).unwrap();
         db.conn().execute("UPDATE traffic SET day_start='1999-01-01' WHERE node_id=?1", [id]).unwrap();
+        db.reload_node_traffic(&db.conn(), id).unwrap();
         let t = db.accumulate(id, "boot-a", Some((9_500, 4_600))).unwrap();
         assert_eq!((t.day_rx, t.day_tx), (1_500, 600), "a new day counts only this report's delta");
         assert_eq!(t.month_rx, 9_500, "the month is not a day");
         assert_eq!(t.total_rx, 9_500, "and the total is neither");
 
         // The billing period then rolls over, partway through that same day.
+        db.flush_telemetry(false).unwrap();
         db.conn().execute("UPDATE traffic SET month_start='1999-01-01' WHERE node_id=?1", [id]).unwrap();
+        db.reload_node_traffic(&db.conn(), id).unwrap();
         let t = db.accumulate(id, "boot-a", Some((10_000, 4_700))).unwrap();
         assert_eq!((t.month_rx, t.month_tx), (500, 100), "a new period counts only this report's delta");
         assert_eq!((t.day_rx, t.day_tx), (2_000, 700), "the day carries on across a billing rollover");
@@ -3211,12 +3618,14 @@ mod tests {
         assert_eq!(db.all_traffic()[&id].day_rx, 8_000, "still today, so it still counts");
 
         // Offline across both boundaries, with no report to restart either.
+        db.flush_telemetry(false).unwrap();
         db.conn()
             .execute(
                 "UPDATE traffic SET day_start='1999-01-01', month_start='1999-01-01' WHERE node_id=?1",
                 [id],
             )
             .unwrap();
+        db.reload_node_traffic(&db.conn(), id).unwrap();
         let t = db.all_traffic()[&id].clone();
         assert_eq!((t.day_rx, t.day_tx), (0, 0), "yesterday's bytes are not today's");
         assert_eq!((t.month_rx, t.month_tx), (0, 0), "last period's bytes are not this period's");
@@ -3315,6 +3724,7 @@ mod tests {
             .unwrap();
 
         db.insert_ping(mine, task, 1, 42).unwrap();
+        db.flush_telemetry(true).unwrap();
         assert_eq!(rows().unwrap(), 1, "the node the probe is assigned to files its own result");
 
         // A probe that exists but belongs to another node, and ids naming no probe
@@ -3323,6 +3733,7 @@ mod tests {
         for invented in [7, 999_999, i64::from(i32::MAX) + 1] {
             db.insert_ping(mine, invented, 1, 42).unwrap();
         }
+        db.flush_telemetry(true).unwrap();
         assert_eq!(rows().unwrap(), 1, "nothing else reaches the table");
 
         // Deleting the probe also ends its node's results, so one already in flight
@@ -3330,6 +3741,7 @@ mod tests {
         // the id.
         db.delete_ping_task(task).unwrap();
         db.insert_ping(mine, task, 2, 42).unwrap();
+        db.flush_telemetry(true).unwrap();
         assert_eq!(rows().unwrap(), 0, "a late result for a deleted probe is dropped");
     }
 
@@ -3594,6 +4006,7 @@ mod tests {
         let (reference, _, now) = history_fixture();
 
         let removed = fixed.prune(5, 5).unwrap();
+        reference.flush_telemetry(true).unwrap();
         let cutoff = now - 5 * 86_400;
         let by_scan = {
             // One guard, let go before `history_left` asks for the connection:
@@ -3778,8 +4191,10 @@ mod tests {
         // The row remains, along with everything else it carried.
         let kept = &db.metrics(1, 0, 60).unwrap()[0];
         assert_eq!((kept["ts"].as_i64(), kept["cpu"].as_f64()), (Some(60), Some(12.5)));
-        // The shape this build inserts now fits the table.
+        // The shape this build inserts now fits the table (both in memory and once flushed to SQLite).
         db.insert_metric(1, 120, &serde_json::json!({"cpu": 2.0, "load": [0.5, 0.4, 0.3]})).unwrap();
+        assert_eq!(db.metrics(1, 0, 60).unwrap().len(), 2);
+        db.flush_telemetry(true).unwrap();
         assert_eq!(db.metrics(1, 0, 60).unwrap().len(), 2);
 
         // Opening again must not attempt to drop a column already removed.
@@ -4128,5 +4543,101 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_str(&db.get("theme_config:komari-likely").unwrap()).unwrap();
         assert_eq!(saved["bg_enabled"], "off");
+    }
+
+    #[test]
+    fn telemetry_buffer_is_zero_lag_and_persists_in_single_batch() {
+        let scratch = Scratch::new();
+        let id;
+        let task_id;
+        let before_metrics;
+        let before_pings;
+        {
+            let db = Db::open(&scratch.0).unwrap();
+            id = node(&db, 1);
+            task_id = db
+                .save_ping_task(&PingTask {
+                    id: 0,
+                    name: "probe".into(),
+                    target: "1.1.1.1:443".into(),
+                    interval: 60,
+                    nodes: vec![id],
+                })
+                .unwrap();
+            // Seed one flushed metric and one flushed ping, then add buffered ones into the SAME bucket.
+            db.insert_metric(
+                id,
+                120,
+                &serde_json::json!({"cpu": 10.0, "mem_used": 100, "swap_used": 20, "disk_used": 400, "net_rx": 10, "net_tx": 20, "tcp": 4, "udp": 2, "procs": 50}),
+            )
+            .unwrap();
+            db.insert_ping(id, task_id, 120, 20).unwrap();
+            db.flush_telemetry(true).unwrap();
+
+            db.accumulate(id, "boot-1", Some((1_000, 2_000))).unwrap();
+            db.accumulate(id, "boot-1", Some((6_000, 9_000))).unwrap();
+            db.insert_metric(
+                id,
+                180,
+                &serde_json::json!({"cpu": 30.0, "mem_used": 300, "swap_used": 60, "disk_used": 600, "net_rx": 30, "net_tx": 40, "tcp": 8, "udp": 6, "procs": 90}),
+            )
+            .unwrap();
+            db.insert_ping(id, task_id, 180, 40).unwrap();
+
+            // Zero-lag read merges SQLite + in-memory buffer BEFORE flush.
+            before_metrics = db.metrics(id, 0, 120).unwrap();
+            before_pings = db.ping_records(id, 0, 120).unwrap().0;
+            assert_eq!(before_metrics.len(), 1);
+            assert_eq!(before_metrics[0]["cpu"], 20.0);
+            assert_eq!(before_metrics[0]["mem_used"], 200);
+            assert_eq!(before_metrics[0]["minutes"], 2);
+            assert_eq!(before_pings.len(), 1);
+            assert_eq!(before_pings[0]["latency"], 30);
+
+            // After flush, reads must match bit-for-bit.
+            assert!(db.flush_telemetry(true).unwrap() > 0);
+            assert_eq!(db.metrics(id, 0, 120).unwrap(), before_metrics);
+            assert_eq!(db.ping_records(id, 0, 120).unwrap().0, before_pings);
+        }
+        // Reopening from disk retains traffic, metrics, and pings.
+        let reopened = Db::open(&scratch.0).unwrap();
+        assert_eq!(reopened.metrics(id, 0, 120).unwrap(), before_metrics);
+        assert_eq!(reopened.ping_records(id, 0, 120).unwrap().0, before_pings);
+        let tr = &reopened.all_traffic()[&id];
+        assert_eq!((tr.total_rx, tr.total_tx), (5_000, 7_000));
+    }
+
+    #[test]
+    fn batched_telemetry_keeps_wal_tiny_across_140_nodes() {
+        let scratch = Scratch::new();
+        let db = Db::open(&scratch.0).unwrap();
+        let mut ids = Vec::with_capacity(140);
+        for i in 1..=140 {
+            let id = node(&db, i);
+            db.accumulate(id, "boot-a", Some((0, 0))).unwrap();
+            ids.push(id);
+        }
+        db.flush_telemetry(true).unwrap();
+        let wal_path = format!("{}-wal", scratch.0);
+        let wal_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
+        // Simulate 60 seconds of 1s reports across 140 nodes (8,400 traffic updates) + 140 minute metrics.
+        for tick in 1..=60_i64 {
+            for &id in &ids {
+                db.accumulate(id, "boot-a", Some((tick * 1024, tick * 512))).unwrap();
+            }
+        }
+        for &id in &ids {
+            db.insert_metric(id, 1_700_000_040, &serde_json::json!({"cpu": 12.5, "mem_used": 1024})).unwrap();
+        }
+        // Zero WAL growth during all 8,400 hot-path updates!
+        let wal_mid = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(wal_mid, wal_before, "hot path must not write to SQLite");
+
+        // One batched flush commits all 140 traffic rows + 140 metrics cleanly.
+        db.flush_telemetry(true).unwrap();
+        let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        let delta = wal_after.saturating_sub(wal_before);
+        assert!(delta < 512 * 1024, "expected tiny batched WAL growth, got {delta} bytes");
     }
 }

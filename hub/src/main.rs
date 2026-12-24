@@ -12,6 +12,7 @@ mod db;
 mod frontend;
 mod geo;
 mod notify;
+mod stream;
 mod upload;
 
 use sha2::Digest;
@@ -43,10 +44,9 @@ pub struct App {
     /// and its latest report. A single map, since connectivity and current
     /// figures are one fact about a node rather than two. See `agent_ws`.
     pub agents: RwLock<HashMap<i64, Agent>>,
-    /// Last rendered node list per audience, `[public, admin]`, with the
-    /// millisecond it was built. Shared by every browser stream so viewers do
-    /// not multiply the query load. See `api::live_snapshot`.
-    pub snapshot: Mutex<[(i64, axum::extract::ws::Utf8Bytes); 2]>,
+    /// Shared live snapshot cache, pre-compressed gzip frames, and versioned
+    /// WebSocket broadcaster (`v1`, `v1+?gzip`, `v2+delta`). See `stream`.
+    pub live: stream::LiveHub,
     /// What the site is called and how its status page is to look, with the
     /// millisecond it was read: once a second at most rather than once per
     /// request, the public page asking for it on every load. See
@@ -116,7 +116,7 @@ impl App {
         Self {
             db,
             agents: RwLock::default(),
-            snapshot: Mutex::new([(0, Default::default()), (0, Default::default())]),
+            live: stream::LiveHub::new(),
             facts: Mutex::new((0, serde_json::Value::Null)),
             throttle: auth::Throttle::default(),
             registrations: auth::Throttle::default(),
@@ -912,6 +912,8 @@ async fn main() -> Result<()> {
         .route("/api/agent/register", post(api::agent_register))
         .route("/install.sh", get(install_script))
         .route("/agent/{arch}", get(agent_binary))
+        // Lightweight health probe for external monitors and container checks.
+        .route("/healthz", get(|| async { (StatusCode::OK, "ok") }))
         // Convenience redirect for visitors guessing `/login` instead of `/admin/`.
         .route("/login", get(|| async { axum::response::Redirect::temporary("/admin/") }))
         // Read paths; the public page reaches these unauthenticated.
@@ -1015,6 +1017,8 @@ async fn main() -> Result<()> {
     let housekeeping_task = tokio::spawn(housekeeping(app.clone(), shutdown_rx.clone(), stopping.clone()));
     let deliver_task = tokio::spawn(notify::deliver(app.clone(), inbox, shutdown_rx.clone()));
     let watch_task = tokio::spawn(notify::watch(app.clone(), shutdown_rx.clone()));
+    let broadcaster_task = tokio::spawn(stream::run_broadcaster(app.clone(), shutdown_rx.clone()));
+    let flusher_task = tokio::spawn(telemetry_flusher(app.clone(), shutdown_rx.clone(), stopping.clone()));
 
     let serve_result = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(wait_shutdown(shutdown_rx.clone()))
@@ -1026,7 +1030,7 @@ async fn main() -> Result<()> {
 
     // Wait for background tasks to finish their current DB step before the
     // Tokio runtime drops, avoiding shutdown timer panics on exit.
-    let mut tasks = [housekeeping_task, watch_task, deliver_task];
+    let mut tasks = [housekeeping_task, watch_task, deliver_task, broadcaster_task, flusher_task];
     let drain = async {
         for task in &mut tasks {
             let _ = task.await;
@@ -1037,6 +1041,15 @@ async fn main() -> Result<()> {
             task.abort();
         }
     }
+    // Final synchronous flush so zero buffered traffic, metrics, or pings are
+    // lost on graceful restart/shutdown.
+    let app_flush = app.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(e) = app_flush.db.flush_telemetry(true) {
+            warn!("final telemetry flush on shutdown failed: {e:#}");
+        }
+    })
+    .await;
     serve_result?;
     Ok(())
 }
@@ -1244,6 +1257,47 @@ pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
     }
     notify::renewed(app, rolled);
     Ok(())
+}
+
+/// Coalesced telemetry persistence loop:
+/// - Every 60s: flushes dirty `traffic` + `last_seen` rows in one small (~4-page) transaction.
+/// - Every 5 minutes (or on local calendar day rollover / buffer backstop):
+///   flushes buffered `metric` + `ping_record` rows in the same single transaction
+///   so multiple minutes per node land on the same B-tree leaf page.
+async fn telemetry_flusher(
+    app: Shared,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+    ticker.tick().await;
+    let mut ticks: u64 = 0;
+    let mut last_day = Local::now().date_naive();
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_shutdown(shutdown.clone()) => break,
+            _ = ticker.tick() => {}
+        }
+        if stopping.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        ticks += 1;
+        let today = Local::now().date_naive();
+        let day_rolled = today != last_day;
+        last_day = today;
+        let include_history = day_rolled || ticks % 5 == 0 || app.db.telemetry_needs_flush();
+        if day_rolled {
+            api::invalidate_snapshot(&app);
+        }
+        let app_bg = app.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(e) = app_bg.db.flush_telemetry(include_history) {
+                warn!("periodic telemetry flush failed: {e:#}");
+            }
+        })
+        .await;
+    }
 }
 
 /// Expires sessions, trims history, rolls over expiry dates and sends the daily
