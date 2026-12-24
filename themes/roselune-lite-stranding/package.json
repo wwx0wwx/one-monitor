@@ -6,13 +6,14 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "lint": "tsc --noEmit",
-    "test": "esbuild test/*.test.mjs --bundle --platform=node --format=esm --outdir=test/.build --out-extension:.js=.mjs --external:node:test --external:node:assert --external:node:fs --external:node:path && node --test \"test/.build/**/*.test.mjs\"",
+    "test": "rm -rf test/.build && esbuild test/*.test.mjs --bundle --platform=node --format=esm --outdir=test/.build --out-extension:.js=.mjs --external:node:test --external:node:assert --external:node:fs --external:node:path --external:jsdom && node --test \"test/.build/**/*.test.mjs\"",
     "build": "tsc --noEmit && vite build",
     "package": "npm run build && sh scripts/package.sh"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
+    "jsdom": "^31.3.0",
     "typescript": "^7.0.2",
     "vite": "^8.3.3"
   }

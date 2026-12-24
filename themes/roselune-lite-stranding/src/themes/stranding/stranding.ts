@@ -3,6 +3,7 @@ import { t, tCount } from '../../i18n.ts'
 import { nodeHistory, nodeLatency, type ProbeLatency, type Reading } from '../../monitor'
 import { type Land, landImage, setRain } from './sdland'
 import { applyBgm, bgmButton, type BgmOptions } from './sdaudio'
+import { layoutSrv } from './srvlayout'
 import { citiesLoaded, cityOfServer, loadCities, scatterAround, type CitySpot } from './sdplaces'
 import { clear, h, s, setText } from './dom'
 import { bytes, dayLabel, dur, hm, isoLong, now, pctText, placeOf, rate, regionName } from './fmt'
@@ -2037,46 +2038,17 @@ function renderServers(p: StatusPayload | null) {
       wrap = h('div.sd-srv-list', h('div.sd-srv-row.sd-srv-head', h('b', t('Name')), h('b', t('Region')), h('b', t('Status')), h('b', 'CPU'), h('b', 'MEM'), h('b', 'DISK'), h('b', t('Throughput')))) as HTMLElement
       clear(box).append(wrap)
     }
-    layoutSrv(wrap, list, srvRows, makeSrvRow, fillSrvRow)
+    layoutSrv(wrap, list, (x) => x.id, srvRows, makeSrvRow, fillSrvRow)
     return
   }
   for (const el of srvRows.values()) el.remove()
   box.querySelector('.sd-srv-list')?.remove()
-  layoutSrv(box, list, srvNodes, makeSrvCard, fillSrvCard)
+  layoutSrv(box, list, (x) => x.id, srvNodes, makeSrvCard, fillSrvCard)
 }
 
 // Rows or cards in the sorted order, the elements reused by node id: the
 // two-second snapshot refresh costs text and width updates, never a rebuild —
 // measured at ~1200 nodes rebuilt per refresh for a 150-row list otherwise.
-function layoutSrv(box: HTMLElement, list: StatusServer[], keep: Map<number, HTMLElement>, make: (sv: StatusServer) => HTMLElement, fill: (el: HTMLElement, sv: StatusServer) => void) {
-  const ids = new Set(list.map((x) => x.id))
-  for (const [id, el] of keep) {
-    if (!ids.has(id)) {
-      el.remove()
-      keep.delete(id)
-    }
-  }
-  // anything in the box that is neither a kept entry nor the list's head row
-  for (const c of [...box.children]) {
-    const el = c as HTMLElement
-    const raw = el.dataset.id
-    if (raw === undefined) {
-      if (!el.classList.contains('sd-srv-head')) c.remove()
-    } else if (!keep.has(Number(raw))) c.remove()
-  }
-  let next: HTMLElement | null = null
-  for (const sv of [...list].reverse()) {
-    let el = keep.get(sv.id)
-    if (!el) {
-      el = make(sv)
-      keep.set(sv.id, el)
-    }
-    if (el.nextSibling !== next) box.insertBefore(el, next)
-    fill(el, sv)
-    next = el
-  }
-}
-
 function makeSrvCard(sv: StatusServer) {
   const el = h('button.sd-srv-card', { type: 'button' }) as HTMLElement
   el.dataset.id = String(sv.id)
