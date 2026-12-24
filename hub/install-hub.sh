@@ -25,7 +25,7 @@ REPO="wwx0wwx/one-monitor"
 # in the same change that cuts the tag -- forgetting leaves plain installs one
 # release behind, not broken. `--version latest` follows the redirect instead,
 # and `--version <tag>` installs any release by name.
-VERSION="v1.8.1"
+VERSION="v1.9.0"
 # The version this run was asked for: the default until --version names one.
 # Derived rather than restated: two version literals here have drifted before
 # (a bump that moved one and not the other silently disabled the built-in
@@ -41,8 +41,8 @@ VERSION_REQ="$VERSION"
 # release's own sums file is the check, as it always was. Bumping VERSION in a
 # release PR resets both to empty; the workflow refills them after publishing.
 PIN_VERSION="$VERSION"
-PIN_amd64="9e9cc8a788c6fefc5696cb94d0534b625164b87f53c093880d7f69b3c9e6514c"
-PIN_arm64="9c33d3a71d73a30959061f728eb8ff74b6b2fd234e66a9e9d452a5331dfe1985"
+PIN_amd64=""
+PIN_arm64=""
 SERVICE="monitor-hub"
 UNIT="/etc/systemd/system/monitor-hub.service"
 # Everything but the unit lives under one directory: the two binaries at the top,

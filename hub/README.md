@@ -2,8 +2,8 @@
 
 ## 特性
 
-- 实时监控：秒级实时数据展示
-- 轻量高效：Rust 语言构建，低资源占用，极简高效
+- 实时监控：秒级实时数据展示，支持 `/api/ws?v=2&gzip` 增量压缩推送与自适应大集群推送节奏
+- 轻量高效：Rust 语言构建，内存批量写回大幅降低 SQLite 写盘放大，提供 `/healthz` 健康探针
 - 自托管：完全掌控数据隐私，部署简单
 - 通知：节点掉线、流量、到期与登录，推送到 Telegram 或自定义 Webhook
 
@@ -85,7 +85,7 @@ agent 装在节点的 `/opt/monitor/monitor-agent`，token 写在 0600 的 `/opt
 （以 [Releases](https://github.com/wwx0wwx/one-monitor/releases) 里 `theme-komari-likely-v*` 的最新 tag 为准）：
 
 ```text
-https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.3.5/theme.tar.gz
+https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.4.0/theme.tar.gz
 ```
 
 命令行安装需要 Bash、curl 和 jq。请在可信终端运行，将域名换成自己的 HTTPS 站点。登录与上传前确认使用同一会话。开启两步验证时还需提供动态码。
@@ -103,7 +103,7 @@ read -rp "动态码（未启用请回车） " code
 printf '%s' "$password" | jq -Rs --arg code "$code" '{password:., code:$code}' |
   curl -fsS -c cj -H 'Content-Type: application/json' --data-binary @- "$site/api/auth/login" >/dev/null
 curl -fSL -o theme.tar.gz \
-  https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.3.5/theme.tar.gz
+  https://github.com/wwx0wwx/one-monitor/releases/download/theme-komari-likely-v1.4.0/theme.tar.gz
 size=$(stat -c%s theme.tar.gz)
 ticket=$(printf '%s' "$password" | jq -Rs '{current_password:.,scope:"theme"}' |
   curl -fsS -b cj -H 'Content-Type: application/json' --data-binary @- "$site/api/auth/confirm" | jq -er .ticket)
@@ -128,7 +128,7 @@ curl -fsS -b cj -X PUT -H 'Content-Type: application/json' \
 
 ```bash
 docker run -d --name monitor -p 127.0.0.1:28080:28080 -v monitor-data:/data \
-  ghcr.io/wwx0wwx/one-monitor:1.8.1
+  ghcr.io/wwx0wwx/one-monitor:1.9.0
 ```
 
 数据在卷 `monitor-data` 的 `/data`（数据库 + 主题目录）；初始密码在容器里：`docker exec monitor cat /data/initial-password`（首次登录后自删）。
@@ -140,10 +140,10 @@ docker run -d --name monitor -p 127.0.0.1:28080:28080 -v monitor-data:/data \
 
 ## 升级
 
-请先阅读[升级清单与运维](../docs/v1.8.1.md)并按下文导出备份。重新下载安装器并运行，省略的端口与 `--site` 会沿用旧值。校验失败不替换程序。新服务启动或本机 HTTP 检查失败时，脚本尝试恢复原程序及服务文件，数据库不会自动回退。
+请先阅读[升级清单与运维](../docs/v1.9.0.md)并按下文导出备份。重新下载安装器并运行，省略的端口与 `--site` 会沿用旧值。校验失败不替换程序。新服务启动或本机 HTTP 检查失败时，脚本尝试恢复原程序及服务文件，数据库不会自动回退。
 
 ```bash
-sudo sh install-hub.sh --version v1.8.1 --yes    # 平时省略 --version，装脚本内置的最新 hub tag
+sudo sh install-hub.sh --version v1.9.0 --yes    # 平时省略 --version，装脚本内置的最新 hub tag
 ```
 
 主题升级可在后台「主题」点击检查更新，核对当前版本和目标版本，确认升级或降级。也可重新上传受信任的包。两者均无需重启 hub。
@@ -243,7 +243,7 @@ ingress:
 1. **Host 与 `X-Forwarded-Proto: https` 必须透传**（nginx 用上面的 `proxy_set_header`，Apache 用 `ProxyPreserveHost On`）。少一样，面板添加/安装节点就会 403，报错会提示「请通过 HTTPS 域名访问面板」。
 2. **`client_max_body_size` 至少 8m**：备份导入和主题上传按 4 MiB 分片传输，请求体上限不够会传一半失败。
 3. **WebSocket 升级头要放行**（上面的 `Upgrade`/`Connection` 两行）：实时推送和 agent 上报都是长连接。
-4. **反代或 WAF 按路径正向白名单时**，除 `/` 与 `/api/` 外还要放行 `/install.sh`、`/agent/{arch}`（节点安装）和 `/node/{id}`（状态页详情页直链刷新）。Cloudflare 代理（橙云）场景可在后台「设置」打开 `cf_connecting_ip`，节点国家识别才不会被边缘地址冲掉；**开启此项时必须在防火墙或 nginx 层只放行 Cloudflare 回源网段（或使用 Cloudflare Tunnel / Authenticated Origin Pulls）**，避免攻击者直连源站伪造 `CF-Connecting-IP` 绕过登录限速。
+4. **反代或 WAF 按路径正向白名单时**，除 `/` 与 `/api/` 外还要放行 `/healthz`（外部拨测）、`/install.sh`、`/agent/{arch}`（节点安装）和 `/node/{id}`（状态页详情页直链刷新）。Cloudflare 代理（橙云）场景可在后台「设置」打开 `cf_connecting_ip`，节点国家识别才不会被边缘地址冲掉；**开启此项时必须在防火墙或 nginx 层只放行 Cloudflare 回源网段（或使用 Cloudflare Tunnel / Authenticated Origin Pulls）**，避免攻击者直连源站伪造 `CF-Connecting-IP` 绕过登录限速。
 5. **反代与 hub 之间经过内网**（如 Docker 桥接的两个容器）时，要到后台「设置」打开「内网 X-Forwarded-For」。它默认关闭：v1.6.14 起新装的 hub 不再信任内网地址发来的 X-Forwarded-For——反代在本机回环时用不着它，hub 直接面向公网时开着它等于让同网段的机器自报来源。升级上来的部署保持原来的做法，hub 启动时会把它记成明确的「开」，要收紧就手动关掉。同网段还有不受信机器时（同一个 Docker bridge 上还跑着别的东西），内网开关等于把伪造来源的能力交给它们——这时改填「信任的代理地址」：逗号分隔的 IP 或网段（如 `172.18.0.4, 10.0.0.0/24`），只有列出的地址发来的 `X-Forwarded-For` 会被信任，比整段内网收紧得多。
 6. **默认的 IP 归属查询走 ipinfo.io**（在线、无需注册）：v1.7.3 起内置 24 小时 IP 缓存、约 1 req/s 全局限速、429 指数退避告警以及每小时对缺失国家节点的自动补查（长连接无需重连即可自愈）。100+ 节点集群或介意出网时，推荐在「设置 → 地理位置识别」切换到 `db-ip LITE` 或 `MaxMind` 本地库，本地库完全不出网（且查不到时不会回退到 `ipinfo.io`）。
 7. **安全响应头与敏感操作二次确认**：hub 默认发送 `X-Content-Type-Options: nosniff`，并在管理后台 `/admin` 页面自动附加 `X-Frame-Options: DENY` 与 `Content-Security-Policy: frame-ancestors 'none'` 防止点击劫持；改密、开关两步验证、导出备份与上传主题包均需输入当前密码二次确认。反向代理上如果也加了 `nosniff`，响应里会有两行相同的头，无害；嫌重复就去掉反代里的那一行。

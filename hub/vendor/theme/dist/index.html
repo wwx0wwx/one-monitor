@@ -5,8 +5,17 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" href="/favicon.svg" />
     <title>Monitor</title>
-    <script type="module" crossorigin src="/assets/index-BvBOUwN6.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-Dq4V11gK.css">
+    <script>
+      if (typeof fetch === "function") {
+        var c = new URLSearchParams(location.search).get("visitor") === "1" ? "omit" : "same-origin";
+        window.__boot = {
+          "/api/me": fetch("/api/me", { credentials: c }),
+          "/api/nodes": fetch("/api/nodes", { credentials: c }),
+        };
+      }
+    </script>
+    <script type="module" crossorigin src="/assets/index-0RM29auK.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-oHU-KbWW.css">
   </head>
   <body>
     <div id="root"></div>
